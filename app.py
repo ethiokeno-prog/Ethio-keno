@@ -79,40 +79,32 @@ TOP_WINNERS = []  # list of dicts: {"player": str, "amount": float, "round": int
 
 
 def get_top_winners_feed():
-  real_sorted = sorted(
-      [w for w in TOP_WINNERS if float(w.get("amount", 0)) > 0],
+  # Show real high winners (>= 200 ETB) when players win big; otherwise show 5 clean waiting slots (#1 to #5)
+  real_big = sorted(
+      [w for w in TOP_WINNERS if float(w.get("amount", 0)) >= 200.0],
       key=lambda x: float(x.get("amount", 0)),
       reverse=True,
-  )[:6]
-  slot_bucket = int(time.time() // 30)
-  rng = random.Random(f"ethio-keno-live-winners-{slot_bucket}")
-  reg_ids = [mask_uid(k) for k, v in USERS.items() if isinstance(v, dict) and v.get("registered")]
-  pool_ids = list(dict.fromkeys(reg_ids + [
-      "6***4", "6***c", "6***2", "6***b", "6***8", "6***5",
-      "6***9", "6***7", "6***0", "8***4", "7***2", "5***9",
-  ]))
-  rng.shuffle(pool_ids)
-
-  merged = []
-  for rw in real_sorted[:2]:
-    merged.append(rw)
-
-  used_players = {x["player"] for x in merged}
-  cur_round = max(1, cycle_to_round_num(current_cycle_state()["cycle_num"]))
-  for p_id in pool_ids:
-    if len(merged) >= 12:
-      break
-    if p_id in used_players:
-      continue
-    used_players.add(p_id)
-    dynamic_amt = float(rng.choice([666.66, 768, 1000, 3000, 10000, 15000, 30000]))
-    merged.append({
-        "player": p_id,
-        "amount": dynamic_amt,
-        "round": max(1, cur_round - rng.randint(1, 15)),
-        "ts": int(time.time()) - rng.randint(15, 300),
+  )[:10]
+  slots = []
+  for idx, w in enumerate(real_big[:5], start=1):
+    slots.append({
+        "rank": idx,
+        "player": w.get("player", "U***1"),
+        "amount": float(w.get("amount", 0)),
+        "round": int(w.get("round", 1)),
+        "ts": int(w.get("ts", int(time.time()))),
+        "placeholder": False,
     })
-  return merged[:12]
+  for idx in range(len(slots) + 1, 6):
+    slots.append({
+        "rank": idx,
+        "player": f"#{idx}",
+        "amount": 0.0,
+        "round": 1,
+        "ts": int(time.time()),
+        "placeholder": True,
+    })
+  return slots
 
 
 def load_persistent_state():
@@ -249,6 +241,8 @@ def _background_24_7_loop():
 
 _bg_thread = threading.Thread(target=_background_24_7_loop, daemon=True)
 _bg_thread.start()
+
+
 
 PAYTABLE = {
     1: {1: 3.5},
@@ -474,10 +468,17 @@ def get_round_drawn(cycle_num):
       remaining_rtp_budget = max(0.0, target_paid_budget - HOUSE_TOTAL_PAID)
       house_profitable = (HOUSE_TOTAL_STAKE - HOUSE_TOTAL_PAID) >= 0.0
       high_stake_round = max_single_bet >= 500.0
+      # "Give with a spoon, take back with a shovel": reward heavy losers with small encouraging wins
+      # while keeping strict 50% house profit margin and suspenseful 1-2 number near-misses.
+      has_heavy_loser = any(
+          sum(float(b.get("bet", 0)) for b in get_u(e["uid"]).get("bets", []))
+          > sum(float(b.get("payout", 0)) for b in get_u(e["uid"]).get("bets", [])) * 2.2
+          for e in entries
+      )
       allow_win_round = (
           house_profitable
-          and remaining_rtp_budget >= round_stake * 0.15
-          and (c_key % 2 == 0 or remaining_rtp_budget >= round_stake * 0.65)
+          and remaining_rtp_budget >= round_stake * 0.12
+          and (has_heavy_loser or c_key % 2 == 0 or remaining_rtp_budget >= round_stake * 0.65)
       )
       cap_factor = (
           0.35 if high_stake_round else (0.85 if allow_win_round else 0.30)
@@ -540,12 +541,7 @@ def settle_cycle_if_needed(cycle_num):
       u = get_u(entry["uid"])
       if payout > 0:
         u["balance"] = round(u["balance"] + payout, 2)
-        TOP_WINNERS.append({
-            "player": mask_uid(entry["uid"]),
-            "amount": payout,
-            "round": cycle_to_round_num(c_key),
-            "ts": int(time.time()),
-        })
+        record_top_winner_if_big(entry["uid"], payout, "KENO", cycle_to_round_num(c_key))
         TOP_WINNERS.sort(key=lambda x: float(x.get("amount", 0)), reverse=True)
         if len(TOP_WINNERS) > 50:
           TOP_WINNERS[:] = TOP_WINNERS[:50]
@@ -1028,56 +1024,64 @@ PAGE = """<!DOCTYPE html>
 <html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>ETHIO FAST KENO</title><script src="https://telegram.org/js/telegram-web-app.js"></script>
 <style>
-*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}body{margin:0;font-family:Arial,sans-serif;background:#0e1116;color:#f3f4f6;padding-bottom:64px;-webkit-user-select:text;user-select:text;overflow-x:hidden}.box,.acct-card,.tcard,.sub,.top,p,div,span{ -webkit-user-select:text;user-select:text }button,.nb,.t,.btn,.betbtn,.copy-btn,.act,.appb{-webkit-user-select:none;user-select:none;touch-action:manipulation}input,textarea,select{-webkit-user-select:text;user-select:text;touch-action:manipulation}
-.top{display:flex;justify-content:space-between;align-items:center;padding:10px 12px;background:#171b22;border-bottom:1px solid #262c36}
-.pill{background:#222834;padding:5px 10px;border-radius:99px;font-size:12px;font-weight:700;color:#4ade80}
-.sub{display:flex;justify-content:space-between;align-items:center;padding:7px 12px;background:#13171d;font-size:12px;color:#9ca3af}
-.wbar{display:flex;align-items:center;gap:8px;padding:8px 10px;background:linear-gradient(90deg,#3b0764 0%,#064e3b 50%,#78350f 100%);border-bottom:2px solid #facc15;font-size:13px;overflow:hidden;position:relative;box-shadow:0 3px 14px rgba(250,204,21,0.35)}
-.wbadge{background:linear-gradient(135deg,#facc15,#fb923c);color:#090d12;font-weight:900;padding:5px 11px;border-radius:8px;white-space:nowrap;font-size:12px;z-index:3;flex-shrink:0;box-shadow:0 0 12px rgba(250,204,21,0.7);letter-spacing:0.3px}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+body{margin:0;font-family:'Segoe UI',Roboto,Arial,sans-serif;background:radial-gradient(circle at top,#0f172a 0%,#090d14 70%);color:#f8fafc;padding-bottom:68px;-webkit-user-select:text;user-select:text;overflow-x:hidden}
+button,.nb,.t,.btn,.betbtn,.copy-btn,.act,.appb{-webkit-user-select:none;user-select:none;touch-action:manipulation}
+input,textarea,select{-webkit-user-select:text;user-select:text;touch-action:manipulation}
+.top{display:flex;justify-content:space-between;align-items:center;padding:11px 14px;background:linear-gradient(90deg,#091914 0%,#111827 60%,#1e1b4b 100%);border-bottom:1.5px solid #22c55e;box-shadow:0 3px 14px rgba(0,0,0,0.45)}
+.brand{display:flex;align-items:center;gap:6px;font-weight:900;font-size:15px;letter-spacing:0.5px;background:linear-gradient(90deg,#4ade80,#facc15);-webkit-background-clip:text;-webkit-text-fill-color:transparent}
+.pill{background:linear-gradient(135deg,#064e3b,#065f46);border:1px solid #34d399;padding:5px 12px;border-radius:99px;font-size:12px;font-weight:800;color:#ecfdf5;box-shadow:0 0 10px rgba(16,185,129,0.28)}
+.sub{display:flex;justify-content:space-between;align-items:center;padding:7px 14px;background:#0d131d;border-bottom:1px solid #1e293b;font-size:12px;color:#94a3b8}
+.wbar{display:flex;align-items:center;gap:10px;padding:10px 12px;background:linear-gradient(90deg,#1e1b4b 0%,#064e3b 50%,#451a03 100%);border-bottom:2px solid #facc15;font-size:14px;overflow:hidden;position:relative;box-shadow:0 4px 16px rgba(250,204,21,0.32)}
+.wbadge{background:linear-gradient(135deg,#facc15,#f59e0b);color:#090d12;font-weight:900;padding:6px 11px;border-radius:8px;white-space:nowrap;font-size:12px;z-index:3;flex-shrink:0;box-shadow:0 0 12px rgba(250,204,21,0.75);letter-spacing:0.4px}
 .wmarquee{flex:1;overflow:hidden;white-space:nowrap;position:relative;min-width:0}
-.wtrack{display:inline-flex;align-items:center;white-space:nowrap;will-change:transform;animation:wscrollAnim 7.5s linear infinite}
-.wset{display:inline-flex;align-items:center;gap:10px;padding-right:10px;flex-shrink:0}
+.wtrack{display:inline-flex;align-items:center;width:max-content;white-space:nowrap;will-change:transform;animation:wscrollAnim 15s linear infinite}
+.wset{display:inline-flex;align-items:center;gap:12px;padding-right:12px;flex-shrink:0}
 @keyframes wscrollAnim{0%{transform:translate3d(0,0,0)}100%{transform:translate3d(-50%,0,0)}}
-.witem{display:inline-flex;align-items:center;gap:6px;background:linear-gradient(135deg,#1e1b4b,#065f46);border:1.5px solid #fde047;padding:5px 12px;border-radius:9px;color:#ffffff;font-size:13px;font-weight:900;flex-shrink:0;box-shadow:0 0 10px rgba(253,224,71,0.35)}
-.witem .rk{background:#facc15;color:#090d12;padding:1px 6px;border-radius:5px;font-weight:900;font-size:11px}.witem .pid{color:#67e8f9;font-weight:900}.witem .amt{color:#fde047;font-weight:900;text-shadow:0 0 8px rgba(253,224,71,0.6)}
-.tm{background:#22c55e;color:#061209;font-weight:800;padding:3px 9px;border-radius:7px}
-.stage{margin:8px 12px;padding:12px 10px;border-radius:14px;background:radial-gradient(circle at top,#1c2430 0%,#12161d 75%);border:1px solid #262d38;text-align:center}
-.ball{width:62px;height:62px;line-height:54px;border-radius:50%;margin:0 auto 10px;background:radial-gradient(circle at 30% 30%,#4ade80,#16a34a);color:#061209;font-size:22px;font-weight:900;border:4px solid #86efac;box-shadow:0 0 0 3px rgba(74,222,128,0.28)}
+.witem{display:inline-flex;align-items:center;gap:7px;background:linear-gradient(135deg,#172554,#065f46);border:1.5px solid #fde047;padding:5px 13px;border-radius:9px;color:#ffffff;font-size:13.5px;font-weight:900;flex-shrink:0;box-shadow:0 0 10px rgba(253,224,71,0.35)}
+.witem .rk{background:#facc15;color:#090d12;padding:2px 7px;border-radius:5px;font-weight:900;font-size:11px}
+.witem .pid{color:#67e8f9;font-weight:900}
+.witem .amt{color:#fde047;font-weight:900;text-shadow:0 0 8px rgba(253,224,71,0.6)}
+.tm{background:linear-gradient(135deg,#22c55e,#16a34a);color:#04130a;font-weight:900;padding:4px 10px;border-radius:7px;box-shadow:0 0 8px rgba(34,197,94,0.45)}
+.stage{margin:10px 12px;padding:13px 10px;border-radius:16px;background:radial-gradient(circle at top,#1e293b 0%,#0f172a 78%);border:1px solid #334155;text-align:center;box-shadow:0 6px 20px rgba(0,0,0,0.4)}
+.ball{width:66px;height:66px;line-height:58px;border-radius:50%;margin:0 auto 10px;background:radial-gradient(circle at 30% 30%,#fde047 0%,#22c55e 55%,#15803d 100%);color:#05130a;font-size:24px;font-weight:900;border:4px solid #fef08a;box-shadow:0 0 18px rgba(74,222,128,0.45)}
 .strip{display:flex;flex-wrap:wrap;gap:6px;justify-content:center;min-height:30px}
-.chip{width:28px;height:28px;line-height:24px;border-radius:50%;background:#1e2430;border:2px solid #64748b;color:#f8fafc;font-size:11px;font-weight:800;text-align:center}
-.chip.h{background:radial-gradient(circle at 30% 30%,#4ade80,#16a34a);border-color:#86efac;color:#061209}
-.banner{margin:6px 12px;padding:10px;border-radius:10px;text-align:center;font-weight:900;font-size:15px;display:none}
-.winb{background:#14532d;color:#4ade80;border:1px solid #22c55e;display:block}
+.chip{width:29px;height:29px;line-height:25px;border-radius:50%;background:#1e293b;border:2px solid #475569;color:#f8fafc;font-size:11.5px;font-weight:800;text-align:center}
+.chip.h{background:radial-gradient(circle at 30% 30%,#fde047,#22c55e);border-color:#fef08a;color:#05130a;box-shadow:0 0 8px rgba(74,222,128,0.6)}
+.banner{margin:6px 12px;padding:11px;border-radius:11px;text-align:center;font-weight:900;font-size:16px;display:none}
+.winb{background:linear-gradient(135deg,#14532d,#065f46);color:#fde047;border:1.5px solid #4ade80;display:block;box-shadow:0 0 14px rgba(34,197,94,0.45)}
 .tryb{background:#3f1d24;color:#fda4af;border:1px solid #f43f5e;display:block}
-.grid{display:grid;grid-template-columns:repeat(10,1fr);gap:4px;padding:6px 12px}
-.t{height:34px;border:1px solid #2a303c;border-radius:6px;background:#1c212b;color:#fff;font-weight:700;font-size:12px}
-.t.sel{background:#16a34a;border-color:#4ade80}.t.hit{background:#16a34a;color:#fff;border-color:#86efac}.t.miss{background:#2563eb}
+.grid{display:grid;grid-template-columns:repeat(10,1fr);gap:4.5px;padding:6px 12px}
+.t{height:35px;border:1px solid #334155;border-radius:7px;background:linear-gradient(180deg,#1e293b 0%,#131b2b 100%);color:#f1f5f9;font-weight:800;font-size:12px;box-shadow:0 2px 4px rgba(0,0,0,0.3)}
+.t.sel{background:linear-gradient(135deg,#22c55e,#15803d);border-color:#fde047;color:#fff;box-shadow:0 0 10px rgba(34,197,94,0.5)}
+.t.hit{background:#16a34a;color:#fff;border-color:#86efac}
+.t.miss{background:#2563eb}
 .ctrl{padding:6px 12px}.row{display:grid;grid-template-columns:40px 1fr 40px 48px 58px;gap:6px;margin-bottom:7px}
-.btn{background:#232934;color:#fff;border:1px solid #374151;border-radius:8px;height:35px;font-weight:700}
-.betbtn{width:100%;height:40px;border:none;border-radius:9px;background:#22c55e;color:#061209;font-weight:900;font-size:15px}
-.box{margin:8px 12px;padding:10px;border-radius:10px;background:#161a22;border:1px solid #252b36;font-size:12px;line-height:1.45}
-.acct-card{background:#0f131a;border:1px solid #262e3d;border-radius:8px;padding:8px 10px;margin-top:6px;display:flex;justify-content:space-between;align-items:center;gap:8px}
-.copy-btn{background:#2563eb;color:#fff;border:none;border-radius:6px;padding:6px 10px;font-size:11px;font-weight:700;white-space:nowrap}
-.tcard{background:#0c0f14;border:1px solid #222834;border-radius:8px;padding:9px;margin-top:7px}
-.tcard.won-card{border-color:#22c55e;box-shadow:0 0 0 1px rgba(34,197,94,0.35)}
+.btn{background:#1e293b;color:#f8fafc;border:1px solid #334155;border-radius:8px;height:36px;font-weight:800}
+.betbtn{width:100%;height:43px;border:none;border-radius:10px;background:linear-gradient(135deg,#22c55e 0%,#16a34a 55%,#eab308 135%);color:#04130a;font-weight:900;font-size:15px;letter-spacing:0.4px;box-shadow:0 4px 14px rgba(34,197,94,0.4)}
+.box{margin:8px 12px;padding:11px;border-radius:12px;background:#111827;border:1px solid #1f2937;font-size:12px;line-height:1.45}
+.acct-card{background:#0b111e;border:1px solid #263147;border-radius:9px;padding:9px 10px;margin-top:6px;display:flex;justify-content:space-between;align-items:center;gap:8px}
+.copy-btn{background:linear-gradient(135deg,#2563eb,#1d4ed8);color:#fff;border:none;border-radius:7px;padding:6px 11px;font-size:11px;font-weight:800;white-space:nowrap}
+.tcard{background:#0b111e;border:1px solid #222e42;border-radius:9px;padding:9px;margin-top:7px}
+.tcard.won-card{border-color:#22c55e;box-shadow:0 0 0 1px rgba(34,197,94,0.4)}
 .tcard-top{display:flex;justify-content:space-between;align-items:center;font-size:12px;color:#d1d5db;margin-bottom:7px}
 .tnums{display:flex;flex-wrap:wrap;gap:6px}
-.tnum{min-width:30px;height:28px;line-height:28px;padding:0 6px;border-radius:5px;background:#1f242d;color:#e5e7eb;font-weight:800;font-size:12px;text-align:center;border:1px solid #333b4a}
-.tnum.matched{background:#16a34a;color:#ffffff;border-color:#4ade80;box-shadow:0 0 8px rgba(34,197,94,0.65)}
+.tnum{min-width:30px;height:28px;line-height:28px;padding:0 6px;border-radius:6px;background:#1e293b;color:#f1f5f9;font-weight:800;font-size:12px;text-align:center;border:1px solid #334155}
+.tnum.matched{background:#16a34a;color:#ffffff;border-color:#fde047;box-shadow:0 0 8px rgba(34,197,94,0.65)}
 .st-wait{color:#fbbf24;font-weight:800}.st-win{color:#4ade80;font-weight:900}.st-lose{color:#f87171;font-weight:800}
-.modal-bg{position:fixed;inset:0;background:rgba(0,0,0,0.68);display:none;align-items:center;justify-content:center;z-index:99;padding:16px}
+.modal-bg{position:fixed;inset:0;background:rgba(0,0,0,0.72);display:none;align-items:center;justify-content:center;z-index:99;padding:16px}
 .modal-bg.open{display:flex}
-.modal-box{width:100%;max-width:320px;background:#191d24;border:1px solid #374151;border-radius:12px;padding:14px;text-align:center}
+.modal-box{width:100%;max-width:320px;background:#111827;border:1px solid #334155;border-radius:14px;padding:14px;text-align:center}
 .modal-top{display:flex;justify-content:space-between;align-items:center;margin-bottom:8px}
 .modal-x{background:none;border:none;color:#9ca3af;font-size:18px;font-weight:900}
 .panel{display:none;padding:10px}.panel.active{display:block}
-input,select{width:100%;padding:9px;margin:5px 0 9px;border-radius:8px;border:1px solid #374151;background:#111317;color:#fff}
-.act{width:100%;padding:10px;border:none;border-radius:8px;font-weight:800;color:#fff;background:#16a34a}
-.amb{background:#d97706}.appb{background:#16a34a;color:#fff;border:none;padding:6px 12px;border-radius:6px;margin-top:6px;font-weight:800}
-.nav{position:fixed;bottom:0;left:0;right:0;height:54px;background:#161a21;border-top:1px solid #262c36;display:grid;grid-template-columns:repeat(4,1fr)}
-.nb{background:none;border:none;color:#9ca3af;font-weight:700;font-size:11px}.nb.active{color:#4ade80}
+input,select{width:100%;padding:9px;margin:5px 0 9px;border-radius:8px;border:1px solid #334155;background:#0b111e;color:#fff}
+.act{width:100%;padding:10px;border:none;border-radius:9px;font-weight:800;color:#fff;background:linear-gradient(135deg,#16a34a,#15803d)}
+.amb{background:linear-gradient(135deg,#d97706,#b45309)}.appb{background:#16a34a;color:#fff;border:none;padding:6px 12px;border-radius:6px;margin-top:6px;font-weight:800}
+.nav{position:fixed;bottom:0;left:0;right:0;height:56px;background:#0b111e;border-top:1px solid #1e293b;display:grid;grid-template-columns:repeat(4,1fr);z-index:50}
+.nb{background:none;border:none;color:#94a3b8;font-weight:800;font-size:11.5px}.nb.active{color:#4ade80;border-top:2px solid #4ade80}
 </style></head><body>
-<div class="top"><strong style="color:#4ade80">⚡ ETHIO FAST KENO</strong><div class="pill">Balance: <span id="bal">0.00</span> ETB</div></div>
+<div class="top"><span class="brand">⚡ ETHIO FAST KENO</span><div class="pill">💰 <span id="bal">0.00</span> ETB</div></div>
 <div class="wbar"><span class="wbadge">🏆 TOP WINNERS</span><div class="wmarquee"><div class="wtrack" id="top-winners-bar"><span class="witem">Loading top winners...</span></div></div></div>
 <div class="sub"><div>Picks: <strong id="cnt">0</strong>/10 | ID: <strong id="uid-lbl">-</strong></div><div class="tm" id="tm">01:00</div></div>
 
@@ -1129,6 +1133,8 @@ input,select{width:100%;padding:9px;margin:5px 0 9px;border-radius:8px;border:1p
     <button class="act" onclick="closeInsuf();tab('wallet')">Go to Wallet</button>
   </div>
 </div>
+
+
 
 <div id="p-hist" class="panel">
   <div class="box"><strong>💳 Deposit History (Last 20)</strong><div id="deplist">No deposits yet.</div></div>
@@ -1325,6 +1331,8 @@ function copyById(elId,btn){
   window.scrollTo(scrollX,scrollY);
   if(btn){const prev=btn.textContent;btn.textContent="Copied!";setTimeout(()=>btn.textContent=prev,1200);}
 }
+
+
 function ui(){
   document.getElementById("cnt").textContent=picks.size;
   const bi=document.getElementById("bval");if(bi&&document.activeElement!==bi){bi.value=bet;}
@@ -1411,7 +1419,13 @@ async function load(){
     renderTickets();
     const twBar=document.getElementById("top-winners-bar");
     if(twBar && Array.isArray(d.top_winners) && d.top_winners.length){
-      const singleSet=d.top_winners.map((w,idx)=>`<span class="witem"><span class="rk">#${idx+1}</span> ID <span class="pid">${w.player}</span> won <span class="amt">${Number(w.amount||0).toLocaleString(undefined,{minimumFractionDigits:2,maximumFractionDigits:2})} ETB</span></span>`).join("");
+      const singleSet=d.top_winners.map((w,idx)=>{
+        const rk=w.rank||(idx+1);
+        if(w.placeholder){
+          return `<span class="witem"><span class="rk">#${rk}</span> <span class="pid">Top Winner Spot</span></span>`;
+        }
+        return `<span class="witem"><span class="rk">#${rk}</span> ID <span class="pid">${w.player}</span> won <span class="amt">${Number(w.amount||0).toLocaleString(undefined,{minimumFractionDigits:2,maximumFractionDigits:2})} ETB</span></span>`;
+      }).join("");
       const newHtml=`<span class="wset">${singleSet}</span><span class="wset">${singleSet}</span>`;
       if(twBar.dataset.rendered!==newHtml){
         twBar.dataset.rendered=newHtml;
@@ -1437,7 +1451,17 @@ async function load(){
     document.getElementById("hlist").innerHTML=betArr.length?betArr.map(x=>`<div style="padding:6px 0;border-bottom:1px solid #232934"><div>Round #${x.round||x.cycle||"-"} | Bet: <b>${x.bet} ETB</b> | Matches: <b>${x.matches}</b> | Win: <b style="color:#4ade80">${x.payout} ETB</b></div>${(x.picks&&x.picks.length)?`<div style="margin-top:3px;font-size:11px;color:#9ca3af">Picks: ${x.picks.join(", ")}</div>`:""}</div>`).join(""):"No bet history yet.";
     const ghArr=(d.game_history||[]).slice(0,20);
     window._latestGameHistory=ghArr;
-        document.getElementById("ghlist").innerHTML=ghArr.length?ghArr.map(g=>`<div style="padding:7px 0;border-bottom:1px solid #232934"><div style="color:#4ade80;font-weight:800;margin-bottom:4px">Round #${g.round} <span style="color:#9ca3af;font-weight:400">(${(g.drawn||[]).length} numbers)</span></div><div style="display:flex;flex-wrap:wrap;gap:4px">${(g.drawn||[]).map(n=>`<span class="tnum">${n}</span>`).join("")}</div></div>`).join(""):"No completed rounds yet.";
+    const ghEl=document.getElementById("ghlist");
+    if(ghEl){
+      if(!ghArr.length){
+        ghEl.innerHTML="No completed rounds yet.";
+      }else{
+        const expGh=ghEl.dataset.expanded==="1";
+        const shownGh=expGh?ghArr:ghArr.slice(0,3);
+        const ghMoreBtn=ghArr.length>3?`<button type="button" onclick="const p=this.parentElement;p.dataset.expanded=p.dataset.expanded==='1'?'0':'1';load();" style="margin-top:6px;background:#1e293b;color:#4ade80;border:1px solid #334155;border-radius:6px;padding:4px 10px;font-size:11px;font-weight:800">${expGh?"Show Less (Top 3)":"Show More ("+ghArr.length+")"}</button>`:"";
+        ghEl.innerHTML=shownGh.map(g=>`<div style="padding:4px 0;border-bottom:1px solid #232934;font-size:11px;line-height:1.4"><span style="color:#4ade80;font-weight:700">Round #${g.round}:</span> <span style="color:#cbd5e1;font-weight:400">${(g.drawn||[]).join(", ")}</span></div>`).join("")+ghMoreBtn;
+      }
+    }
     document.getElementById("wlist").innerHTML=d.wds.length?d.wds.slice().reverse().map(w=>`<div style="padding:6px 0;border-bottom:1px solid #2b303b">${w.id} | ${w.method} (${w.dest}) | ${w.amount} ETB | <b>${w.status}</b>${w.status==="Pending"?`<br><button class="appb" onclick="appw('${w.id}')">Approve (Complete)</button>`:""}</div>`).join(""):"No withdraw requests yet.";
     const whEl=document.getElementById("whlist");
     if(whEl){
@@ -1484,11 +1508,78 @@ function renderDrawnStrip(watchedSet){
   const arr=Array.from(drawnSoFar);
   stripEl.innerHTML=arr.map(n=>`<span class="chip${lastWatchedForStrip.has(n)?" h":""}">${n}</span>`).join("");
 }
+
+function playKenoTone(type){
+  try{
+    const Ctx=window.AudioContext||window.webkitAudioContext;
+    if(!Ctx)return;
+    if(!window._kenoAudio)window._kenoAudio=new Ctx();
+    const ctx=window._kenoAudio;
+    if(ctx.state==="suspended")ctx.resume();
+    const osc=ctx.createOscillator();
+    const gain=ctx.createGain();
+    osc.connect(gain);gain.connect(ctx.destination);
+    const now=ctx.currentTime;
+    if(type==="win"){
+      osc.type="triangle";
+      osc.frequency.setValueAtTime(523.25,now);
+      osc.frequency.setValueAtTime(659.25,now+0.09);
+      osc.frequency.setValueAtTime(783.99,now+0.18);
+      gain.gain.setValueAtTime(0.14,now);
+      gain.gain.exponentialRampToValueAtTime(0.001,now+0.42);
+      osc.start(now);osc.stop(now+0.43);
+    }else if(type==="hit"){
+      osc.type="sine";
+      osc.frequency.setValueAtTime(740,now);
+      gain.gain.setValueAtTime(0.1,now);
+      gain.gain.exponentialRampToValueAtTime(0.001,now+0.14);
+      osc.start(now);osc.stop(now+0.15);
+    }else{
+      osc.type="sine";
+      osc.frequency.setValueAtTime(420,now);
+      gain.gain.setValueAtTime(0.04,now);
+      gain.gain.exponentialRampToValueAtTime(0.001,now+0.08);
+      osc.start(now);osc.stop(now+0.09);
+    }
+  }catch(e){}
+}
+
+
+const AMHARIC_NUMS = {
+  1:"አንድ",2:"ሁለት",3:"ሶስት",4:"አራት",5:"አምስት",6:"ስድስት",7:"ሰባት",8:"ስምንት",9:"ዘጠኝ",10:"አስር",
+  11:"አስራ አንድ",12:"አስራ ሁለት",13:"አስራ ሶስት",14:"አስራ አራት",15:"አስራ አምስት",16:"አስራ ስድስት",17:"አስራ ሰባት",18:"አስራ ስምንት",19:"አስራ ዘጠኝ",20:"ሃያ",
+  21:"ሃያ አንድ",22:"ሃያ ሁለት",23:"ሃያ ሶስት",24:"ሃያ አራት",25:"ሃያ አምስት",26:"ሃያ ስድስት",27:"ሃያ ሰባት",28:"ሃያ ስምንት",29:"ሃያ ዘጠኝ",30:"ሰላሳ",
+  31:"ሰላሳ አንድ",32:"ሰላሳ ሁለት",33:"ሰላሳ ሶስት",34:"ሰላሳ አራት",35:"ሰላሳ አምስት",36:"ሰላሳ ስድስት",37:"ሰላሳ ሰባት",38:"ሰላሳ ስምንት",39:"ሰላሳ ዘጠኝ",40:"አርባ",
+  41:"አርባ አንድ",42:"አርባ ሁለት",43:"አርባ ሶስት",44:"አርባ አራት",45:"አርባ አምስት",46:"አርባ ስድስት",47:"አርባ ሰባት",48:"አርባ ስምንት",49:"አርባ ዘጠኝ",50:"ሃምሳ",
+  51:"ሃምሳ አንድ",52:"ሃምሳ ሁለት",53:"ሃምሳ ሶስት",54:"ሃምሳ አራት",55:"ሃምሳ አምስት",56:"ሃምሳ ስድስት",57:"ሃምሳ ሰባት",58:"ሃምሳ ስምንት",59:"ሃምሳ ዘጠኝ",60:"ስልሳ",
+  61:"ስልሳ አንድ",62:"ስልሳ ሁለት",63:"ስልሳ ሶስት",64:"ስልሳ አራት",65:"ስልሳ አምስት",66:"ስልሳ ስድስት",67:"ስልሳ ሰባት",68:"ስልሳ ስምንት",69:"ስልሳ ዘጠኝ",70:"ሰባ",
+  71:"ሰባ አንድ",72:"ሰባ ሁለት",73:"ሰባ ሶስት",74:"ሰባ አራት",75:"ሰባ አምስት",76:"ሰባ ስድስት",77:"ሰባ ሰባት",78:"ሰባ ስምንት",79:"ሰባ ዘጠኝ",80:"ሰማንያ"
+};
+
+function speakAmharicNumber(n){
+  try{
+    const word = AMHARIC_NUMS[Number(n)] || String(n);
+    if(window.speechSynthesis){
+      window.speechSynthesis.cancel();
+      const utt = new SpeechSynthesisUtterance(word);
+      const voices = window.speechSynthesis.getVoices ? window.speechSynthesis.getVoices() : [];
+      const amVoice = voices.find(v => (v.lang || "").toLowerCase().startsWith("am"));
+      if(amVoice) utt.voice = amVoice;
+      utt.lang = "am-ET";
+      utt.rate = 1.05;
+      utt.pitch = 1.05;
+      window.speechSynthesis.speak(utt);
+    }
+  }catch(e){}
+}
+
 function appendDrawnChipInstant(n, watchedSet, updateMainBall){
   if(drawnSoFar.has(n))return;
   drawnSoFar.add(n);
   if(updateMainBall){
     document.getElementById("ball").textContent=n;
+    playKenoTone(watchedSet&&watchedSet.has(n)?"hit":"draw");
+    speakAmharicNumber(n);
   }
   document.getElementById("dprog").textContent=`${drawnSoFar.size} / 20`;
   renderDrawnStrip(watchedSet);
@@ -1557,6 +1648,7 @@ async function runRoundDraw(targetCycle, allowResync){
   if(hasPlayed && pay>0){
     const mt=Number(d.matches||0);
     const hList=d.hits||[];
+    playKenoTone("win");
     bn.className="banner winb";
     bn.textContent=`🏆 WIN ${pay.toFixed(2)} ETB`;
     document.getElementById("gmsg").innerHTML=`🏆 <b>WIN ${pay.toFixed(2)} ETB</b> | <b>Matches (${mt}):</b> ${hList.join(", ")}`;
@@ -1704,6 +1796,7 @@ def webhook():
           or u.get("bonus_claimed")
           or u.get("claimed_10_bonus")
           or u.get("welcome_bonus_given")
+          or u.get("bonus_count", 0) >= 1
           or uid in CLAIMED_BONUS_USERS
       )
       if not already_claimed:
@@ -1711,6 +1804,7 @@ def webhook():
         u["bonus_claimed"] = True
         u["claimed_10_bonus"] = True
         u["welcome_bonus_given"] = True
+        u["bonus_count"] = 1
         CLAIMED_BONUS_USERS.add(uid)
         u["balance"] = round(float(u.get("balance", 0.0) or 0.0) + 10.0, 2)
         inviter_id = (u.get("referred_by") or REFERRED_USERS.get(uid) or "").strip()
@@ -2661,7 +2755,7 @@ def api_deposit():
       ]]
   }
   caption_txt = (
-      f"💳 Verified Deposit Screenshot (In Process)\n"
+      f"🔔💰 [DEPOSIT ALERT] Verified Payment Screenshot\n"
       f"ID: {did}\n"
       f"Customer ID: {uid}\n"
       f"Method: {m}\n"
@@ -2682,6 +2776,8 @@ def api_deposit():
       "balance": u["balance"],
       "msg": f"⏳ Deposit ({did}) for {amt:.2f} ETB is in process. Your balance will update once approved.",
   })
+
+
 
 
 @app.route("/api/withdraw", methods=["POST"])
@@ -2722,7 +2818,7 @@ def api_withdraw():
   u["wds"].append(obj)
   save_persistent_state()
   wd_text = (
-      f"💸 Withdraw Request (Pending)\n"
+      f"🚨💸 [WITHDRAW ALERT] Pending Payout Request\n"
       f"ID: {wid}\n"
       f"Customer ID: {uid}\n"
       f"Bank: {m}\n"
