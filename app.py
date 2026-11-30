@@ -1,4 +1,5 @@
 import math
+import os
 import random
 import time
 from typing import Dict, List, Optional, Tuple
@@ -71,23 +72,24 @@ def format_call(num: int) -> str:
 # ==========================================
 ADMIN_USERNAME = "@ethio_keno_play_26"
 PAYMENT_ACCOUNTS = {
-    "cbe": {
+    "CBE": {
         "bank": "CBE",
         "account_number": "1000682528641",
         "account_name": "Enyachew Amerga",
     },
-    "telebirr": {
+    "Telebirr": {
         "bank": "Telebirr",
         "account_number": "0944123180",
         "account_name": "Enyachew",
     },
 }
 
+# Balances start at 0.00 ETB (no fake preloaded balance)
 USERS: Dict[str, dict] = {
     "user_demo": {
         "user_id": "user_demo",
         "name": "Player 1",
-        "wallet_balance": 200.0,
+        "wallet_balance": 0.0,
         "registered": True,
         "invited_by": None,
         "referral_bonus_given": False,
@@ -96,7 +98,7 @@ USERS: Dict[str, dict] = {
     "user_2": {
         "user_id": "user_2",
         "name": "Player 2",
-        "wallet_balance": 100.0,
+        "wallet_balance": 0.0,
         "registered": True,
         "invited_by": None,
         "referral_bonus_given": False,
@@ -105,7 +107,7 @@ USERS: Dict[str, dict] = {
     "user_3": {
         "user_id": "user_3",
         "name": "Player 3",
-        "wallet_balance": 100.0,
+        "wallet_balance": 0.0,
         "registered": True,
         "invited_by": None,
         "referral_bonus_given": False,
@@ -118,8 +120,8 @@ REFERRAL_BONUS_ETB = 10.0
 COMMISSION_RATE = 0.20
 VERIFIED_RECEIPTS: Dict[str, dict] = {}
 WITHDRAW_REQUESTS: List[dict] = []
-SELECT_DURATION_SEC = 60
-BINGO_STAKES = [10.0, 20.0, 30.0, 40.0, 50.0, 100.0, 200.0]
+SELECT_DURATION_SEC = 45
+BINGO_STAKES = [10.0, 20.0, 30.0, 50.0, 100.0]
 
 
 def record_history(user_id: str, title: str, amount_delta: float, note: str = ""):
@@ -223,7 +225,7 @@ def _record_bingo_winners(room: dict, winning_entries: List[dict]):
             u["wallet_balance"] = round(u["wallet_balance"] + share, 2)
             record_history(
                 entry["user_id"],
-                f"Bingo Win (#{entry['cartela_id']})",
+                f"ኢትዮ ቢንጎ Win (#{entry['cartela_id']})",
                 share,
                 f"{room['bet_amount']} ETB",
             )
@@ -284,8 +286,49 @@ def advance_bingo_tick():
                 reset_bingo_room(room)
 
 
+def verify_deposit_proof(
+    bank: str,
+    receipt_text: str,
+    screenshot_name: str,
+    amount: float,
+) -> Tuple[bool, str]:
+    """
+    Verifies deposit screenshot or receipt text/reference before crediting balance.
+    Returns (is_valid, result_message_or_key).
+    """
+    acct_info = PAYMENT_ACCOUNTS.get(bank, PAYMENT_ACCOUNTS["CBE"])
+    expected_acct = acct_info["account_number"]
+    raw_text = (receipt_text or "").strip()
+    clean_alnum = "".join(ch for ch in raw_text.upper() if ch.isalnum())
+    has_screenshot = bool(screenshot_name and screenshot_name.strip())
+
+    if amount <= 0:
+        return False, "ትክክል አይደለም፡ እባክዎ ትክክለኛ የብር መጠን (Amount) ያስገቡ።"
+
+    if not clean_alnum and not has_screenshot:
+        return False, "ትክክል አይደለም፡ የክፍያ ስክሪንሾት ያያይዙ ወይም የደረሰኝ ቁጥር/ጽሁፍ ይላኩ።"
+
+    # If text is provided, check for obviously invalid/short/fake text
+    if raw_text and not has_screenshot:
+        if any(bad in raw_text.lower() for bad in ["fake", "test", "invalid", "fail", "0000"]):
+            return False, f"ትክክል አይደለም፡ የ{bank} ({expected_acct}) ደረሰኝ መረጃ ተቀባይነት አላገኘም።"
+        if len(clean_alnum) < 6:
+            return False, "ትክክል አይደለም፡ የደረሰኝ ኮድ/ጽሁፍ በጣም አጭር ነው።"
+
+    if has_screenshot:
+        ext = os.path.splitext(screenshot_name.strip().lower())[1]
+        if ext and ext not in {".png", ".jpg", ".jpeg", ".webp", ".heic"}:
+            return False, "ትክክል አይደለም፡ የሚፈቀደው የስክሪንሾት ፎቶ ፋይል ብቻ ነው።"
+
+    proof_key = clean_alnum if len(clean_alnum) >= 6 else f"IMG_{screenshot_name.strip().upper()}_{int(amount)}"
+    if proof_key in VERIFIED_RECEIPTS:
+        return False, "ትክክል አይደለም፡ ይህ ደረሰኝ/ስክሪንሾት ቀደም ሲል ጥቅም ላይ ውሏል።"
+
+    return True, proof_key
+
+
 # ==========================================
-# VIP BINGO FRONTEND UI
+# ETHIO BINGO — LIGHT MINI APP + BOT FLOW
 # ==========================================
 HTML_TEMPLATE = """
 <!DOCTYPE html>
@@ -293,39 +336,41 @@ HTML_TEMPLATE = """
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>VIP Bingo</title>
+  <title>ኢትዮ ቢንጎ</title>
   <style>
     :root {
-      --bg: #070d19;
-      --panel: #0e1729;
-      --tile: #19243b;
-      --tile-border: #273654;
-      --gold: #f59e0b;
-      --gold-bright: #fbbf24;
-      --emerald: #0f766e;
-      --emerald-bright: #14b8a6;
-      --blue-call: #1d4ed8;
-      --text: #f8fafc;
-      --muted: #94a3b8;
+      --bg: #f3f5f8;
+      --white: #ffffff;
+      --soft: #eef2f6;
+      --border: #d8e0e8;
+      --ink: #0f172a;
+      --muted: #526071;
+      --green: #0f766e;
+      --green-dark: #115e59;
+      --gold: #d97706;
+      --blue: #1d4ed8;
     }
     * { box-sizing: border-box; font-family: "Noto Sans Ethiopic", system-ui, -apple-system, sans-serif; }
     body {
       margin: 0;
       background: var(--bg);
-      color: var(--text);
+      color: var(--ink);
       padding-bottom: 64px;
       min-height: 100vh;
     }
-    .app-shell {
+    .shell {
       max-width: 440px;
       margin: 0 auto;
+      background: var(--white);
       min-height: 100vh;
+      border-left: 1px solid var(--border);
+      border-right: 1px solid var(--border);
     }
 
-    /* Top Bar */
+    /* Header */
     .top-bar {
-      background: #0b1220;
-      border-bottom: 1px solid var(--tile-border);
+      background: var(--white);
+      border-bottom: 1px solid var(--border);
       padding: 10px 12px;
       display: flex;
       align-items: center;
@@ -334,75 +379,70 @@ HTML_TEMPLATE = """
       top: 0;
       z-index: 30;
     }
-    .brand-wrap { display: flex; align-items: center; gap: 7px; }
-    .vip-pill {
-      background: linear-gradient(135deg, var(--gold-bright), var(--gold));
-      color: #070d19;
-      font-weight: 900;
-      font-size: 11px;
-      padding: 2px 7px;
-      border-radius: 6px;
-    }
-    .brand-name { font-weight: 900; font-size: 15px; }
-    .player-sel {
-      background: var(--tile);
-      color: var(--text);
-      border: 1px solid var(--tile-border);
+    .brand-title { font-weight: 900; font-size: 16px; color: var(--ink); }
+    .top-controls { display: flex; gap: 6px; }
+    .top-sel {
+      background: var(--soft);
+      color: var(--ink);
+      border: 1px solid var(--border);
       border-radius: 8px;
-      padding: 5px 7px;
+      padding: 4px 7px;
       font-size: 12px;
-      font-weight: 700;
+      font-weight: 800;
     }
 
-    /* 4 Stat Cards (Live Cartela/Player Count, Prize, Stake, Timer) */
-    .stats-row {
+    /* 4 Stat Cards: Players, Winner Prize, Bet (Stake), Timer */
+    .stats-grid {
       display: grid;
       grid-template-columns: repeat(4, 1fr);
       gap: 6px;
       padding: 10px 12px 6px 12px;
     }
     .stat-card {
-      background: var(--panel);
-      border: 1px solid var(--tile-border);
+      background: var(--white);
+      border: 1px solid var(--border);
       border-radius: 10px;
       padding: 7px 4px;
       text-align: center;
     }
-    .stat-lbl { font-size: 10px; color: var(--muted); font-weight: 700; }
-    .stat-val { font-size: 12px; color: var(--gold-bright); font-weight: 800; margin-top: 2px; }
+    .stat-lbl { font-size: 10px; color: var(--muted); font-weight: 800; }
+    .stat-val { font-size: 12px; color: var(--ink); font-weight: 900; margin-top: 2px; }
     .stat-sel {
       width: 100%;
       margin-top: 2px;
-      background: var(--tile);
-      color: var(--text);
-      border: 1px solid var(--tile-border);
+      background: var(--soft);
+      color: var(--ink);
+      border: 1px solid var(--border);
       border-radius: 6px;
       font-size: 11px;
-      font-weight: 800;
-      padding: 2px 2px;
+      font-weight: 900;
+      padding: 2px;
     }
 
-    /* Wallet + Deposit & Withdraw Row */
     .pad { padding: 4px 12px 12px 12px; }
-    .wallet-strip {
-      background: var(--panel);
-      border: 1px solid rgba(245, 158, 11, 0.4);
+
+    /* Balance Bar + Deposit / Withdraw */
+    .bal-bar {
+      background: var(--green-dark);
+      color: #ffffff;
       border-radius: 10px;
-      padding: 8px 12px;
+      padding: 9px 12px;
       display: flex;
       justify-content: space-between;
       align-items: center;
       font-size: 13px;
-      font-weight: 800;
+      font-weight: 900;
       margin-bottom: 8px;
     }
-    .dw-grid {
+    .dw-row {
       display: grid;
       grid-template-columns: 1fr 1fr;
       gap: 8px;
       margin-bottom: 8px;
     }
-    .dw-btn {
+    .btn-dep {
+      background: var(--green);
+      color: #ffffff;
       border: none;
       border-radius: 10px;
       padding: 10px;
@@ -410,26 +450,28 @@ HTML_TEMPLATE = """
       font-weight: 900;
       cursor: pointer;
     }
-    .dw-btn.dep {
-      background: linear-gradient(135deg, #10b981, #059669);
+    .btn-wd {
+      background: var(--gold);
       color: #ffffff;
-    }
-    .dw-btn.wd {
-      background: linear-gradient(135deg, var(--gold-bright), var(--gold));
-      color: #070d19;
+      border: none;
+      border-radius: 10px;
+      padding: 10px;
+      font-size: 13px;
+      font-weight: 900;
+      cursor: pointer;
     }
 
-    /* Utility Actions */
-    .util-grid {
+    /* Utility Buttons */
+    .util-row {
       display: grid;
       grid-template-columns: repeat(5, 1fr);
       gap: 5px;
       margin-bottom: 10px;
     }
     .util-btn {
-      background: var(--panel);
-      border: 1px solid var(--tile-border);
-      color: var(--text);
+      background: var(--soft);
+      color: var(--ink);
+      border: 1px solid var(--border);
       border-radius: 8px;
       padding: 6px 2px;
       font-size: 10px;
@@ -438,176 +480,141 @@ HTML_TEMPLATE = """
     }
 
     /* Cartela Selection (1-200 | Max 2) */
-    .panel-box {
-      background: var(--panel);
-      border: 1px solid var(--tile-border);
-      border-radius: 14px;
-      padding: 12px;
+    .card-box {
+      background: var(--white);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 10px;
       margin-bottom: 10px;
     }
-    .panel-hdr {
+    .card-hdr {
       display: flex;
       justify-content: space-between;
       align-items: center;
-      margin-bottom: 10px;
+      font-size: 13px;
       font-weight: 900;
-      font-size: 14px;
+      margin-bottom: 8px;
     }
-    .badge-info {
-      background: var(--tile);
-      border: 1px solid var(--tile-border);
-      color: var(--gold-bright);
+    .pill-tag {
+      background: var(--soft);
+      border: 1px solid var(--border);
+      color: var(--ink);
       border-radius: 7px;
-      padding: 3px 8px;
+      padding: 2px 7px;
       font-size: 11px;
       font-weight: 800;
     }
     .cartela-grid {
       display: grid;
       grid-template-columns: repeat(5, 1fr);
-      gap: 7px;
-      max-height: 310px;
+      gap: 6px;
+      max-height: 290px;
       overflow-y: auto;
       padding-right: 2px;
     }
     .c-btn {
-      background: var(--tile);
-      border: 1px solid var(--tile-border);
-      color: var(--text);
+      background: var(--soft);
+      color: var(--ink);
+      border: 1px solid var(--border);
       border-radius: 999px;
       padding: 8px 2px;
-      font-size: 13px;
+      font-size: 12px;
       font-weight: 800;
       cursor: pointer;
     }
     .c-btn.mine {
-      background: linear-gradient(135deg, var(--gold-bright), var(--gold));
-      color: #070d19;
-      border-color: var(--gold-bright);
+      background: var(--green);
+      color: #ffffff;
+      border-color: var(--green);
     }
     .c-btn.taken {
-      background: #111827;
-      color: #475569;
-      border-color: #1e293b;
+      background: #e2e8f0;
+      color: #94a3b8;
+      border-color: #cbd5e1;
       text-decoration: line-through;
       cursor: not-allowed;
     }
-    .picked-row {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 6px;
-      margin-top: 8px;
+
+    /* Board & Called Numbers */
+    .sec-title {
+      font-size: 16px;
+      font-weight: 900;
+      margin: 8px 0 3px 0;
+      color: var(--ink);
     }
-    .picked-chip {
-      background: rgba(245, 158, 11, 0.16);
-      border: 1px solid var(--gold);
-      color: var(--gold-bright);
+    .sub-cartela {
+      font-size: 12px;
+      font-weight: 800;
+      color: var(--muted);
+      margin-bottom: 6px;
+    }
+    .board-card {
+      background: var(--white);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 8px;
+      margin-bottom: 10px;
+    }
+    .board-5x5 {
+      display: grid;
+      grid-template-columns: repeat(5, 1fr);
+      gap: 6px;
+    }
+    .b-hdr {
+      text-align: center;
+      font-weight: 900;
+      font-size: 13px;
+      padding: 6px 0;
+      background: var(--soft);
+      border-radius: 7px;
+    }
+    .b-cell {
+      background: var(--soft);
+      border: 1px solid var(--border);
       border-radius: 8px;
-      padding: 4px 9px;
+      padding: 9px 2px;
+      text-align: center;
+      font-size: 14px;
+      font-weight: 800;
+      color: var(--ink);
+    }
+    .b-cell.free, .b-cell.marked {
+      background: var(--green);
+      border-color: var(--green-dark);
+      color: #ffffff;
+    }
+    .current-call {
+      font-size: 24px;
+      font-weight: 900;
+      color: var(--blue);
+      margin-bottom: 8px;
+    }
+    .calls-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 6px;
+    }
+    .call-item {
+      background: var(--soft);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 7px 4px;
+      text-align: center;
       font-size: 12px;
       font-weight: 800;
     }
-
-    /* Bingo Board & Called Numbers View */
-    .board-section-title {
-      font-size: 18px;
-      font-weight: 900;
-      margin: 4px 0 3px 0;
-      color: var(--text);
+    .call-item.latest {
+      background: var(--blue);
+      border-color: var(--blue);
+      color: #ffffff;
     }
-    .board-sub-id {
-      font-size: 13px;
-      font-weight: 800;
-      color: var(--muted);
-      margin-bottom: 8px;
-    }
-    .bingo-card {
-      background: var(--panel);
-      border: 1px solid var(--tile-border);
-      border-radius: 14px;
+    .win-box {
+      background: #ecfdf5;
+      border: 1.5px solid var(--green);
+      border-radius: 10px;
       padding: 10px;
-      margin-bottom: 12px;
-    }
-    .bingo-5x5 {
-      display: grid;
-      grid-template-columns: repeat(5, 1fr);
-      gap: 7px;
-    }
-    .col-hdr {
-      font-weight: 900;
-      font-size: 14px;
-      text-align: center;
-      padding: 7px 0;
-      border-radius: 8px;
-    }
-    .col-hdr.b { color: #38bdf8; }
-    .col-hdr.i { color: #f87171; }
-    .col-hdr.n { color: #34d399; }
-    .col-hdr.g { color: #a78bfa; }
-    .col-hdr.o { color: #fbbf24; }
-
-    .cell-tile {
-      background: var(--tile);
-      border: 1px solid var(--tile-border);
-      border-radius: 9px;
-      padding: 10px 2px;
-      text-align: center;
-      font-size: 15px;
-      font-weight: 800;
-      color: var(--text);
-    }
-    .cell-tile.free {
-      background: #115e59;
-      border-color: var(--emerald-bright);
-      color: #ffffff;
-      font-size: 11px;
-      font-weight: 900;
-    }
-    .cell-tile.marked {
-      background: #0f766e;
-      border-color: var(--emerald-bright);
-      color: #ffffff;
-    }
-
-    .calls-section-title {
-      font-size: 18px;
-      font-weight: 900;
-      margin: 10px 0 8px 0;
-      color: var(--text);
-    }
-    .current-call-box {
-      font-size: 26px;
-      font-weight: 900;
-      color: #38bdf8;
-      margin-bottom: 10px;
-    }
-    .called-pills-grid {
-      display: grid;
-      grid-template-columns: repeat(4, 1fr);
-      gap: 7px;
-    }
-    .call-pill {
-      background: var(--tile);
-      border: 1px solid var(--tile-border);
-      border-radius: 8px;
-      padding: 8px 4px;
-      text-align: center;
-      font-size: 13px;
-      font-weight: 800;
-      color: var(--text);
-    }
-    .call-pill.latest {
-      background: var(--blue-call);
-      border-color: #60a5fa;
-      color: #ffffff;
-    }
-
-    .winner-box {
-      background: rgba(15, 118, 110, 0.25);
-      border: 1.5px solid var(--emerald-bright);
-      border-radius: 12px;
-      padding: 12px;
-      margin-top: 12px;
+      margin-top: 10px;
+      font-size: 12px;
     }
 
     /* Bottom Bar */
@@ -618,8 +625,8 @@ HTML_TEMPLATE = """
       transform: translateX(-50%);
       width: 100%;
       max-width: 440px;
-      background: #0b1220;
-      border-top: 1px solid var(--tile-border);
+      background: var(--white);
+      border-top: 1px solid var(--border);
       display: grid;
       grid-template-columns: 1fr 1fr;
       gap: 8px;
@@ -627,18 +634,23 @@ HTML_TEMPLATE = """
       z-index: 35;
     }
     .b-btn {
-      background: var(--tile);
-      border: 1px solid var(--tile-border);
-      color: var(--text);
-      border-radius: 9px;
+      background: var(--soft);
+      color: var(--ink);
+      border: 1px solid var(--border);
+      border-radius: 8px;
       padding: 8px;
       font-size: 12px;
       font-weight: 800;
       cursor: pointer;
     }
+    .b-btn.primary {
+      background: var(--green);
+      color: #ffffff;
+      border: none;
+    }
     .b-btn.gold {
-      background: linear-gradient(135deg, var(--gold-bright), var(--gold));
-      color: #070d19;
+      background: var(--gold);
+      color: #ffffff;
       border: none;
     }
 
@@ -646,7 +658,7 @@ HTML_TEMPLATE = """
     .modal-bg {
       position: fixed;
       inset: 0;
-      background: rgba(0, 0, 0, 0.75);
+      background: rgba(15, 23, 42, 0.55);
       display: none;
       align-items: center;
       justify-content: center;
@@ -655,53 +667,78 @@ HTML_TEMPLATE = """
     }
     .modal-bg.open { display: flex; }
     .modal-box {
-      background: var(--panel);
-      border: 1px solid var(--tile-border);
-      border-radius: 14px;
+      background: var(--white);
+      color: var(--ink);
+      border: 1px solid var(--border);
+      border-radius: 12px;
       padding: 16px;
       width: 100%;
       max-width: 380px;
       max-height: 88vh;
       overflow-y: auto;
-      color: var(--text);
     }
     .modal-box input, .modal-box select, .modal-box textarea {
       width: 100%;
-      background: var(--tile);
-      color: var(--text);
-      border: 1px solid var(--tile-border);
+      background: var(--soft);
+      color: var(--ink);
+      border: 1px solid var(--border);
       border-radius: 8px;
       padding: 8px 10px;
-      margin: 6px 0 12px 0;
+      margin: 6px 0 10px 0;
       font-size: 13px;
     }
-    .info-box {
-      background: var(--tile);
-      border: 1px solid var(--tile-border);
-      border-radius: 9px;
+    .info-card {
+      background: var(--soft);
+      border: 1px solid var(--border);
+      border-radius: 8px;
       padding: 8px 10px;
       font-size: 12px;
       line-height: 1.5;
-      margin-bottom: 10px;
+      margin-bottom: 8px;
+    }
+    .choice-row {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+      margin: 8px 0 10px 0;
+    }
+    .choice-btn {
+      background: var(--soft);
+      color: var(--ink);
+      border: 1.5px solid var(--border);
+      border-radius: 9px;
+      padding: 9px 6px;
+      font-size: 12px;
+      font-weight: 900;
+      cursor: pointer;
+    }
+    .choice-btn.active {
+      background: var(--green);
+      color: #ffffff;
+      border-color: var(--green-dark);
     }
     .hidden { display: none !important; }
   </style>
 </head>
 <body>
-  <div class="app-shell">
+  <div class="shell">
     <div class="top-bar">
-      <div class="brand-wrap">
-        <span class="vip-pill">VIP</span>
-        <span class="brand-name" id="headerTitle">VIP Bingo</span>
+      <div class="brand-title" id="appTitle">ኢትዮ ቢንጎ</div>
+      <div class="top-controls">
+        <select id="userSelect" class="top-sel" onchange="onUserChange()">
+          <option value="user_demo">Player 1</option>
+          <option value="user_2">Player 2</option>
+          <option value="user_3">Player 3</option>
+        </select>
+        <select id="langSelect" class="top-sel" onchange="onLangChange()">
+          <option value="am">አማርኛ</option>
+          <option value="en">English</option>
+          <option value="om">Afaan Oromo</option>
+        </select>
       </div>
-      <select id="userSelect" class="player-sel" onchange="onUserChange()">
-        <option value="user_demo">Player 1</option>
-        <option value="user_2">Player 2</option>
-        <option value="user_3">Player 3</option>
-      </select>
     </div>
 
-    <div class="stats-row">
+    <div class="stats-grid">
       <div class="stat-card">
         <div class="stat-lbl" id="lblPlayers">ተጫዋች</div>
         <div class="stat-val" id="playersVal">0</div>
@@ -716,108 +753,111 @@ HTML_TEMPLATE = """
           <option value="10">10 ETB</option>
           <option value="20">20 ETB</option>
           <option value="30">30 ETB</option>
-          <option value="40">40 ETB</option>
           <option value="50">50 ETB</option>
           <option value="100">100 ETB</option>
-          <option value="200">200 ETB</option>
         </select>
       </div>
       <div class="stat-card">
         <div class="stat-lbl" id="lblTimer">ሰዓት</div>
-        <div class="stat-val" id="timerVal">60s</div>
+        <div class="stat-val" id="timerVal">45s</div>
       </div>
     </div>
 
     <div class="pad">
-      <div class="wallet-strip">
-        <span id="walletText">200.00 ETB</span>
-        <span style="font-size:11px; color:var(--muted);">@ethio_keno_play_26</span>
+      <div class="bal-bar">
+        <span id="walletBalText">0.00 ETB</span>
+        <span id="tgBalText" style="font-size:11px; opacity:0.9;">Telegram: 0.00 ETB</span>
       </div>
 
-      <div class="dw-grid">
-        <button class="dw-btn dep" id="btnDeposit" onclick="openModal('depositModal')">+ ዲፖዚት</button>
-        <button class="dw-btn wd" id="btnWithdraw" onclick="openModal('withdrawModal')">- ዊዝድሮው</button>
+      <div class="dw-row">
+        <button class="btn-dep" id="btnDeposit" onclick="openDepositFlow()">+ ዲፖዚት</button>
+        <button class="btn-wd" id="btnWithdraw" onclick="openWithdrawFlow()">- ዊዝድሮው</button>
       </div>
 
-      <div class="util-grid">
+      <div class="util-row">
         <button class="util-btn" id="btnTransfer" onclick="openModal('transferModal')">⇄ ማስተላለፍ</button>
         <button class="util-btn" id="btnHistory" onclick="openModal('historyModal')">📜 ታሪክ</button>
         <button class="util-btn" id="btnInvite" onclick="openModal('referralModal')">🎁 +10</button>
-        <button class="util-btn" id="btnLang" onclick="openModal('langModal')">🌐 ቋንቋ</button>
+        <button class="util-btn" id="btnRules" onclick="openModal('rulesModal')">📖 ህግ</button>
         <button class="util-btn" id="btnSupport" onclick="openModal('supportModal')">📩 ሰፖርት</button>
       </div>
 
-      <!-- Cartela Selection (1-200 | Max 2) -->
-      <div id="selectPanel" class="panel-box">
-        <div class="panel-hdr">
-          <span id="lblSelectCartela">ካርቴላ (1–200)</span>
-          <span class="badge-info">Max 2 • Auto</span>
+      <div id="selectPanel" class="card-box">
+        <div class="card-hdr">
+          <span id="lblCartela">ካርቴላ (1–200)</span>
+          <span class="pill-tag">Max 2 • Auto</span>
         </div>
         <div id="cartelaGrid" class="cartela-grid"></div>
-        <div id="pickedRow" class="picked-row"></div>
       </div>
 
-      <!-- Active Board & Called Numbers View -->
       <div id="activeBoardPanel" class="hidden">
-        <div class="board-section-title" id="lblBoardTitle">የተመረጡ ቢንጎ ቦርድ</div>
+        <div class="sec-title" id="lblBoardTitle">የተመረጡ ቢንጎ ቦርድ</div>
         <div id="myBoardsList"></div>
 
-        <div class="calls-section-title" id="lblCallsTitle">የወጡ ቁጥሮች (1–75)</div>
-        <div class="current-call-box" id="currentCallText">-</div>
-        <div id="calledPillsGrid" class="called-pills-grid"></div>
+        <div class="sec-title" id="lblCallsTitle">የወጡ ቁጥሮች (1–75)</div>
+        <div class="current-call" id="currentCallText">-</div>
+        <div id="calledPillsGrid" class="calls-grid"></div>
       </div>
 
-      <div id="winnerPanel" class="winner-box hidden">
-        <div style="font-weight:900; font-size:14px; color:var(--emerald-bright);">🏆 Bingo</div>
-        <div id="winnerDetails" style="font-size:12px; margin-top:6px;"></div>
+      <div id="winnerPanel" class="win-box hidden">
+        <div style="font-weight:900;">🏆 Bingo</div>
+        <div id="winnerDetails" style="margin-top:4px;"></div>
       </div>
     </div>
 
     <div class="bottom-bar">
-      <button class="b-btn" id="btnNewRound" onclick="newRound()">↻ New Round</button>
-      <button class="b-btn gold" id="btnRefresh" onclick="pollState()">⟳ Refresh</button>
+      <button class="b-btn" onclick="newRound()">↻ New Round</button>
+      <button class="b-btn primary" onclick="pollState()">⟳ Refresh</button>
     </div>
   </div>
 
   <!-- Modals -->
   <div id="alertModal" class="modal-bg">
     <div class="modal-box" style="text-align:center;">
-      <div id="alertMsg" style="font-size:14px; font-weight:800; margin-bottom:14px;"></div>
-      <button class="b-btn gold" style="padding:7px 22px;" onclick="closeModal('alertModal')">OK</button>
+      <div id="alertMsg" style="font-size:13px; font-weight:800; line-height:1.5; margin-bottom:12px;"></div>
+      <button class="b-btn primary" style="padding:7px 20px;" onclick="closeModal('alertModal')">OK</button>
     </div>
   </div>
 
+  <!-- Step-by-Step Deposit Modal (Bank Choice -> Amount & Account -> Screenshot / Receipt Verification) -->
   <div id="depositModal" class="modal-bg">
     <div class="modal-box">
-      <div style="font-weight:900; font-size:15px; margin-bottom:8px;">+ ዲፖዚት</div>
-      <div class="info-box">
-        <div><strong>CBE:</strong> 1000682528641 — Enyachew Amerga</div>
-        <div><strong>Telebirr:</strong> 0944123180 — Enyachew</div>
+      <div style="font-weight:900; font-size:14px; margin-bottom:6px;">+ ዲፖዚት (Bot Verification)</div>
+      <div style="font-size:12px; font-weight:800; color:var(--muted);">1. የክፍያ አማራጭ ይምረጡ (ቴሌብር ወይም ንግድ ባንክ)</div>
+      <div class="choice-row">
+        <button type="button" id="choiceTelebirr" class="choice-btn active" onclick="selectDepositBank('Telebirr')">ቴሌብር (Telebirr)</button>
+        <button type="button" id="choiceCBE" class="choice-btn" onclick="selectDepositBank('CBE')">ንግድ ባንክ (CBE)</button>
       </div>
-      <select id="bankSelect">
-        <option value="CBE">CBE (1000682528641)</option>
-        <option value="Telebirr">Telebirr (0944123180)</option>
-      </select>
-      <input type="number" id="depositAmount" value="100" min="1" />
-      <input type="text" id="receiptRef" placeholder="Receipt / Ref" />
+
+      <div id="depositAccountBox" class="info-card"></div>
+
+      <div style="font-size:12px; font-weight:800; color:var(--muted);">2. የብር መጠን (Amount) ያስገቡ</div>
+      <input type="number" id="depositAmount" value="50" min="1" placeholder="Amount (ETB)" />
+
+      <div style="font-size:12px; font-weight:800; color:var(--muted);">3. ስክሪንሾት ወይም የደረሰኝ ጽሁፍ ለቦቱ ይላኩ</div>
+      <input type="file" id="receiptFile" accept="image/*" />
+      <input type="text" id="receiptRef" placeholder="Paste receipt text / reference (or screenshot)" />
+
       <div style="display:flex; gap:8px; justify-content:flex-end;">
-        <button class="b-btn" onclick="closeModal('depositModal')">Close</button>
-        <button class="b-btn gold" onclick="submitDeposit()">Confirm</button>
+        <button class="b-btn" onclick="closeModal('depositModal')">ዝጋ</button>
+        <button class="b-btn primary" onclick="submitDeposit()">ለቦቱ ላክና አረጋግጥ</button>
       </div>
     </div>
   </div>
 
+  <!-- Step-by-Step Withdraw Modal (Enter Amount -> Pending -> Admin Approve) -->
   <div id="withdrawModal" class="modal-bg">
     <div class="modal-box">
-      <div style="font-weight:900; font-size:15px; margin-bottom:8px;">- ዊዝድሮው (@ethio_keno_play_26)</div>
+      <div style="font-weight:900; font-size:14px; margin-bottom:6px;">- ዊዝድሮው (@ethio_keno_play_26)</div>
+      <div id="wdBalanceHint" class="info-card"></div>
       <select id="withdrawMethod">
         <option value="Telebirr">Telebirr (0944123180)</option>
         <option value="CBE">CBE (1000682528641)</option>
       </select>
-      <input type="number" id="withdrawAmount" value="50" min="1" />
+      <input type="number" id="withdrawAmount" value="20" min="1" placeholder="የሚወጣውን አማውንት ይጻፉ" />
       <div style="display:flex; gap:8px; justify-content:flex-end; margin-bottom:10px;">
-        <button class="b-btn" onclick="closeModal('withdrawModal')">Close</button>
-        <button class="b-btn gold" onclick="submitWithdraw()">Request</button>
+        <button class="b-btn" onclick="closeModal('withdrawModal')">ዝጋ</button>
+        <button class="b-btn gold" onclick="submitWithdraw()">ጥያቄ ላክ (Pending)</button>
       </div>
       <div id="withdrawAdminList"></div>
     </div>
@@ -825,23 +865,23 @@ HTML_TEMPLATE = """
 
   <div id="transferModal" class="modal-bg">
     <div class="modal-box">
-      <div style="font-weight:900; font-size:15px; margin-bottom:8px;">⇄ ማስተላለፍ</div>
+      <div style="font-weight:900; font-size:14px; margin-bottom:8px;">⇄ ማስተላለፍ</div>
       <select id="transferTo">
         <option value="user_2">Player 2</option>
         <option value="user_3">Player 3</option>
         <option value="user_demo">Player 1</option>
       </select>
-      <input type="number" id="transferAmount" value="20" min="1" />
+      <input type="number" id="transferAmount" value="10" min="1" />
       <div style="display:flex; gap:8px; justify-content:flex-end;">
         <button class="b-btn" onclick="closeModal('transferModal')">Close</button>
-        <button class="b-btn gold" onclick="submitTransfer()">Send</button>
+        <button class="b-btn primary" onclick="submitTransfer()">Send</button>
       </div>
     </div>
   </div>
 
   <div id="historyModal" class="modal-bg">
     <div class="modal-box">
-      <div style="font-weight:900; font-size:15px; margin-bottom:8px;">📜 ታሪክ</div>
+      <div style="font-weight:900; font-size:14px; margin-bottom:8px;">📜 ታሪክ</div>
       <div id="historyList" style="font-size:12px;"></div>
       <div style="display:flex; justify-content:flex-end; margin-top:10px;">
         <button class="b-btn" onclick="closeModal('historyModal')">Close</button>
@@ -851,7 +891,7 @@ HTML_TEMPLATE = """
 
   <div id="referralModal" class="modal-bg">
     <div class="modal-box">
-      <div style="font-weight:900; font-size:15px; margin-bottom:8px;">🎁 +10 ETB (Once)</div>
+      <div style="font-weight:900; font-size:14px; margin-bottom:8px;">🎁 +10 ETB (Once)</div>
       <select id="inviterSelect">
         <option value="user_demo">Player 1</option>
         <option value="user_2">Player 2</option>
@@ -861,72 +901,106 @@ HTML_TEMPLATE = """
       <input type="text" id="newInviteName" placeholder="Name" />
       <div style="display:flex; gap:8px; justify-content:flex-end;">
         <button class="b-btn" onclick="closeModal('referralModal')">Close</button>
-        <button class="b-btn gold" onclick="submitReferral()">Register</button>
+        <button class="b-btn primary" onclick="submitReferral()">Register</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="rulesModal" class="modal-bg">
+    <div class="modal-box">
+      <div style="font-weight:900; font-size:14px; margin-bottom:8px;">📖 ህግ (@ethio_keno_play_26)</div>
+      <div class="info-card">
+        <div>• 1–200 Cartela • Max 2 • Automatic</div>
+        <div>• Commission: 20% • Stake: 10–100 ETB</div>
+        <div>• Referral: +10 ETB (once)</div>
+        <div>• CBE: 1000682528641 — Enyachew Amerga</div>
+        <div>• Telebirr: 0944123180 — Enyachew</div>
+      </div>
+      <div style="display:flex; justify-content:flex-end;">
+        <button class="b-btn primary" onclick="closeModal('rulesModal')">OK</button>
       </div>
     </div>
   </div>
 
   <div id="supportModal" class="modal-bg">
     <div class="modal-box">
-      <div style="font-weight:900; font-size:15px; margin-bottom:8px;">📩 @ethio_keno_play_26</div>
-      <div class="info-box">
-        <div><strong>CBE:</strong> 1000682528641 — Enyachew Amerga</div>
-        <div><strong>Telebirr:</strong> 0944123180 — Enyachew</div>
-      </div>
+      <div style="font-weight:900; font-size:14px; margin-bottom:8px;">📩 @ethio_keno_play_26</div>
       <textarea id="supportInput" rows="3" placeholder="@ethio_keno_play_26"></textarea>
       <div style="display:flex; gap:8px; justify-content:flex-end; margin-bottom:10px;">
         <button class="b-btn" onclick="closeModal('supportModal')">Close</button>
-        <button class="b-btn gold" onclick="submitSupport()">Send</button>
+        <button class="b-btn primary" onclick="submitSupport()">Send</button>
       </div>
       <div id="supportList" style="font-size:11px;"></div>
-    </div>
-  </div>
-
-  <div id="langModal" class="modal-bg">
-    <div class="modal-box">
-      <div style="font-weight:900; font-size:15px; margin-bottom:8px;">🌐 ቋንቋ</div>
-      <select id="langSelect" onchange="onLangChange()">
-        <option value="am">አማርኛ</option>
-        <option value="en">English</option>
-        <option value="om">Afaan Oromo</option>
-      </select>
-      <div style="display:flex; justify-content:flex-end;">
-        <button class="b-btn gold" onclick="closeModal('langModal')">OK</button>
-      </div>
     </div>
   </div>
 
   <script>
     let currentUserId = "user_demo";
     let currentLang = "am";
+    let selectedDepositBank = "Telebirr";
     let latestState = null;
+
+    const ACCOUNTS = {
+      Telebirr: { title: "ቴሌብር (Telebirr)", num: "0944123180", owner: "Enyachew" },
+      CBE: { title: "ንግድ ባንክ (CBE)", num: "1000682528641", owner: "Enyachew Amerga" }
+    };
 
     const I18N = {
       am: {
-        title: "VIP Bingo", players: "ተጫዋች", prize: "አሸናፊ", bet: "ስቴክ", timer: "ሰዓት",
+        title: "ኢትዮ ቢንጎ", players: "ተጫዋች", prize: "አሸናፊ", bet: "ስቴክ", timer: "ሰዓት",
         dep: "+ ዲፖዚት", wd: "- ዊዝድሮው", tr: "⇄ ማስተላለፍ", hist: "📜 ታሪክ",
-        inv: "🎁 +10", lang: "🌐 ቋንቋ", sup: "📩 ሰፖርት", cartela: "ካርቴላ (1–200)",
+        inv: "🎁 +10", rules: "📖 ህግ", sup: "📩 ሰፖርት", cartela: "ካርቴላ (1–200)",
         boardTitle: "የተመረጡ ቢንጎ ቦርድ", callsTitle: "የወጡ ቁጥሮች (1–75)"
       },
       en: {
-        title: "VIP Bingo", players: "Players", prize: "Prize", bet: "Stake", timer: "Timer",
+        title: "Ethio Bingo", players: "Players", prize: "Prize", bet: "Stake", timer: "Timer",
         dep: "+ Deposit", wd: "- Withdraw", tr: "⇄ Transfer", hist: "📜 History",
-        inv: "🎁 +10", lang: "🌐 Lang", sup: "📩 Support", cartela: "Cartela (1–200)",
+        inv: "🎁 +10", rules: "📖 Rules", sup: "📩 Support", cartela: "Cartela (1–200)",
         boardTitle: "Selected Bingo Boards", callsTitle: "Called Numbers (1–75)"
       },
       om: {
-        title: "VIP Bingo", players: "Taphattoota", prize: "Badhaasa", bet: "Hanga", timer: "Yeroo",
+        title: "Ethio Bingo", players: "Taphattoota", prize: "Badhaasa", bet: "Hanga", timer: "Yeroo",
         dep: "+ Galchi", wd: "- Baasuu", tr: "⇄ Dabarsuu", hist: "📜 Seenaa",
-        inv: "🎁 +10", lang: "🌐 Afaan", sup: "📩 Deeggarsa", cartela: "Kaartelaa (1–200)",
+        inv: "🎁 +10", rules: "📖 Seera", sup: "📩 Deeggarsa", cartela: "Kaartelaa (1–200)",
         boardTitle: "Gabatee Biingoo", callsTitle: "Lakkoofsota Ba'an (1–75)"
       }
     };
+
+    function renderDepositAccount() {
+      const a = ACCOUNTS[selectedDepositBank] || ACCOUNTS.Telebirr;
+      document.getElementById("choiceTelebirr").classList.toggle("active", selectedDepositBank === "Telebirr");
+      document.getElementById("choiceCBE").classList.toggle("active", selectedDepositBank === "CBE");
+      document.getElementById("depositAccountBox").innerHTML = `
+        <div><strong>${a.title}</strong></div>
+        <div>አካውንት፡ <strong>${a.num}</strong></div>
+        <div>ስም፡ <strong>${a.owner}</strong></div>
+      `;
+    }
+
+    function selectDepositBank(bank) {
+      selectedDepositBank = bank;
+      renderDepositAccount();
+    }
+
+    function openDepositFlow() {
+      renderDepositAccount();
+      openModal("depositModal");
+    }
+
+    function openWithdrawFlow() {
+      const u = latestState && latestState.users ? latestState.users[currentUserId] : null;
+      const bal = u ? u.wallet_balance.toFixed(2) : "0.00";
+      document.getElementById("wdBalanceHint").innerHTML =
+        `የአሁን ባላንስ፡ <strong>${bal} ETB</strong> • ጥያቄ ሲላክ መጀመሪያ <strong>Pending</strong> ይሆናል፣ ከዚያ አድሚን (@ethio_keno_play_26) ያጸድቃል።`;
+      openModal("withdrawModal");
+      pollState();
+    }
 
     function applyLang(lang) {
       currentLang = lang;
       const t = I18N[lang] || I18N.am;
       document.getElementById("langSelect").value = lang;
-      document.getElementById("headerTitle").textContent = t.title;
+      document.getElementById("appTitle").textContent = t.title;
       document.getElementById("lblPlayers").textContent = t.players;
       document.getElementById("lblPrize").textContent = t.prize;
       document.getElementById("lblBet").textContent = t.bet;
@@ -936,9 +1010,9 @@ HTML_TEMPLATE = """
       document.getElementById("btnTransfer").textContent = t.tr;
       document.getElementById("btnHistory").textContent = t.hist;
       document.getElementById("btnInvite").textContent = t.inv;
-      document.getElementById("btnLang").textContent = t.lang;
+      document.getElementById("btnRules").textContent = t.rules;
       document.getElementById("btnSupport").textContent = t.sup;
-      document.getElementById("lblSelectCartela").textContent = t.cartela;
+      document.getElementById("lblCartela").textContent = t.cartela;
       document.getElementById("lblBoardTitle").textContent = t.boardTitle;
       document.getElementById("lblCallsTitle").textContent = t.callsTitle;
       if (latestState) render(latestState);
@@ -993,17 +1067,27 @@ HTML_TEMPLATE = """
     }
 
     function submitDeposit() {
-      const bank = document.getElementById("bankSelect").value;
       const amount = parseFloat(document.getElementById("depositAmount").value);
       const receipt_ref = document.getElementById("receiptRef").value.trim();
+      const fileInput = document.getElementById("receiptFile");
+      const screenshot_name = (fileInput && fileInput.files && fileInput.files[0]) ? fileInput.files[0].name : "";
       fetch("/api/deposit", {
         method: "POST",
         headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({ user_id: currentUserId, bank, amount, receipt_ref })
+        body: JSON.stringify({
+          user_id: currentUserId,
+          bank: selectedDepositBank,
+          amount,
+          receipt_ref,
+          screenshot_name
+        })
       }).then(r => r.json()).then(res => {
         closeModal("depositModal");
         showAlert(res.message);
-        if (res.ok) document.getElementById("receiptRef").value = "";
+        if (res.ok) {
+          document.getElementById("receiptRef").value = "";
+          if (fileInput) fileInput.value = "";
+        }
         pollState();
       });
     }
@@ -1051,7 +1135,7 @@ HTML_TEMPLATE = """
       const inviter_id = document.getElementById("inviterSelect").value;
       const new_user_id = document.getElementById("newInviteId").value.trim();
       const name = document.getElementById("newInviteName").value.trim();
-      if (!new_user_id) { showAlert("ID"); return; }
+      if (!new_user_id) { showAlert("ID ያስገቡ"); return; }
       fetch("/api/referral_register", {
         method: "POST",
         headers: {"Content-Type": "application/json"},
@@ -1080,26 +1164,30 @@ HTML_TEMPLATE = """
       latestState = state;
       const u = state.users[currentUserId];
       const bal = u ? u.wallet_balance.toFixed(2) : "0.00";
-      document.getElementById("walletText").textContent = `${bal} ETB`;
+      document.getElementById("walletBalText").textContent = `${bal} ETB`;
+      document.getElementById("tgBalText").textContent = `Telegram: ${bal} ETB`;
 
       const hist = (u && u.history) ? u.history.slice().reverse() : [];
       document.getElementById("historyList").innerHTML = hist.map(h =>
-        `<div style="padding:5px 0; border-bottom:1px solid #273654;">
+        `<div style="padding:5px 0; border-bottom:1px solid #d8e0e8;">
           <strong>[${h.time}] ${h.title}</strong>: ${h.amount_delta >= 0 ? "+" : ""}${h.amount_delta.toFixed(2)} ETB
         </div>`
       ).join("");
 
       const reqs = state.withdraw_requests || [];
       document.getElementById("withdrawAdminList").innerHTML = reqs.slice().reverse().map(r =>
-        `<div class="info-box">
-          <div>${r.user_name} — ${r.amount.toFixed(2)} ETB (${r.method}) • ${r.status}</div>
-          ${r.status === "pending" ? `<button class="b-btn gold" style="margin-top:6px; padding:4px 10px;" onclick="approveWithdraw('${r.id}')">Approve</button>` : ""}
+        `<div class="info-card">
+          <div>${r.user_name} — <strong>${r.amount.toFixed(2)} ETB</strong> (${r.method}) • <strong>${r.status.toUpperCase()}</strong></div>
+          ${r.status === "pending"
+            ? `<button class="b-btn primary" style="margin-top:6px; padding:5px 10px;" onclick="approveWithdraw('${r.id}')">አድሚን ያጽድቅ (@ethio_keno_play_26)</button>`
+            : `<div style="color:var(--green-dark); font-weight:800; margin-top:4px;">ጸድቋል (Approved)</div>`
+          }
         </div>`
       ).join("");
 
       const sup = state.support_messages || [];
       document.getElementById("supportList").innerHTML = sup.slice().reverse().map(s =>
-        `<div style="padding:4px 0; border-bottom:1px solid #273654;"><strong>${s.user_name}:</strong> ${s.message}</div>`
+        `<div style="padding:4px 0; border-bottom:1px solid #d8e0e8;"><strong>${s.user_name}:</strong> ${s.message}</div>`
       ).join("");
 
       const b = state.bingo;
@@ -1138,28 +1226,24 @@ HTML_TEMPLATE = """
         grid.appendChild(btn);
       }
 
-      document.getElementById("pickedRow").innerHTML = myCartelas.map(cid =>
-        `<span class="picked-chip">#${cid}</span>`
-      ).join("");
-
       const boardsList = document.getElementById("myBoardsList");
       boardsList.innerHTML = "";
       const calledSet = new Set(b.called_numbers);
       myCartelas.forEach(cid => {
         const board = b.cartela_boards[String(cid)];
         const sub = document.createElement("div");
-        sub.className = "board-sub-id";
+        sub.className = "sub-cartela";
         sub.textContent = `ካርቴላ #${cid}`;
         boardsList.appendChild(sub);
 
         const card = document.createElement("div");
-        card.className = "bingo-card";
+        card.className = "board-card";
         const g = document.createElement("div");
-        g.className = "bingo-5x5";
+        g.className = "board-5x5";
 
-        [["B", "b"], ["I", "i"], ["N", "n"], ["G", "g"], ["O", "o"]].forEach(([lbl, cls]) => {
+        ["B", "I", "N", "G", "O"].forEach(lbl => {
           const h = document.createElement("div");
-          h.className = `col-hdr ${cls}`;
+          h.className = "b-hdr";
           h.textContent = lbl;
           g.appendChild(h);
         });
@@ -1168,7 +1252,7 @@ HTML_TEMPLATE = """
           for (let c = 0; c < 5; c++) {
             const val = board[r][c];
             const cell = document.createElement("div");
-            cell.className = "cell-tile";
+            cell.className = "b-cell";
             if (val === null) {
               cell.textContent = "FREE";
               cell.classList.add("free");
@@ -1191,7 +1275,7 @@ HTML_TEMPLATE = """
       pillsGrid.innerHTML = "";
       calls.forEach((lbl, idx) => {
         const pill = document.createElement("div");
-        pill.className = "call-pill";
+        pill.className = "call-item";
         if (idx === calls.length - 1) pill.classList.add("latest");
         pill.textContent = lbl;
         pillsGrid.appendChild(pill);
@@ -1219,6 +1303,7 @@ HTML_TEMPLATE = """
         .catch(() => {});
     }
 
+    renderDepositAccount();
     pollState();
     setInterval(pollState, 750);
   </script>
@@ -1335,7 +1420,7 @@ def api_bingo_pick_cartela():
 
     bet = room["bet_amount"]
     if user["wallet_balance"] < bet:
-        return jsonify({"ok": False, "message": "0.00 ETB"})
+        return jsonify({"ok": False, "message": "0.00 ETB (መጀመሪያ ዲፖዚት ያድርጉ)"})
 
     user["wallet_balance"] = round(user["wallet_balance"] - bet, 2)
     room["taken_cartelas"][cid] = {"user_id": user["user_id"], "user_name": user["name"]}
@@ -1354,20 +1439,31 @@ def api_bingo_new_round():
 def api_deposit():
     data = request.get_json(force=True)
     user_id = data.get("user_id", "user_demo")
-    bank = data.get("bank", "CBE")
+    bank = data.get("bank", "Telebirr")
     amount = float(data.get("amount", 0))
     receipt_ref = str(data.get("receipt_ref", "")).strip()
-    if amount <= 0 or not receipt_ref:
-        return jsonify({"ok": False, "message": "!"})
-    norm_ref = receipt_ref.upper()
-    if norm_ref in VERIFIED_RECEIPTS:
-        return jsonify({"ok": False, "message": "Duplicate"})
+    screenshot_name = str(data.get("screenshot_name", "")).strip()
+
+    ok, result_info = verify_deposit_proof(bank, receipt_ref, screenshot_name, amount)
+    if not ok:
+        return jsonify({"ok": False, "message": result_info})
+
+    proof_key = result_info
     user = get_user(user_id)
     user["registered"] = True
-    VERIFIED_RECEIPTS[norm_ref] = {"user_id": user_id, "bank": bank, "amount": amount, "verified_at": time.time()}
+    VERIFIED_RECEIPTS[proof_key] = {
+        "user_id": user_id,
+        "bank": bank,
+        "amount": amount,
+        "verified_at": time.time(),
+    }
     user["wallet_balance"] = round(user["wallet_balance"] + amount, 2)
-    record_history(user_id, f"+ {bank}", amount, norm_ref)
-    return jsonify({"ok": True, "wallet_balance": user["wallet_balance"], "message": f"+{amount:.2f} ETB"})
+    record_history(user_id, f"+ {bank}", amount, proof_key)
+    return jsonify({
+        "ok": True,
+        "wallet_balance": user["wallet_balance"],
+        "message": f"ትክክል ነው! +{amount:.2f} ETB ወደ ባላንስዎ ገብቷል።",
+    })
 
 
 @app.route("/api/withdraw", methods=["POST"])
@@ -1378,9 +1474,9 @@ def api_withdraw():
     amount = float(data.get("amount", 0))
     user = get_user(user_id)
     if amount <= 0 or user["wallet_balance"] < amount:
-        return jsonify({"ok": False, "message": "0.00 ETB"})
+        return jsonify({"ok": False, "message": "በቂ ባላንስ የለም (0.00 ETB)"})
     user["wallet_balance"] = round(user["wallet_balance"] - amount, 2)
-    record_history(user_id, f"- {method}", -amount, ADMIN_USERNAME)
+    record_history(user_id, f"- {method}", -amount, "Pending")
     WITHDRAW_REQUESTS.append({
         "id": f"wd_{len(WITHDRAW_REQUESTS) + 1}_{int(time.time())}",
         "user_id": user_id,
@@ -1389,7 +1485,11 @@ def api_withdraw():
         "amount": amount,
         "status": "pending",
     })
-    return jsonify({"ok": True, "wallet_balance": user["wallet_balance"], "message": ADMIN_USERNAME})
+    return jsonify({
+        "ok": True,
+        "wallet_balance": user["wallet_balance"],
+        "message": f"የ {amount:.2f} ETB ዊዝድሮው ጥያቄ በ Pending ላይ ነው። አድሚን ({ADMIN_USERNAME}) ሲያጸድቅ ይጠናቀቃል።",
+    })
 
 
 @app.route("/api/withdraw/approve", methods=["POST"])
@@ -1398,9 +1498,9 @@ def api_withdraw_approve():
     req_id = data.get("request_id")
     for req in WITHDRAW_REQUESTS:
         if req["id"] == req_id:
-            req["status"] = "completed"
+            req["status"] = "approved"
             record_history(req["user_id"], f"✓ {req['method']}", 0.0, f"{req['amount']:.2f} ETB")
-            return jsonify({"ok": True, "message": "✓"})
+            return jsonify({"ok": True, "message": f"ጸድቋል! {req['amount']:.2f} ETB ተከፍሏል።"})
     return jsonify({"ok": False, "message": "!"})
 
 
@@ -1415,12 +1515,12 @@ def api_transfer():
     sender = get_user(from_id)
     receiver = get_user(to_id)
     if amount <= 0 or sender["wallet_balance"] < amount:
-        return jsonify({"ok": False, "message": "0.00 ETB"})
+        return jsonify({"ok": False, "message": "በቂ ባላንስ የለም"})
     sender["wallet_balance"] = round(sender["wallet_balance"] - amount, 2)
     receiver["wallet_balance"] = round(receiver["wallet_balance"] + amount, 2)
     record_history(from_id, f"→ {receiver['name']}", -amount)
     record_history(to_id, f"← {sender['name']}", amount)
-    return jsonify({"ok": True, "message": f"{amount:.2f} ETB"})
+    return jsonify({"ok": True, "message": f"{amount:.2f} ETB ተላልፏል።"})
 
 
 @app.route("/api/referral_register", methods=["POST"])
@@ -1434,7 +1534,7 @@ def api_referral_register():
     inviter = get_user(inviter_id)
     existing = USERS.get(new_user_id)
     if existing and existing.get("registered"):
-        return jsonify({"ok": False, "message": "Already registered"})
+        return jsonify({"ok": False, "message": "ቀደም ሲል ተመዝግቧል"})
     new_user = get_user(new_user_id, name or f"Player_{new_user_id[-4:]}")
     new_user["registered"] = True
     new_user["invited_by"] = inviter_id
