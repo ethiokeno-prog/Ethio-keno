@@ -1036,84 +1036,19 @@ HTML_TEMPLATE = """
   </style>
 </head>
 <body>
-  <div class="shell">
-    <!-- Outer Telegram Chat Header -->
-    <div class="top-bar">
-      <div class="brand-title" id="appTitle">ቢንጎ</div>
-      <select id="langSelect" class="top-sel" onchange="onLangChange()">
-        <option value="am">አማርኛ</option>
-        <option value="en">English</option>
-        <option value="ti">ትግርኛ</option>
-        <option value="om">Afaan Oromoo</option>
-      </select>
-    </div>
 
-    <!-- Outer Telegram Chat Area (Clean chat bubbles only; NO Mini App welcome box inside) -->
-    <div class="chat-area">
-      <!-- Before /start -->
-      <div id="botStartGate" class="tg-bubble" style="text-align:center; margin-top:24px;">
-        <div style="font-weight:900; font-size:15px; margin-bottom:6px;">Ethio-keno</div>
-        <div style="color:var(--muted); margin-bottom:12px;">
-          ቦቱን ለመጀመር ከታች ያለውን <strong>Start</strong> ይንኩ።
-        </div>
-        <button type="button" class="start-link-btn" style="width:100%; padding:12px; font-size:15px; border-radius:12px;" onclick="tapBotStart()">Start</button>
-      </div>
 
-      <!-- After /start: Ask user to register via Share Contact -->
-      <div id="registrationGate" class="hidden">
-        <div class="tg-bubble">
-          <div style="font-weight:900; margin-bottom:4px;">እንኳን ደህና መጡ!</div>
-          <div style="color:var(--muted);">
-            ለመመዝገብ ከታች ያለውን <strong>Share Contact</strong> በተን አንድ ጊዜ ይንኩ።
-          </div>
-        </div>
-        <div class="contact-sheet">
-          <button type="button" class="contact-share-btn" onclick="registerWithTelegramContact()">
-            📱 Share Contact & Register (09...)
-          </button>
-        </div>
-      </div>
-
-      <!-- After Registration: Outer Telegram Chat Welcome Message -->
-      <div id="outerBotHome" class="hidden">
-        <div class="tg-bubble">
-          <div style="font-weight:900; margin-bottom:4px;">እንኳን ደህና መጡ!</div>
-          <div id="outerWelcomeText" style="color:var(--muted);">
-            ተመዝግበዋል (+10 ETB)። ከታች ካሉት ሜኑዎች ይጠቀሙ።
-          </div>
-        </div>
-      </div>
-    </div>
-
-    <!-- Chat Composer Bar with Grid Menu Toggle Button -->
-    <div style="background:var(--white); border-top:1px solid var(--border); padding:6px 8px; display:flex; align-items:center; gap:6px;">
-      
-      <div style="flex:1; background:var(--soft); border:1px solid var(--border); border-radius:16px; padding:6px 10px; font-size:12px; color:var(--muted);">Message</div>
-      <button type="button" title="Menu" onclick="toggleChatMenuDrawer()" style="width:32px; height:32px; border-radius:50%; border:2px solid #16a34a; background:#f0fdf4; color:#0f172a; font-size:13px; font-weight:900; cursor:pointer; display:flex; align-items:center; justify-content:center;">⊞</button>
-    </div>
-
-    <!-- Outer Telegram Reply Keyboard / Menu (Shown ONLY after registration when outside game) -->
-    <div id="bottomMenuWrap" class="bottom-menu-wrap hidden">
-      <div class="menu-two-col">
-        <button class="m-btn play-primary" id="menuPlayStart" onclick="openGameView()">🎮 Play Bingo (Start)</button>
-        <button class="m-btn" id="menuBalance" onclick="openBalanceModal()">💰 Balance</button>
-        <button class="m-btn" id="menuDeposit" onclick="openDepositFlow()">💳 Deposit</button>
-        <button class="m-btn" id="menuWithdraw" onclick="openWithdrawFlow()">💸 Withdraw</button>
-        <button class="m-btn" id="menuTransfer" onclick="openModal('transferModal')">⇄ Transfer</button>
-        <button class="m-btn" id="menuHistory" onclick="openModal('historyModal')">📜 History</button>
-        <button class="m-btn" id="menuInvite" onclick="openModal('referralModal')">👥 Invite</button>
-        <button class="m-btn" id="menuLangBtn" onclick="cycleLanguage()">🌐 Language</button>
-      </div>
-      <button class="menu-full-btn" id="menuHelpRules" onclick="openModal('rulesModal')">🆘 Help & Rules</button>
-    </div>
-  </div>
-
-  <!-- Mini App Sheet / Game View (Opened ONLY when Play Bingo (Start) / Play Now is tapped) -->
-  <div id="gameSection" class="modal-bg">
-    <div class="modal-box" style="max-width:440px; width:100%; background:var(--chat-bg);">
+  <!-- Direct Mini App Game View -->
+  <div id="gameSection" class="modal-bg open" style="position:relative; inset:auto; background:transparent; padding:8px; display:flex;">
+    <div class="modal-box" style="max-width:440px; width:100%; max-height:none; background:var(--chat-bg);">
       <div class="back-lobby-bar">
         <span id="liveBingoTitle" style="font-size:12px; font-weight:900;">🎮 ቀጥታ ቢንጎ</span>
-        <button type="button" class="b-btn" style="padding:4px 9px;" onclick="backToOuterMenu()">← Menu</button>
+        <select id="gameLangSelect" class="top-sel" onchange="onGameLangChange()">
+          <option value="am">አማርኛ</option>
+          <option value="en">English</option>
+          <option value="ti">ትግርኛ</option>
+          <option value="om">Afaan Oromoo</option>
+        </select>
       </div>
       <div class="stats-grid">
         <div class="stat-card">
@@ -1613,6 +1548,8 @@ HTML_TEMPLATE = """
       };
       const lSel = document.getElementById("langSelect");
       if (lSel) lSel.value = currentLang;
+      const gSel = document.getElementById("gameLangSelect");
+      if (gSel) gSel.value = currentLang;
       setText("appTitle", t.title);
       setText("lblPlayers", t.players);
       setText("lblPrize", t.prize);
@@ -1668,7 +1605,7 @@ HTML_TEMPLATE = """
       openModal("alertModal");
     }
     function openModal(id) {
-      if (id !== "alertModal" && !isUserUnlocked()) return;
+      
       // Always close game overlay when opening outer chat menu actions
       if (id !== "gameSection" && id !== "alertModal") {
         gameVisible = false;
@@ -1909,22 +1846,10 @@ HTML_TEMPLATE = """
 
     function render(state) {
       latestState = state;
-      const u = state.users[currentUserId];
-      const isStarted = Boolean(u && u.started);
-      const isReg = Boolean(u && u.registered);
+      const gSec = document.getElementById("gameSection");
+      if (gSec) gSec.classList.add("open");
 
-      document.getElementById("botStartGate").classList.toggle("hidden", isStarted);
-      document.getElementById("registrationGate").classList.toggle("hidden", !isStarted || isReg);
-      const showOuter = isStarted && isReg;
-      const showGame = isStarted && isReg && gameVisible;
-      document.getElementById("outerBotHome").classList.toggle("hidden", !showOuter);
-      document.getElementById("bottomMenuWrap").classList.toggle("hidden", !showOuter);
-      document.getElementById("gameSection").classList.toggle("open", showGame);
-
-      if (!(isStarted && isReg)) {
-        return;
-      }
-
+      const u = state.users ? state.users[currentUserId] : null;
       const hist = (u && u.history) ? u.history.slice().reverse() : [];
       document.getElementById("historyList").innerHTML = hist.map(h =>
         `<div style="padding:5px 0; border-bottom:1px solid #cbd5e1;">
@@ -2203,20 +2128,26 @@ def handle_telegram_update(update: dict):
         phone = str(contact.get("phone_number") or "").strip()
         c_name = " ".join([p for p in [contact.get("first_name"), contact.get("last_name")] if p]) or full_name
         user["started"] = True
-        first_reg = not bool(user.get("registered"))
+        if user.get("registered"):
+            tg_api_call("sendMessage", {
+                "chat_id": chat_id,
+                "text": f"ቀደም ብለው ተመዝግበዋል {user['name'] or c_name}። ባላንስ: {user['wallet_balance']:.2f} ETB",
+                "reply_markup": build_tg_reply_keyboard(lang, WEBAPP_URL),
+            })
+            return
         user["registered"] = True
         user["name"] = c_name
         if phone:
             user["phone"] = phone
         bonus_msg = ""
-        if first_reg and not user.get("welcome_bonus_claimed"):
+        if not user.get("welcome_bonus_claimed"):
             user["welcome_bonus_claimed"] = True
             user["wallet_balance"] = round(user["wallet_balance"] + WELCOME_BONUS_ETB, 2)
-            record_history(tg_uid, "Welcome Bonus (+10 ETB)", WELCOME_BONUS_ETB, "Telegram contact registration")
+            record_history(tg_uid, "Welcome Bonus (+10 ETB)", WELCOME_BONUS_ETB, "One-time welcome bonus on registration")
             bonus_msg = f"\n🎁 +{WELCOME_BONUS_ETB:.0f} ETB Welcome Bonus!"
         tg_api_call("sendMessage", {
             "chat_id": chat_id,
-            "text": f"ተመዝግበዋል ({c_name})!{bonus_msg}\nከታች ባለው ሜኑ ይጠቀሙ፦",
+            "text": f"እንኳን ደህና መጡ {c_name}! ተመዝግበዋል!{bonus_msg}\nከታች ባሉት አዝራሮች ይጠቀሙ፦",
             "reply_markup": build_tg_reply_keyboard(lang, WEBAPP_URL),
         })
         return
@@ -2340,23 +2271,30 @@ def api_register_contact():
     if not user.get("started"):
         user["started"] = True
 
-    first_registration = not bool(user.get("registered"))
+    if user.get("registered"):
+        return jsonify({
+            "ok": True,
+            "already_registered": True,
+            "wallet_balance": user["wallet_balance"],
+            "message": f"ቀደም ብለው ተመዝግበዋል። ቦነስ አንድ ጊዜ ብቻ ነው የሚሰጠው። (ባላንስ: {user['wallet_balance']:.2f} ETB)",
+        })
+
     user["name"] = name
     if phone:
         user["phone"] = phone
     user["registered"] = True
 
     bonus_text = ""
-    if first_registration and not user.get("welcome_bonus_claimed"):
+    if not user.get("welcome_bonus_claimed"):
         user["welcome_bonus_claimed"] = True
         user["wallet_balance"] = round(user["wallet_balance"] + WELCOME_BONUS_ETB, 2)
-        record_history(user_id, "Welcome Bonus (+10 ETB)", WELCOME_BONUS_ETB, "First time /start registration")
-        bonus_text = f" የመጀመሪያ ጊዜ ምዝገባ ስለሆነ +{WELCOME_BONUS_ETB:.0f} ETB ተሰጥቶዎታል።"
+        record_history(user_id, "Welcome Bonus (+10 ETB)", WELCOME_BONUS_ETB, "One-time welcome bonus on first registration")
+        bonus_text = f" የመጀመሪያ ጊዜ ምዝገባ ስለሆነ አንድ ጊዜ ብቻ +{WELCOME_BONUS_ETB:.0f} ETB ተሰጥቶዎታል።"
 
     return jsonify({
         "ok": True,
         "wallet_balance": user["wallet_balance"],
-        "message": f"ተመዝግበዋል! ከታች ባለው ሜኑ Deposit፣ Withdraw፣ History፣ Invite፣ Language፣ Help & Rules ወይም Play Bingo (Start) መጠቀም ይችላሉ።{bonus_text}",
+        "message": f"ተመዝግበዋል!{bonus_text}",
     })
 
 
