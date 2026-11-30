@@ -9,7 +9,6 @@ app = Flask(__name__)
 
 # ==========================================
 # FIXED GLOBAL CLOCK & ROUND SCHEDULE
-# Everyone sees the exact same synchronized timer
 # ==========================================
 SELECT_DURATION_SEC = 45
 DRAW_INTERVAL_SEC = 2.0
@@ -86,6 +85,7 @@ def format_call(num: int) -> str:
 
 # ==========================================
 # ACCOUNTS, REFERRALS, ADMIN & SYSTEM STATE
+# Single account per user (user_demo)
 # ==========================================
 PAYMENT_ACCOUNTS = {
     "CBE": {
@@ -103,25 +103,8 @@ PAYMENT_ACCOUNTS = {
 USERS: Dict[str, dict] = {
     "user_demo": {
         "user_id": "user_demo",
-        "name": "Player 1",
-        "wallet_balance": 0.0,
-        "registered": True,
-        "invited_by": None,
-        "referral_bonus_given": False,
-        "history": [],
-    },
-    "user_2": {
-        "user_id": "user_2",
-        "name": "Player 2",
-        "wallet_balance": 0.0,
-        "registered": True,
-        "invited_by": None,
-        "referral_bonus_given": False,
-        "history": [],
-    },
-    "user_3": {
-        "user_id": "user_3",
-        "name": "Player 3",
+        "name": "Player",
+        "phone": "",
         "wallet_balance": 0.0,
         "registered": True,
         "invited_by": None,
@@ -185,6 +168,7 @@ def get_user(user_id: str, name: Optional[str] = None) -> dict:
         USERS[user_id] = {
             "user_id": user_id,
             "name": name or f"Player_{user_id[-4:]}",
+            "phone": "",
             "wallet_balance": 0.0,
             "registered": False,
             "invited_by": None,
@@ -194,6 +178,20 @@ def get_user(user_id: str, name: Optional[str] = None) -> dict:
     elif name:
         USERS[user_id]["name"] = name
     return USERS[user_id]
+
+
+def find_user_by_phone_or_id(target: str) -> Optional[dict]:
+    clean = (target or "").strip()
+    if not clean:
+        return None
+    if clean in USERS:
+        return USERS[clean]
+    norm = clean.replace(" ", "").replace("-", "")
+    for u in USERS.values():
+        uphone = (u.get("phone") or "").replace(" ", "").replace("-", "")
+        if uphone and uphone == norm:
+            return u
+    return None
 
 
 def calculate_room_prize(room: dict) -> Tuple[float, float, int]:
@@ -337,7 +335,7 @@ def verify_deposit_proof(
 
 
 # ==========================================
-# BINGO — CLEAN MENU BUTTONS + NO EXTRA TEXT AROUND WIN
+# BINGO — CLEAN GAME SCREEN + TELEGRAM MENU BUTTONS
 # ==========================================
 HTML_TEMPLATE = """
 <!DOCTYPE html>
@@ -358,6 +356,7 @@ HTML_TEMPLATE = """
       --green-dark: #115e59;
       --gold: #d97706;
       --blue: #1d4ed8;
+      --red: #dc2626;
     }
     * { box-sizing: border-box; font-family: "Noto Sans Ethiopic", system-ui, -apple-system, sans-serif; }
     body {
@@ -376,7 +375,7 @@ HTML_TEMPLATE = """
       border-right: 1px solid var(--border);
     }
 
-    /* Top Header */
+    /* Top Header (Single account, language switcher) */
     .top-bar {
       background: var(--white);
       border-bottom: 1px solid var(--border);
@@ -389,7 +388,6 @@ HTML_TEMPLATE = """
       z-index: 30;
     }
     .brand-title { font-weight: 900; font-size: 16px; color: var(--ink); }
-    .top-controls { display: flex; gap: 6px; }
     .top-sel {
       background: var(--soft);
       color: var(--ink);
@@ -400,7 +398,7 @@ HTML_TEMPLATE = """
       font-weight: 800;
     }
 
-    /* Clean Telegram-style Bot Menu Buttons (no extra surrounding text) */
+    /* Menu Buttons */
     .menu-buttons-wrap {
       padding: 8px 12px;
       background: var(--soft);
@@ -738,6 +736,11 @@ HTML_TEMPLATE = """
       color: #ffffff;
       border: none;
     }
+    .b-btn.danger {
+      background: var(--red);
+      color: #ffffff;
+      border: none;
+    }
     .b-btn.gold {
       background: var(--gold);
       color: #ffffff;
@@ -792,21 +795,14 @@ HTML_TEMPLATE = """
   <div class="shell">
     <div class="top-bar">
       <div class="brand-title" id="appTitle">ቢንጎ</div>
-      <div class="top-controls">
-        <select id="userSelect" class="top-sel" onchange="onUserChange()">
-          <option value="user_demo">Player 1</option>
-          <option value="user_2">Player 2</option>
-          <option value="user_3">Player 3</option>
-        </select>
-        <select id="langSelect" class="top-sel" onchange="onLangChange()">
-          <option value="am">አማርኛ</option>
-          <option value="om">Afaan Oromo</option>
-          <option value="en">English</option>
-        </select>
-      </div>
+      <select id="langSelect" class="top-sel" onchange="onLangChange()">
+        <option value="am">አማርኛ</option>
+        <option value="om">Afaan Oromo</option>
+        <option value="en">English</option>
+      </select>
     </div>
 
-    <!-- Clean Menu Buttons -->
+    <!-- Menu Buttons -->
     <div class="menu-buttons-wrap">
       <div class="menu-two-col">
         <button class="m-btn play-primary" id="menuPlayStart" onclick="scrollToGame()">🎮 Play Bingo (Start)</button>
@@ -900,7 +896,7 @@ HTML_TEMPLATE = """
     </div>
   </div>
 
-  <!-- Deposit Modal -->
+  <!-- Deposit Modal: Choose Telebirr or CBE -> Get Account/Phone -> Enter Amount -> Upload Screenshot -> Verify -->
   <div id="depositModal" class="modal-bg">
     <div class="modal-box">
       <div style="font-weight:900; font-size:14px; margin-bottom:6px;" id="depTitle">💳 Deposit</div>
@@ -919,21 +915,21 @@ HTML_TEMPLATE = """
     </div>
   </div>
 
-  <!-- Withdraw Modal -->
+  <!-- Withdraw Modal: Choose Telebirr or CBE -> Account/Phone + Name + Amount -> Done (Pending to Admin) -> Approve / Reject -->
   <div id="withdrawModal" class="modal-bg">
     <div class="modal-box">
       <div style="font-weight:900; font-size:14px; margin-bottom:6px;" id="wdTitle">💸 Withdraw</div>
       <div id="wdBalanceHint" class="info-card"></div>
-      <select id="withdrawMethod">
-        <option value="Telebirr">Telebirr</option>
-        <option value="CBE">CBE</option>
-      </select>
+      <div class="choice-row">
+        <button type="button" id="wdChoiceTelebirr" class="choice-btn active" onclick="selectWithdrawBank('Telebirr')">Telebirr</button>
+        <button type="button" id="wdChoiceCBE" class="choice-btn" onclick="selectWithdrawBank('CBE')">CBE</button>
+      </div>
       <input type="number" id="withdrawAmount" value="20" min="1" placeholder="Amount (ETB)" />
-      <input type="text" id="withdrawAccount" placeholder="Account / Phone" />
+      <input type="text" id="withdrawAccount" placeholder="09... / Account" />
       <input type="text" id="withdrawFullName" placeholder="Full Name" />
       <div style="display:flex; gap:8px; justify-content:flex-end; margin-bottom:10px;">
         <button class="b-btn" onclick="closeModal('withdrawModal')">Close</button>
-        <button class="b-btn gold" id="wdSubmitBtn" onclick="submitWithdraw()">Continue</button>
+        <button class="b-btn gold" id="wdSubmitBtn" onclick="submitWithdraw()">Done</button>
       </div>
       <div id="withdrawAdminList"></div>
     </div>
@@ -943,21 +939,21 @@ HTML_TEMPLATE = """
     <div class="modal-box">
       <div style="font-weight:900; font-size:14px; margin-bottom:8px;">💰 Balance</div>
       <div id="balanceDetailCard" class="info-card"></div>
-      <div style="display:flex; justify-content:flex-end;">
+      <div style="display:flex; gap:6px; justify-content:space-between; flex-wrap:wrap;">
+        <button class="b-btn" onclick="closeModal('balanceModal'); openDepositFlow();">💳 Deposit</button>
+        <button class="b-btn" onclick="closeModal('balanceModal'); openWithdrawFlow();">💸 Withdraw</button>
+        <button class="b-btn" onclick="closeModal('balanceModal'); openModal('transferModal');">⇄ Transfer</button>
         <button class="b-btn primary" onclick="closeModal('balanceModal')">OK</button>
       </div>
     </div>
   </div>
 
+  <!-- Transfer Modal: Send by phone number (09...) from current balance -->
   <div id="transferModal" class="modal-bg">
     <div class="modal-box">
       <div style="font-weight:900; font-size:14px; margin-bottom:8px;">⇄ Transfer</div>
-      <select id="transferTo">
-        <option value="user_2">Player 2</option>
-        <option value="user_3">Player 3</option>
-        <option value="user_demo">Player 1</option>
-      </select>
-      <input type="number" id="transferAmount" value="10" min="1" />
+      <input type="text" id="transferPhone" placeholder="09..." />
+      <input type="number" id="transferAmount" value="10" min="1" placeholder="Amount (ETB)" />
       <div style="display:flex; gap:8px; justify-content:flex-end;">
         <button class="b-btn" onclick="closeModal('transferModal')">Close</button>
         <button class="b-btn primary" onclick="submitTransfer()">Send</button>
@@ -975,7 +971,7 @@ HTML_TEMPLATE = """
     </div>
   </div>
 
-  <!-- Invite / Referral Registration Modal -->
+  <!-- Invite / Referral Registration Modal (+10 ETB once per new user) -->
   <div id="referralModal" class="modal-bg">
     <div class="modal-box">
       <div style="font-weight:900; font-size:14px; margin-bottom:8px;">👥 Invite (+10 ETB)</div>
@@ -986,11 +982,6 @@ HTML_TEMPLATE = """
           <button type="button" class="b-btn" style="padding:4px 8px;" onclick="copyInviteLink()">Copy</button>
         </div>
       </div>
-      <select id="inviterSelect" onchange="updateInviteLinkPreview()">
-        <option value="user_demo">Player 1</option>
-        <option value="user_2">Player 2</option>
-        <option value="user_3">Player 3</option>
-      </select>
       <input type="text" id="newInviteId" placeholder="New User ID" />
       <input type="text" id="newInviteName" placeholder="Full Name" />
       <div style="display:flex; gap:8px; justify-content:flex-end;">
@@ -1019,8 +1010,13 @@ HTML_TEMPLATE = """
   <div id="supportModal" class="modal-bg">
     <div class="modal-box">
       <div style="font-weight:900; font-size:14px; margin-bottom:8px;">📩 @ethio_keno_play_26</div>
-      <div class="info-card">Admin: <strong>@ethio_keno_play_26</strong></div>
-      <textarea id="supportInput" rows="3" placeholder="@ethio_keno_play_26"></textarea>
+      <div class="info-card">
+        <div>Support Account: <strong>@ethio_keno_play_26</strong></div>
+        <div style="margin-top:6px;">
+          <a href="https://t.me/ethio_keno_play_26" target="_blank" rel="noopener noreferrer" style="display:inline-block; background:#1d4ed8; color:#fff; text-decoration:none; padding:6px 10px; border-radius:7px; font-weight:800; font-size:12px;">Open Telegram Support (@ethio_keno_play_26)</a>
+        </div>
+      </div>
+      <textarea id="supportInput" rows="3" placeholder="Write to @ethio_keno_play_26..."></textarea>
       <div style="display:flex; gap:8px; justify-content:flex-end; margin-bottom:10px;">
         <button class="b-btn" onclick="closeModal('supportModal')">Close</button>
         <button class="b-btn primary" onclick="submitSupport()">Send</button>
@@ -1030,9 +1026,10 @@ HTML_TEMPLATE = """
   </div>
 
   <script>
-    let currentUserId = "user_demo";
+    const currentUserId = "user_demo";
     let currentLang = "am";
     let selectedDepositBank = "Telebirr";
+    let selectedWithdrawBank = "Telebirr";
     let latestState = null;
     let voiceEnabled = true;
     let lastSpokenCall = "";
@@ -1117,9 +1114,8 @@ HTML_TEMPLATE = """
     }
 
     function updateInviteLinkPreview() {
-      const inv = document.getElementById("inviterSelect").value;
       document.getElementById("inviteLinkText").textContent =
-        `https://t.me/ethio_bingo_play_26_bot?start=inv_${inv}`;
+        `https://t.me/ethio_bingo_play_26_bot?start=inv_${currentUserId}`;
     }
 
     function copyInviteLink() {
@@ -1149,6 +1145,14 @@ HTML_TEMPLATE = """
       renderDepositAccount();
     }
 
+    function selectWithdrawBank(bank) {
+      selectedWithdrawBank = bank;
+      document.getElementById("wdChoiceTelebirr").classList.toggle("active", bank === "Telebirr");
+      document.getElementById("wdChoiceCBE").classList.toggle("active", bank === "CBE");
+      document.getElementById("withdrawAccount").placeholder =
+        bank === "Telebirr" ? "09..." : "CBE Account";
+    }
+
     function openDepositFlow() {
       renderDepositAccount();
       openModal("depositModal");
@@ -1158,6 +1162,7 @@ HTML_TEMPLATE = """
       const u = latestState && latestState.users ? latestState.users[currentUserId] : null;
       const bal = u ? u.wallet_balance.toFixed(2) : "0.00";
       document.getElementById("wdBalanceHint").innerHTML = `<strong>${bal} ETB</strong>`;
+      selectWithdrawBank(selectedWithdrawBank);
       openModal("withdrawModal");
       pollState();
     }
@@ -1165,9 +1170,10 @@ HTML_TEMPLATE = """
     function openBalanceModal() {
       const u = latestState && latestState.users ? latestState.users[currentUserId] : null;
       const bal = u ? u.wallet_balance.toFixed(2) : "0.00";
-      const name = u ? u.name : currentUserId;
+      const count = (u && u.history) ? u.history.length : 0;
       document.getElementById("balanceDetailCard").innerHTML =
-        `<div><strong>${name}</strong>: <strong>${bal} ETB</strong></div>`;
+        `<div style="font-size:15px;"><strong>${bal} ETB</strong></div>
+         <div style="font-size:11px; color:var(--muted); margin-top:4px;">Transactions: ${count}</div>`;
       openModal("balanceModal");
     }
 
@@ -1222,11 +1228,6 @@ HTML_TEMPLATE = """
     }
     function closeModal(id) { document.getElementById(id).classList.remove("open"); }
 
-    function onUserChange() {
-      currentUserId = document.getElementById("userSelect").value;
-      pollState();
-    }
-
     function onBetChange() {
       const bet = parseFloat(document.getElementById("betSelect").value);
       fetch("/api/bingo/set_bet", {
@@ -1274,14 +1275,19 @@ HTML_TEMPLATE = """
     }
 
     function submitWithdraw() {
-      const method = document.getElementById("withdrawMethod").value;
       const amount = parseFloat(document.getElementById("withdrawAmount").value);
       const account_number = document.getElementById("withdrawAccount").value.trim();
       const full_name = document.getElementById("withdrawFullName").value.trim();
       fetch("/api/withdraw", {
         method: "POST",
         headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({ user_id: currentUserId, method, amount, account_number, full_name })
+        body: JSON.stringify({
+          user_id: currentUserId,
+          method: selectedWithdrawBank,
+          amount,
+          account_number,
+          full_name
+        })
       }).then(r => r.json()).then(res => {
         closeModal("withdrawModal");
         showAlert(res.message);
@@ -1304,29 +1310,40 @@ HTML_TEMPLATE = """
       });
     }
 
-    function submitTransfer() {
-      const to_user_id = document.getElementById("transferTo").value;
-      const amount = parseFloat(document.getElementById("transferAmount").value);
-      fetch("/api/transfer", {
+    function rejectWithdraw(reqId) {
+      fetch("/api/withdraw/reject", {
         method: "POST",
         headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({ from_user_id: currentUserId, to_user_id, amount })
+        body: JSON.stringify({ request_id: reqId })
       }).then(r => r.json()).then(res => {
-        closeModal("transferModal");
         showAlert(res.message);
         pollState();
       });
     }
 
+    function submitTransfer() {
+      const phone = document.getElementById("transferPhone").value.trim();
+      const amount = parseFloat(document.getElementById("transferAmount").value);
+      fetch("/api/transfer", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({ from_user_id: currentUserId, phone, amount })
+      }).then(r => r.json()).then(res => {
+        closeModal("transferModal");
+        showAlert(res.message);
+        if (res.ok) document.getElementById("transferPhone").value = "";
+        pollState();
+      });
+    }
+
     function submitReferral() {
-      const inviter_id = document.getElementById("inviterSelect").value;
       const new_user_id = document.getElementById("newInviteId").value.trim();
       const name = document.getElementById("newInviteName").value.trim();
       if (!new_user_id) { showAlert("ID"); return; }
       fetch("/api/referral_register", {
         method: "POST",
         headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({ inviter_id, new_user_id, name })
+        body: JSON.stringify({ inviter_id: currentUserId, new_user_id, name })
       }).then(r => r.json()).then(res => {
         closeModal("referralModal");
         showAlert(res.message);
@@ -1397,14 +1414,17 @@ HTML_TEMPLATE = """
         const copyVal = `${r.account_number} - ${r.full_name} (${r.amount.toFixed(2)} ETB)`;
         const safeCopy = copyVal.replace(/'/g, "\'");
         return `<div class="info-card">
-          <div><strong>${r.user_name}</strong> • <strong>${r.amount.toFixed(2)} ETB</strong> (${r.method}) • <strong>${r.status.toUpperCase()}</strong></div>
+          <div><strong>${r.amount.toFixed(2)} ETB</strong> (${r.method}) • <strong>${r.status.toUpperCase()}</strong></div>
           <div class="copy-row">
             <span><strong>${r.account_number}</strong> | <strong>${r.full_name}</strong></span>
             <button type="button" class="b-btn" style="padding:4px 8px;" onclick="copyText('${safeCopy}')">Copy</button>
           </div>
           ${r.status === "pending"
-            ? `<button class="b-btn primary" style="margin-top:6px; padding:5px 10px;" onclick="approveWithdraw('${r.id}')">Approve</button>`
-            : `<div style="color:var(--green-dark); font-weight:800; margin-top:4px;">Approved</div>`
+            ? `<div style="display:flex; gap:6px; margin-top:6px;">
+                 <button class="b-btn primary" style="padding:5px 10px;" onclick="approveWithdraw('${r.id}')">Approve</button>
+                 <button class="b-btn danger" style="padding:5px 10px;" onclick="rejectWithdraw('${r.id}')">Reject</button>
+               </div>`
+            : `<div style="color:${r.status === "approved" ? "var(--green-dark)" : "var(--red)"}; font-weight:800; margin-top:4px;">${r.status.toUpperCase()}</div>`
           }
         </div>`;
       }).join("");
@@ -1653,7 +1673,7 @@ def api_bingo_pick_cartela():
 
     bet = room["bet_amount"]
     if user["wallet_balance"] < bet:
-        return jsonify({"ok": False, "message": "0.00 ETB"})
+        return jsonify({"ok": False, "message": "በቂ ባላንስ የለህም"})
 
     user["wallet_balance"] = round(user["wallet_balance"] - bet, 2)
     room["taken_cartelas"][cid] = {"user_id": user["user_id"], "user_name": user["name"]}
@@ -1703,12 +1723,12 @@ def api_withdraw():
     user = get_user(user_id)
 
     if amount <= 0 or user["wallet_balance"] < amount:
-        return jsonify({"ok": False, "message": "በቂ ባላንስ የለም"})
+        return jsonify({"ok": False, "message": "በቂ ባላንስ የለህም"})
     if not account_number or not full_name:
         return jsonify({"ok": False, "message": "አካውንት / ስም"})
 
     user["wallet_balance"] = round(user["wallet_balance"] - amount, 2)
-    record_history(user_id, f"- {method}", -amount, "Pending")
+    record_history(user_id, f"- {method}", -amount, "Done (Pending)")
     WITHDRAW_REQUESTS.append({
         "id": f"wd_{len(WITHDRAW_REQUESTS) + 1}_{int(time.time())}",
         "user_id": user_id,
@@ -1722,7 +1742,7 @@ def api_withdraw():
     return jsonify({
         "ok": True,
         "wallet_balance": user["wallet_balance"],
-        "message": f"Pending ({amount:.2f} ETB) → {ADMIN_USERNAME}",
+        "message": f"Done — Pending ({amount:.2f} ETB) → {ADMIN_USERNAME}",
     })
 
 
@@ -1732,12 +1752,31 @@ def api_withdraw_approve():
     req_id = data.get("request_id")
     for req in WITHDRAW_REQUESTS:
         if req["id"] == req_id:
-            req["status"] = "approved"
-            record_history(req["user_id"], f"✓ {req['method']}", 0.0, f"{req['amount']:.2f} ETB")
-            record_history(req["user_id"], "ብሩ ገብቶልሃል", req["amount"], "Approved")
+            if req["status"] == "pending":
+                req["status"] = "approved"
+                record_history(req["user_id"], f"✓ {req['method']}", 0.0, f"{req['amount']:.2f} ETB")
+                record_history(req["user_id"], "ብሩ ገብቶልሃል", req["amount"], "Approved")
             return jsonify({
                 "ok": True,
                 "message": f"ብሩ ገብቶልሃል! {req['amount']:.2f} ETB",
+            })
+    return jsonify({"ok": False, "message": "!"})
+
+
+@app.route("/api/withdraw/reject", methods=["POST"])
+def api_withdraw_reject():
+    data = request.get_json(force=True)
+    req_id = data.get("request_id")
+    for req in WITHDRAW_REQUESTS:
+        if req["id"] == req_id:
+            if req["status"] == "pending":
+                req["status"] = "rejected"
+                u = get_user(req["user_id"])
+                u["wallet_balance"] = round(u["wallet_balance"] + req["amount"], 2)
+                record_history(req["user_id"], "የተሳሳተ ጥያቄ ነው", req["amount"], "Rejected (Refunded)")
+            return jsonify({
+                "ok": True,
+                "message": "የተሳሳተ ጥያቄ ነው",
             })
     return jsonify({"ok": False, "message": "!"})
 
@@ -1746,25 +1785,34 @@ def api_withdraw_approve():
 def api_transfer():
     data = request.get_json(force=True)
     from_id = data.get("from_user_id", "user_demo")
-    to_id = data.get("to_user_id")
+    phone = str(data.get("phone", "")).strip()
     amount = float(data.get("amount", 0))
-    if not to_id or from_id == to_id:
-        return jsonify({"ok": False, "message": "!"})
     sender = get_user(from_id)
-    receiver = get_user(to_id)
+
     if amount <= 0 or sender["wallet_balance"] < amount:
-        return jsonify({"ok": False, "message": "በቂ ባላንስ የለም"})
+        return jsonify({"ok": False, "message": "በቂ ባላንስ የለህም"})
+
+    clean_phone = phone.replace(" ", "").replace("-", "")
+    if not clean_phone:
+        return jsonify({"ok": False, "message": "09..."})
+
+    receiver = find_user_by_phone_or_id(clean_phone)
+    if not receiver:
+        rec_id = f"u_{clean_phone[-6:]}"
+        receiver = get_user(rec_id, clean_phone)
+        receiver["phone"] = clean_phone
+
     sender["wallet_balance"] = round(sender["wallet_balance"] - amount, 2)
     receiver["wallet_balance"] = round(receiver["wallet_balance"] + amount, 2)
-    record_history(from_id, f"→ {receiver['name']}", -amount)
-    record_history(to_id, f"← {sender['name']}", amount)
-    return jsonify({"ok": True, "message": f"{amount:.2f} ETB"})
+    record_history(from_id, f"→ {clean_phone}", -amount)
+    record_history(receiver["user_id"], f"← {clean_phone}", amount)
+    return jsonify({"ok": True, "message": f"→ {clean_phone} ({amount:.2f} ETB)"})
 
 
 @app.route("/api/referral_register", methods=["POST"])
 def api_referral_register():
     data = request.get_json(force=True)
-    inviter_id = data.get("inviter_id")
+    inviter_id = data.get("inviter_id", "user_demo")
     new_user_id = data.get("new_user_id", "").strip()
     name = data.get("name", "").strip()
     if not inviter_id or not new_user_id:
