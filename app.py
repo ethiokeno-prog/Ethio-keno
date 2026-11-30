@@ -1007,18 +1007,18 @@ HTML_TEMPLATE = """
 </head>
 <body>
   <div class="shell">
+    <!-- Outer Telegram Chat Header -->
     <div class="top-bar">
       <div class="brand-title" id="appTitle">ቢንጎ</div>
       <select id="langSelect" class="top-sel" onchange="onLangChange()">
         <option value="am">አማርኛ</option>
         <option value="en">English</option>
-        <option value="om">Afaan Oromoo</option>
         <option value="ti">ትግርኛ</option>
-        <option value="sid">Sidaamu Afoo</option>
-        <option value="gde">Gedeuffa</option>
+        <option value="om">Afaan Oromoo</option>
       </select>
     </div>
 
+    <!-- Outer Telegram Chat Area (Clean chat bubbles only; NO Mini App welcome box inside) -->
     <div class="chat-area">
       <!-- Before /start -->
       <div id="botStartGate" class="tg-bubble">
@@ -1029,12 +1029,12 @@ HTML_TEMPLATE = """
         <button type="button" class="start-link-btn" onclick="tapBotStart()">/start</button>
       </div>
 
-      <!-- After /start: One-tap Telegram contact registration (no typing required) -->
+      <!-- After /start: Ask user to register via Share Contact -->
       <div id="registrationGate" class="hidden">
         <div class="tg-bubble">
           <div style="font-weight:900; margin-bottom:4px;">እንኳን ደህና መጡ!</div>
           <div style="color:var(--muted);">
-            በቴሌግራም አካውንትዎ ለመመዝገብ ከታች ያለውን የስልክ ቁጥር ማጋሪያ በተን አንድ ጊዜ ብቻ ይንኩ (ምንም መጻፍ አያስፈልግም)።
+            ለመመዝገብ ከታች ያለውን <strong>Share Contact</strong> በተን አንድ ጊዜ ይንኩ።
           </div>
         </div>
         <div class="contact-sheet">
@@ -1044,95 +1044,19 @@ HTML_TEMPLATE = """
         </div>
       </div>
 
-      <!-- After Registration: Outer Bot Welcome / Ready Card -->
+      <!-- After Registration: Outer Telegram Chat Welcome Message + Play Now Button -->
       <div id="outerBotHome" class="hidden">
         <div class="tg-bubble">
-          <div style="font-weight:900; margin-bottom:4px;">እንኳን ደህና መጡ! / Welcome!</div>
-          <div style="color:var(--muted);">
-            ምዝገባዎ ተጠናቋል (+10 ETB ቦነስ)። ከታች ካሉት ሜኑዎች <strong>Deposit</strong>፣ <strong>Withdraw</strong>፣ <strong>Transfer</strong>፣ <strong>History</strong>፣ <strong>Invite</strong>፣ <strong>Language</strong> ወይም <strong>Help & Rules</strong> ይጠቀሙ፤ ወይም ጨዋታውን ለመጀመር <strong>Play Bingo (Start)</strong> ይጫኑ።
+          <div style="font-weight:900; margin-bottom:4px;">እንኳን ደህና መጡ!</div>
+          <div id="outerWelcomeText" style="color:var(--muted);">
+            ተመዝግበዋል (+10 ETB)። ከታች ካሉት በተኖች ይጠቀሙ ወይም ጨዋታውን ይጀምሩ።
           </div>
           <button type="button" class="play-now-bubble-btn" onclick="openGameView()">🎮 Play Now</button>
         </div>
       </div>
-
-      <!-- Inside Game View (Opened only when Play Bingo (Start) is tapped) -->
-      <div id="gameSection" class="hidden">
-        <div class="back-lobby-bar">
-          <span style="font-size:12px; font-weight:900;">🎮 Live Bingo</span>
-          <button type="button" class="b-btn" style="padding:4px 9px;" onclick="backToOuterMenu()">← Menu</button>
-        </div>
-        <div class="stats-grid">
-          <div class="stat-card">
-            <div class="stat-lbl" id="lblPlayers">Players</div>
-            <div class="stat-val" id="playersVal">0</div>
-          </div>
-          <div class="stat-card">
-            <div class="stat-lbl" id="lblPrize">Prize</div>
-            <div class="stat-val" id="prizeVal">0.00 ETB</div>
-          </div>
-          <div class="stat-card">
-            <div class="stat-lbl" id="lblBet">Stake</div>
-            <select id="betSelect" class="stat-sel" onchange="onBetChange()">
-              <option value="10">10 ETB</option>
-              <option value="20">20 ETB</option>
-              <option value="30">30 ETB</option>
-              <option value="50">50 ETB</option>
-              <option value="100">100 ETB</option>
-            </select>
-          </div>
-          <div class="stat-card">
-            <div class="stat-lbl" id="lblTimer">Timer</div>
-            <div class="stat-val" id="timerVal">45s</div>
-          </div>
-        </div>
-
-        <!-- Cartela Grid (1-200) during 45s countdown -->
-        <div id="selectPanel" class="card-box">
-          <div class="card-hdr">
-            <span id="lblCartela">Cartela (1–200)</span>
-            <input type="number" id="jumpCartelaInput" class="jump-input" min="1" max="200" placeholder="#1-200" oninput="renderCartelaGrid()" />
-            <span class="pill-tag">Max 2 • Auto</span>
-          </div>
-          <div id="cartelaGrid" class="cartela-grid"></div>
-        </div>
-
-        <!-- After 45s countdown: 1..75 ordered number grid beside 5x5 cartela boards -->
-        <div id="activeBoardPanel" class="hidden">
-          <div class="call-banner">
-            <div>
-              <div style="font-size:10px; font-weight:800; color:var(--muted);" id="lblCurrentCall">CURRENT CALL</div>
-              <div class="current-call" id="currentCallText">-</div>
-            </div>
-            <button type="button" id="voiceToggleBtn" class="voice-btn on" onclick="toggleVoice()">🔊 ON</button>
-          </div>
-
-          <div class="live-split">
-            <div class="master-card">
-              <div class="sec-title" style="margin-top:0;" id="lblMasterGrid">1–75</div>
-              <div id="master75Grid" class="master-5col"></div>
-            </div>
-
-            <div>
-              <div class="sec-title" style="margin-top:0;" id="lblBoardTitle">Cartela Board</div>
-              <div id="myBoardsList"></div>
-            </div>
-          </div>
-        </div>
-
-        <!-- Winner Card -->
-        <div id="winnerPanel" class="win-box hidden">
-          <div id="winnerDetails"></div>
-        </div>
-
-        <!-- Winning Formations / Patterns Section below the board -->
-        <div class="formations-box">
-          <div class="sec-title" style="margin:0;">የማሸነፊያ አወቃቀሮች (Winning Formations)</div>
-          <div id="formationsGrid" class="formations-grid"></div>
-        </div>
-      </div>
     </div>
 
-    <!-- Bottom Telegram Menu Keyboard (Shown ONLY after registration when outside game) -->
+    <!-- Outer Telegram Reply Keyboard / Menu (Shown ONLY after registration when outside game) -->
     <div id="bottomMenuWrap" class="bottom-menu-wrap hidden">
       <div class="menu-two-col">
         <button class="m-btn play-primary" id="menuPlayStart" onclick="openGameView()">🎮 Play Bingo (Start)</button>
@@ -1145,6 +1069,84 @@ HTML_TEMPLATE = """
         <button class="m-btn" id="menuLangBtn" onclick="cycleLanguage()">🌐 Language</button>
       </div>
       <button class="menu-full-btn" id="menuHelpRules" onclick="openModal('rulesModal')">🆘 Help & Rules</button>
+    </div>
+  </div>
+
+  <!-- Mini App Sheet / Game View (Opened ONLY when Play Bingo (Start) / Play Now is tapped) -->
+  <div id="gameSection" class="modal-bg">
+    <div class="modal-box" style="max-width:440px; width:100%; background:var(--chat-bg);">
+      <div class="back-lobby-bar">
+        <span style="font-size:12px; font-weight:900;">🎮 Live Bingo</span>
+        <button type="button" class="b-btn" style="padding:4px 9px;" onclick="backToOuterMenu()">✕ Close</button>
+      </div>
+      <div class="stats-grid">
+        <div class="stat-card">
+          <div class="stat-lbl" id="lblPlayers">Players</div>
+          <div class="stat-val" id="playersVal">0</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-lbl" id="lblPrize">Prize</div>
+          <div class="stat-val" id="prizeVal">0.00 ETB</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-lbl" id="lblBet">Stake</div>
+          <select id="betSelect" class="stat-sel" onchange="onBetChange()">
+            <option value="10">10 ETB</option>
+            <option value="20">20 ETB</option>
+            <option value="30">30 ETB</option>
+            <option value="50">50 ETB</option>
+            <option value="100">100 ETB</option>
+          </select>
+        </div>
+        <div class="stat-card">
+          <div class="stat-lbl" id="lblTimer">Timer</div>
+          <div class="stat-val" id="timerVal">45s</div>
+        </div>
+      </div>
+
+      <!-- Cartela Grid (1-200) during 45s countdown -->
+      <div id="selectPanel" class="card-box">
+        <div class="card-hdr">
+          <span id="lblCartela">Cartela (1–200)</span>
+          <input type="number" id="jumpCartelaInput" class="jump-input" min="1" max="200" placeholder="#1-200" oninput="renderCartelaGrid()" />
+          <span class="pill-tag">Max 2 • Auto</span>
+        </div>
+        <div id="cartelaGrid" class="cartela-grid"></div>
+      </div>
+
+      <!-- After 45s countdown: 1..75 ordered number grid beside 5x5 cartela boards -->
+      <div id="activeBoardPanel" class="hidden">
+        <div class="call-banner">
+          <div>
+            <div style="font-size:10px; font-weight:800; color:var(--muted);" id="lblCurrentCall">CURRENT CALL</div>
+            <div class="current-call" id="currentCallText">-</div>
+          </div>
+          <button type="button" id="voiceToggleBtn" class="voice-btn on" onclick="toggleVoice()">🔊 ON</button>
+        </div>
+
+        <div class="live-split">
+          <div class="master-card">
+            <div class="sec-title" style="margin-top:0;" id="lblMasterGrid">1–75</div>
+            <div id="master75Grid" class="master-5col"></div>
+          </div>
+
+          <div>
+            <div class="sec-title" style="margin-top:0;" id="lblBoardTitle">Cartela Board</div>
+            <div id="myBoardsList"></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Winner Card -->
+      <div id="winnerPanel" class="win-box hidden">
+        <div id="winnerDetails"></div>
+      </div>
+
+      <!-- Winning Formations / Patterns Section below the board -->
+      <div class="formations-box">
+        <div class="sec-title" style="margin:0;">የማሸነፊያ አወቃቀሮች (Winning Formations)</div>
+        <div id="formationsGrid" class="formations-grid"></div>
+      </div>
     </div>
   </div>
 
@@ -1346,7 +1348,8 @@ HTML_TEMPLATE = """
         langBtn: "🌐 Language", helpRules: "🆘 Help & Rules",
         players: "Players", prize: "Prize", bet: "Stake", timer: "Timer",
         cartela: "Cartela (1–200)", boardTitle: "Cartela Board",
-        currentCall: "CURRENT CALL"
+        currentCall: "CURRENT CALL",
+        welcomeMsg: "ተመዝግበዋል (+10 ETB)። ከታች ካሉት በተኖች ይጠቀሙ ወይም ጨዋታውን ይጀምሩ።"
       },
       en: {
         title: "Bingo", playStart: "🎮 Play Bingo (Start)",
@@ -1355,16 +1358,8 @@ HTML_TEMPLATE = """
         langBtn: "🌐 Language", helpRules: "🆘 Help & Rules",
         players: "Players", prize: "Prize", bet: "Stake", timer: "Timer",
         cartela: "Cartela (1–200)", boardTitle: "Cartela Board",
-        currentCall: "CURRENT CALL"
-      },
-      om: {
-        title: "Biingoo", playStart: "🎮 Play Bingo (Start)",
-        balance: "💰 Balance", deposit: "💳 Deposit", withdraw: "💸 Withdraw",
-        transfer: "⇄ Transfer", history: "📜 History", invite: "👥 Invite",
-        langBtn: "🌐 Language", helpRules: "🆘 Help & Rules",
-        players: "Players", prize: "Prize", bet: "Stake", timer: "Timer",
-        cartela: "Cartela (1–200)", boardTitle: "Cartela Board",
-        currentCall: "CURRENT CALL"
+        currentCall: "CURRENT CALL",
+        welcomeMsg: "Registered (+10 ETB). Use the menu buttons below or start the game."
       },
       ti: {
         title: "ቢንጎ", playStart: "🎮 Play Bingo (Start)",
@@ -1373,25 +1368,18 @@ HTML_TEMPLATE = """
         langBtn: "🌐 Language", helpRules: "🆘 Help & Rules",
         players: "Players", prize: "Prize", bet: "Stake", timer: "Timer",
         cartela: "Cartela (1–200)", boardTitle: "Cartela Board",
-        currentCall: "CURRENT CALL"
+        currentCall: "CURRENT CALL",
+        welcomeMsg: "ተመዝጊብኩም (+10 ETB)። ካብ ታሕቲ ዘለዉ መተሓላለፊ ተጠቀሙ ወይ ጸወታ ጀምሩ።"
       },
-      sid: {
+      om: {
         title: "Biingoo", playStart: "🎮 Play Bingo (Start)",
         balance: "💰 Balance", deposit: "💳 Deposit", withdraw: "💸 Withdraw",
         transfer: "⇄ Transfer", history: "📜 History", invite: "👥 Invite",
         langBtn: "🌐 Language", helpRules: "🆘 Help & Rules",
         players: "Players", prize: "Prize", bet: "Stake", timer: "Timer",
         cartela: "Cartela (1–200)", boardTitle: "Cartela Board",
-        currentCall: "CURRENT CALL"
-      },
-      gde: {
-        title: "Biingoo", playStart: "🎮 Play Bingo (Start)",
-        balance: "💰 Balance", deposit: "💳 Deposit", withdraw: "💸 Withdraw",
-        transfer: "⇄ Transfer", history: "📜 History", invite: "👥 Invite",
-        langBtn: "🌐 Language", helpRules: "🆘 Help & Rules",
-        players: "Players", prize: "Prize", bet: "Stake", timer: "Timer",
-        cartela: "Cartela (1–200)", boardTitle: "Cartela Board",
-        currentCall: "CURRENT CALL"
+        currentCall: "CURRENT CALL",
+        welcomeMsg: "Galmooftaniittu (+10 ETB). Tapha jalqabuuf ykn menuu gadii fayyadamaa."
       }
     };
 
@@ -1428,7 +1416,6 @@ HTML_TEMPLATE = """
       if (!isUserUnlocked()) return;
       gameVisible = true;
       if (latestState) render(latestState);
-      window.scrollTo({ top: 0, behavior: "smooth" });
     }
 
     function backToOuterMenu() {
@@ -1497,7 +1484,7 @@ HTML_TEMPLATE = """
     }
 
     function cycleLanguage() {
-      const order = ["am", "en", "om", "ti", "sid", "gde"];
+      const order = ["am", "en", "ti", "om"];
       const idx = order.indexOf(currentLang);
       const next = order[(idx + 1) % order.length];
       fetch("/api/set_language", {
@@ -1602,6 +1589,8 @@ HTML_TEMPLATE = """
       document.getElementById("menuInvite").textContent = t.invite;
       document.getElementById("menuLangBtn").textContent = t.langBtn;
       document.getElementById("menuHelpRules").textContent = t.helpRules;
+      const wEl = document.getElementById("outerWelcomeText");
+      if (wEl && t.welcomeMsg) wEl.textContent = t.welcomeMsg;
       if (latestState) render(latestState);
     }
 
@@ -1857,11 +1846,11 @@ HTML_TEMPLATE = """
 
       document.getElementById("botStartGate").classList.toggle("hidden", isStarted);
       document.getElementById("registrationGate").classList.toggle("hidden", !isStarted || isReg);
-      const showOuter = isStarted && isReg && !gameVisible;
+      const showOuter = isStarted && isReg;
       const showGame = isStarted && isReg && gameVisible;
       document.getElementById("outerBotHome").classList.toggle("hidden", !showOuter);
       document.getElementById("bottomMenuWrap").classList.toggle("hidden", !showOuter);
-      document.getElementById("gameSection").classList.toggle("hidden", !showGame);
+      document.getElementById("gameSection").classList.toggle("open", showGame);
 
       if (!(isStarted && isReg)) {
         return;
@@ -2076,7 +2065,7 @@ def api_register_contact():
 def api_set_language():
     data = request.get_json(force=True)
     lang = data.get("lang", "am")
-    if lang in ("am", "en", "om", "ti", "sid", "gde"):
+    if lang in ("am", "en", "ti", "om"):
         CURRENT_LANG["code"] = lang
     return jsonify({"ok": True, "lang": CURRENT_LANG["code"]})
 
