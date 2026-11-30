@@ -832,7 +832,30 @@ HTML_TEMPLATE = """
       margin-bottom: 8px;
     }
 
-    /* Bottom Telegram Menu Keyboard (Shown ONLY after registration) */
+    .play-now-bubble-btn {
+      width: 100%;
+      background: #4e9a51;
+      color: #ffffff;
+      border: none;
+      border-radius: 10px;
+      padding: 10px 12px;
+      font-size: 13px;
+      font-weight: 900;
+      cursor: pointer;
+      margin-top: 8px;
+    }
+    .back-lobby-bar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      background: var(--white);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 7px 10px;
+      margin-bottom: 8px;
+    }
+
+    /* Bottom Telegram Menu Keyboard (Shown ONLY after registration, on outer chat view) */
     .bottom-menu-wrap {
       background: var(--soft);
       border-top: 1px solid var(--border);
@@ -873,9 +896,9 @@ HTML_TEMPLATE = """
       box-shadow: 0 1px 1px rgba(15, 23, 42, 0.05);
     }
     .m-btn.play-primary {
-      background: var(--blue);
-      color: #ffffff;
-      border-color: var(--blue);
+      background: var(--white);
+      color: var(--ink);
+      border-color: var(--border);
       font-weight: 900;
     }
 
@@ -1021,8 +1044,23 @@ HTML_TEMPLATE = """
         </div>
       </div>
 
-      <!-- After Registration: Game & Info (no green balance bar) -->
+      <!-- After Registration: Outer Bot Welcome / Ready Card -->
+      <div id="outerBotHome" class="hidden">
+        <div class="tg-bubble">
+          <div style="font-weight:900; margin-bottom:4px;">እንኳን ደህና መጡ! / Welcome!</div>
+          <div style="color:var(--muted);">
+            ምዝገባዎ ተጠናቋል (+10 ETB ቦነስ)። ከታች ካሉት ሜኑዎች <strong>Deposit</strong>፣ <strong>Withdraw</strong>፣ <strong>Transfer</strong>፣ <strong>History</strong>፣ <strong>Invite</strong>፣ <strong>Language</strong> ወይም <strong>Help & Rules</strong> ይጠቀሙ፤ ወይም ጨዋታውን ለመጀመር <strong>Play Bingo (Start)</strong> ይጫኑ።
+          </div>
+          <button type="button" class="play-now-bubble-btn" onclick="openGameView()">🎮 Play Now</button>
+        </div>
+      </div>
+
+      <!-- Inside Game View (Opened only when Play Bingo (Start) is tapped) -->
       <div id="gameSection" class="hidden">
+        <div class="back-lobby-bar">
+          <span style="font-size:12px; font-weight:900;">🎮 Live Bingo</span>
+          <button type="button" class="b-btn" style="padding:4px 9px;" onclick="backToOuterMenu()">← Menu</button>
+        </div>
         <div class="stats-grid">
           <div class="stat-card">
             <div class="stat-lbl" id="lblPlayers">Players</div>
@@ -1094,7 +1132,20 @@ HTML_TEMPLATE = """
       </div>
     </div>
 
-
+    <!-- Bottom Telegram Menu Keyboard (Shown ONLY after registration when outside game) -->
+    <div id="bottomMenuWrap" class="bottom-menu-wrap hidden">
+      <div class="menu-two-col">
+        <button class="m-btn play-primary" id="menuPlayStart" onclick="openGameView()">🎮 Play Bingo (Start)</button>
+        <button class="m-btn" id="menuBalance" onclick="openBalanceModal()">💰 Balance</button>
+        <button class="m-btn" id="menuDeposit" onclick="openDepositFlow()">💳 Deposit</button>
+        <button class="m-btn" id="menuWithdraw" onclick="openWithdrawFlow()">💸 Withdraw</button>
+        <button class="m-btn" id="menuTransfer" onclick="openModal('transferModal')">⇄ Transfer</button>
+        <button class="m-btn" id="menuHistory" onclick="openModal('historyModal')">📜 History</button>
+        <button class="m-btn" id="menuInvite" onclick="openModal('referralModal')">👥 Invite</button>
+        <button class="m-btn" id="menuLangBtn" onclick="cycleLanguage()">🌐 Language</button>
+      </div>
+      <button class="menu-full-btn" id="menuHelpRules" onclick="openModal('rulesModal')">🆘 Help & Rules</button>
+    </div>
   </div>
 
   <!-- Modals -->
@@ -1271,7 +1322,7 @@ HTML_TEMPLATE = """
     let latestState = null;
     let voiceEnabled = true;
     let lastSpokenCall = "";
-    let gameVisible = true;
+    let gameVisible = false;
 
     const ACCOUNTS = {
       Telebirr: { title: "Telebirr", num: "0944123180", owner: "Enyachew" },
@@ -1376,8 +1427,13 @@ HTML_TEMPLATE = """
     function openGameView() {
       if (!isUserUnlocked()) return;
       gameVisible = true;
-      document.getElementById("gameSection").classList.remove("hidden");
-      document.getElementById("gameSection").scrollIntoView({ behavior: "smooth" });
+      if (latestState) render(latestState);
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    }
+
+    function backToOuterMenu() {
+      gameVisible = false;
+      if (latestState) render(latestState);
     }
 
     function renderFormationsGrid() {
@@ -1537,6 +1593,15 @@ HTML_TEMPLATE = """
       document.getElementById("lblCartela").textContent = t.cartela;
       document.getElementById("lblBoardTitle").textContent = t.boardTitle;
       document.getElementById("lblCurrentCall").textContent = t.currentCall;
+      document.getElementById("menuPlayStart").textContent = t.playStart;
+      document.getElementById("menuBalance").textContent = t.balance;
+      document.getElementById("menuDeposit").textContent = t.deposit;
+      document.getElementById("menuWithdraw").textContent = t.withdraw;
+      document.getElementById("menuTransfer").textContent = t.transfer;
+      document.getElementById("menuHistory").textContent = t.history;
+      document.getElementById("menuInvite").textContent = t.invite;
+      document.getElementById("menuLangBtn").textContent = t.langBtn;
+      document.getElementById("menuHelpRules").textContent = t.helpRules;
       if (latestState) render(latestState);
     }
 
@@ -1792,7 +1857,11 @@ HTML_TEMPLATE = """
 
       document.getElementById("botStartGate").classList.toggle("hidden", isStarted);
       document.getElementById("registrationGate").classList.toggle("hidden", !isStarted || isReg);
-      document.getElementById("gameSection").classList.toggle("hidden", !(isStarted && isReg));
+      const showOuter = isStarted && isReg && !gameVisible;
+      const showGame = isStarted && isReg && gameVisible;
+      document.getElementById("outerBotHome").classList.toggle("hidden", !showOuter);
+      document.getElementById("bottomMenuWrap").classList.toggle("hidden", !showOuter);
+      document.getElementById("gameSection").classList.toggle("hidden", !showGame);
 
       if (!(isStarted && isReg)) {
         return;
@@ -1999,7 +2068,7 @@ def api_register_contact():
     return jsonify({
         "ok": True,
         "wallet_balance": user["wallet_balance"],
-        "message": f"ተመዝግበዋል!{bonus_text}",
+        "message": f"ተመዝግበዋል! ከታች ባለው ሜኑ Deposit፣ Withdraw፣ History፣ Invite፣ Language፣ Help & Rules ወይም Play Bingo (Start) መጠቀም ይችላሉ።{bonus_text}",
     })
 
 
