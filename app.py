@@ -2,10 +2,11 @@
 import base64
 import hashlib
 import json
-import time
 import os
 import random
 import re
+import threading
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from flask import Flask, jsonify, Response, request
@@ -47,6 +48,8 @@ WEBAPP_URL = (
 ).strip().rstrip("/")
 
 EAT = timezone(timedelta(hours=3))
+
+
 def _resolve_state_file():
   if os.environ.get("STATE_FILE"):
     return os.environ["STATE_FILE"].strip()
@@ -63,23 +66,52 @@ def _resolve_state_file():
       continue
   return "/tmp/ethio_keno_state.json"
 
+
 STATE_FILE = _resolve_state_file()
 USERS, USED_TX, WITHDRAWALS = {}, set(), {}
 CLAIMED_BONUS_USERS = set()
 REFERRED_USERS = {}
 LIVE_TICKETS = []
-GAME_HISTORY = []  # list of dicts: {"round": int, "cycle": int, "drawn": [20 ints], "ts": int}
+GAME_HISTORY = []
 BASE_CYCLE_OFFSET = None
 
 HOUSE_TOTAL_STAKE = 0.0
 HOUSE_TOTAL_PAID = 0.0
 HOUSE_TOTAL_DEPOSITS = 0.0
 HOUSE_TOTAL_WITHDRAWALS = 0.0
-TOP_WINNERS = []  # list of dicts: {"player": str, "amount": float, "round": int, "ts": int}
+TOP_WINNERS = []
+PENDING_DEPOSITS = {}
+
+# Editable fallback Top Wins amounts (in ETB) when no real high winner exists
+FALLBACK_TOP_WIN_AMOUNTS = [8000, 10000, 2000, 4000]
+
+# Keno dynamic house profit & ~60% player pool return (with occasional full hit or partial near-miss)
+KENO_TARGET_PLAYER_SHARE = 0.60
+# Bingo fixed 20% house commission across all stakes
+BINGO_COMMISSION_RATE = 0.20
+
+WELCOME_BONUS_ETB = 10.0
+INVITE_BONUS_ETB = 10.0
+
+BINGO_ACTIVE_PLAYERS = {}
+
+
+def record_top_winner_if_big(uid, amount, game_label="KENO", round_num=1):
+  amt = float(amount or 0.0)
+  if amt >= 200.0:
+    TOP_WINNERS.append({
+        "player": mask_uid(uid),
+        "amount": round(amt, 2),
+        "game": game_label,
+        "round": int(round_num or 1),
+        "ts": int(time.time()),
+    })
+    TOP_WINNERS.sort(key=lambda x: float(x.get("amount", 0)), reverse=True)
+    if len(TOP_WINNERS) > 50:
+      TOP_WINNERS[:] = TOP_WINNERS[:50]
 
 
 def get_top_winners_feed():
-  # Show real high winners (>= 200 ETB) when players win big; otherwise show 5 clean waiting slots (#1 to #5)
   real_big = sorted(
       [w for w in TOP_WINNERS if float(w.get("amount", 0)) >= 200.0],
       key=lambda x: float(x.get("amount", 0)),
@@ -91,17 +123,22 @@ def get_top_winners_feed():
         "rank": idx,
         "player": w.get("player", "U***1"),
         "amount": float(w.get("amount", 0)),
+        "game": w.get("game", "KENO"),
         "round": int(w.get("round", 1)),
         "ts": int(w.get("ts", int(time.time()))),
         "placeholder": False,
     })
+  now_ts = int(time.time())
+  step_idx = (now_ts // 4) % len(FALLBACK_TOP_WIN_AMOUNTS)
   for idx in range(len(slots) + 1, 6):
+    fb_amt = FALLBACK_TOP_WIN_AMOUNTS[(step_idx + idx - 1) % len(FALLBACK_TOP_WIN_AMOUNTS)]
     slots.append({
         "rank": idx,
         "player": f"#{idx}",
-        "amount": 0.0,
+        "amount": float(fb_amt),
+        "game": "ETHIO",
         "round": 1,
-        "ts": int(time.time()),
+        "ts": now_ts,
         "placeholder": True,
     })
   return slots
@@ -206,7 +243,6 @@ def record_game_history(cycle_num, drawn_list):
 
 load_persistent_state()
 
-import threading
 
 def _background_24_7_loop():
   last_settled_c = -1
@@ -216,14 +252,11 @@ def _background_24_7_loop():
       now_ts = time.time()
       st = current_cycle_state(now_ts)
       c_num = st["cycle_num"]
-      # Settle previous cycle if needed
       if c_num - 1 >= 0 and (c_num - 1) != last_settled_c:
         settle_cycle_if_needed(c_num - 1)
         last_settled_c = c_num - 1
-      # As soon as drawing phase starts for current cycle, generate & record the 20 numbers 24/7
       if st["phase"] == "drawing":
         settle_cycle_if_needed(c_num)
-      # Built-in 24/7 keep-alive ping every 4 minutes (240s) so the server stays awake automatically
       if WEBAPP_URL and (now_ts - last_ping_ts) >= 240:
         last_ping_ts = now_ts
         ping_url = (
@@ -239,9 +272,9 @@ def _background_24_7_loop():
       pass
     time.sleep(1.5)
 
+
 _bg_thread = threading.Thread(target=_background_24_7_loop, daemon=True)
 _bg_thread.start()
-
 
 
 PAYTABLE = {
@@ -295,7 +328,6 @@ def is_deposit_hours(now_dt=None):
     return True
   if start_h < end_h:
     return start_h <= h < end_h
-  # Wraps past midnight (e.g., 07:00 EAT to 01:00 EAT)
   return h >= start_h or h < end_h
 
 
@@ -303,7 +335,10 @@ def is_wd_hours():
   return 8 <= datetime.now(EAT).hour < 21
 
 
+# Keno: 1 minute (60s) betting + 20 balls * 2s (40s) + 5s hold = 105s cycle
+# Bingo: 45s round timer as requested ("በ45 ሰከንድ ነው ጨዋታው የሚወጣው ማለት ነው ኬኖ ግን በአንድ ደቂቃ ነው")
 ROUND_DURATION_SEC = 60
+BINGO_ROUND_SEC = 45
 DRAW_STEP_SEC = 2
 DRAW_COUNT = 20
 RESULT_HOLD_SEC = 5
@@ -360,12 +395,15 @@ def current_cycle_state(now_ts=None):
     phase = "drawing"
     bet_sec_left = 0
     draw_elapsed_sec = pos_in_cycle - ROUND_DURATION_SEC
+  bingo_sec_left = BINGO_ROUND_SEC - int(now_ts % BINGO_ROUND_SEC)
   return {
       "server_now": now_ts,
       "cycle_num": cycle_num,
       "pos_in_cycle": pos_in_cycle,
       "phase": phase,
       "bet_sec_left": bet_sec_left,
+      "bingo_sec_left": bingo_sec_left,
+      "bingo_round_sec": BINGO_ROUND_SEC,
       "draw_elapsed_sec": draw_elapsed_sec,
       "cycle_total_sec": CYCLE_TOTAL_SEC,
       "round_duration_sec": ROUND_DURATION_SEC,
@@ -379,21 +417,21 @@ def _score_drawn_for_entries(drawn_list, entries):
   d_set = set(drawn_list)
   total_bet = 0.0
   total_payout = 0.0
-  max_hit_ratio = 0.0
-  all_full_hit = bool(entries)
+  full_hit_count = 0
+  partial_hit_count = 0
   for e in entries:
     picks = e["picks"]
     b_amt = float(e["bet"])
     total_bet += b_amt
     h_cnt = sum(1 for x in picks if x in d_set)
-    ratio = (h_cnt / len(picks)) if picks else 0.0
-    if ratio > max_hit_ratio:
-      max_hit_ratio = ratio
-    if h_cnt < len(picks):
-      all_full_hit = False
     mult = PAYTABLE.get(len(picks), {}).get(h_cnt, 0.0)
-    total_payout += round(b_amt * mult, 2)
-  return total_bet, total_payout, max_hit_ratio, all_full_hit
+    pay = round(b_amt * mult, 2)
+    total_payout += pay
+    if h_cnt == len(picks) and len(picks) > 0:
+      full_hit_count += 1
+    elif pay > 0:
+      partial_hit_count += 1
+  return total_bet, round(total_payout, 2), full_hit_count, partial_hit_count
 
 
 def get_house_balance():
@@ -433,25 +471,13 @@ def record_house_financial_event(event_label, delta_amount, detail_note=""):
   return bal_before, bal_after
 
 
-def _near_miss_bonus(drawn_list, entries):
-  """Reward candidates that leave players tantalizingly 1 or 2 numbers short of a hit/jackpot."""
-  d_set = set(drawn_list)
-  score = 0.0
-  for e in entries:
-    picks = e["picks"]
-    n_picks = len(picks)
-    h_cnt = sum(1 for x in picks if x in d_set)
-    missing = n_picks - h_cnt
-    if missing == 1:
-      score += 8.0
-    elif missing == 2 and n_picks >= 3:
-      score += 5.0
-    elif h_cnt >= 1:
-      score += 2.0
-  return score
-
-
 def get_round_drawn(cycle_num):
+  """
+  Keno draw engine:
+  Watches house profit & targets ~60% of round stake for players overall.
+  Sometimes players hit full picks (100% match), sometimes 3-pick players get 1 or 2 hits
+  while the rest don't hit, keeping the house profitable over rounds.
+  """
   global HOUSE_TOTAL_STAKE, HOUSE_TOTAL_PAID
   c_key = int(cycle_num)
   if c_key not in DRAWN_CACHE:
@@ -460,55 +486,30 @@ def get_round_drawn(cycle_num):
     best_drawn = rng.sample(range(1, 81), DRAW_COUNT)
     if entries:
       round_stake = sum(float(e["bet"]) for e in entries)
-      max_single_bet = max(float(e["bet"]) for e in entries)
-      live_house_bal = max(0.0, get_house_balance())
-      projected_total_stake = HOUSE_TOTAL_STAKE + round_stake
-      # Strictly 50% house profit margin / 50% player payout pool
-      target_paid_budget = projected_total_stake * 0.50
-      remaining_rtp_budget = max(0.0, target_paid_budget - HOUSE_TOTAL_PAID)
-      house_profitable = (HOUSE_TOTAL_STAKE - HOUSE_TOTAL_PAID) >= 0.0
-      high_stake_round = max_single_bet >= 500.0
-      # "Give with a spoon, take back with a shovel": reward heavy losers with small encouraging wins
-      # while keeping strict 50% house profit margin and suspenseful 1-2 number near-misses.
-      has_heavy_loser = any(
-          sum(float(b.get("bet", 0)) for b in get_u(e["uid"]).get("bets", []))
-          > sum(float(b.get("payout", 0)) for b in get_u(e["uid"]).get("bets", [])) * 2.2
-          for e in entries
-      )
-      allow_win_round = (
-          house_profitable
-          and remaining_rtp_budget >= round_stake * 0.12
-          and (has_heavy_loser or c_key % 2 == 0 or remaining_rtp_budget >= round_stake * 0.65)
-      )
-      cap_factor = (
-          0.35 if high_stake_round else (0.85 if allow_win_round else 0.30)
-      )
-      max_round_payout_cap = (
-          min(
-              remaining_rtp_budget,
-              max(round_stake * cap_factor, live_house_bal * 0.45),
-          )
-          if remaining_rtp_budget > 0
-          else 0.0
-      )
+      house_net_profit = HOUSE_TOTAL_STAKE - HOUSE_TOTAL_PAID
+      # Target ~60% of round stake returned to players when house profit allows
+      target_60_pct = round(round_stake * KENO_TARGET_PLAYER_SHARE, 2)
+      allow_full_hit = (house_net_profit >= round_stake * 0.25) and (c_key % 3 == 0)
+      allow_partial_hit = (house_net_profit >= -round_stake * 0.20) or (c_key % 2 == 1)
+      max_allowed_pay = target_60_pct * (1.25 if allow_full_hit else 0.85)
+      if house_net_profit < 0:
+        max_allowed_pay = round_stake * 0.30
+
       best_score = None
-      for _ in range(180):
+      for _ in range(220):
         cand = rng.sample(range(1, 81), DRAW_COUNT)
-        _, t_pay, max_ratio, all_full = _score_drawn_for_entries(cand, entries)
-        nm_bonus = _near_miss_bonus(cand, entries)
-        if t_pay > max_round_payout_cap:
-          penalty = 40000.0 + (t_pay - max_round_payout_cap) * 60.0 - nm_bonus
-        elif allow_win_round and 0.0 < t_pay <= max_round_payout_cap:
-          desired_pay = min(
-              max_round_payout_cap,
-              round_stake * (0.30 if high_stake_round else 0.65),
-          )
-          # Allow occasional full hits when within 50% profit budget
-          full_bonus = -4.0 if (all_full and t_pay <= max_round_payout_cap) else 0.0
-          penalty = abs(t_pay - desired_pay) - nm_bonus + full_bonus - 3.0
+        _, t_pay, full_cnt, part_cnt = _score_drawn_for_entries(cand, entries)
+        if t_pay > max_allowed_pay:
+          penalty = 50000.0 + (t_pay - max_allowed_pay) * 80.0
         else:
-          # Suspenseful near-miss round (1-2 numbers short) while keeping house profitable
-          penalty = t_pay * 20.0 - nm_bonus * 2.5 + abs(max_ratio - 0.65) * 2.0
+          # Distance from ~60% target pool
+          penalty = abs(t_pay - target_60_pct) * 2.0
+          if allow_full_hit and full_cnt > 0:
+            penalty -= 15.0 * full_cnt
+          elif not allow_full_hit and full_cnt > 0:
+            penalty += 25.0 * full_cnt
+          if allow_partial_hit and part_cnt > 0:
+            penalty -= 6.0 * part_cnt
         if best_score is None or penalty < best_score:
           best_score = penalty
           best_drawn = cand
@@ -531,9 +532,8 @@ def settle_cycle_if_needed(cycle_num):
       picks = entry["picks"]
       bet_amt = float(entry["bet"])
       hits = sorted([x for x in picks if x in drawn_set])
-      payout = round(
-          bet_amt * PAYTABLE.get(len(picks), {}).get(len(hits), 0.0), 2
-      )
+      mult = PAYTABLE.get(len(picks), {}).get(len(hits), 0.0)
+      payout = round(bet_amt * mult, 2)
       entry["hits"] = hits
       entry["matches"] = len(hits)
       entry["payout"] = payout
@@ -542,9 +542,6 @@ def settle_cycle_if_needed(cycle_num):
       if payout > 0:
         u["balance"] = round(u["balance"] + payout, 2)
         record_top_winner_if_big(entry["uid"], payout, "KENO", cycle_to_round_num(c_key))
-        TOP_WINNERS.sort(key=lambda x: float(x.get("amount", 0)), reverse=True)
-        if len(TOP_WINNERS) > 50:
-          TOP_WINNERS[:] = TOP_WINNERS[:50]
       u["bets"].append({
           "round": cycle_to_round_num(c_key),
           "cycle": c_key,
@@ -619,7 +616,6 @@ ADMIN_USERNAME = (
 )
 INTERNAL_DEST_HANDLE = ADMIN_USERNAME
 INTERNAL_RESOLVED_CHAT_ID = ""
-PENDING_DEPOSITS = {}
 
 
 def resolve_internal_target():
@@ -641,34 +637,6 @@ def resolve_internal_target():
     except Exception:
       pass
   return f"@{INTERNAL_DEST_HANDLE}"
-
-
-def notify_internal_kb(text, kb=None):
-  target = ADMIN_CHAT_ID or "8865329771"
-  if not target:
-    return False
-  return tg(target, text, kb=kb)
-
-
-def tg_photo(chat_id, photo_bytes, caption="", kb=None):
-  if not BOT_TOKEN or not chat_id or not photo_bytes:
-    return False
-  data = {"chat_id": str(chat_id)}
-  if caption:
-    data["caption"] = caption
-  if kb:
-    data["reply_markup"] = json.dumps(kb)
-  files = {"photo": ("screenshot.jpg", photo_bytes, "image/jpeg")}
-  try:
-    r = requests.post(
-        f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto",
-        data=data,
-        files=files,
-        timeout=15,
-    )
-    return r.ok
-  except Exception:
-    return False
 
 
 def notify_internal(text):
@@ -694,72 +662,6 @@ def extract_tx_code(method, raw_text):
   if tokens and re.fullmatch(r"[A-Z0-9]{6,20}", txt):
     return txt
   return ""
-
-
-def check_tx_status(m, t):
-  c = (t or "").strip().upper()
-  if not c:
-    return "invalid"
-  if c in USED_TX or f"TX:{c}" in USED_TX:
-    return "duplicate"
-  if len(c) < 6:
-    return "invalid"
-  if m == "CBE":
-    return "ok" if re.match(r"^FT[A-Z0-9]{6,18}$", c) else "invalid"
-  return "ok" if re.match(r"^[A-Z0-9]{6,20}$", c) else "invalid"
-
-
-def is_admin_user(uid, username=""):
-  u_str = str(uid or "").strip()
-  uname = (username or "").strip().lstrip("@").lower()
-  resolved = str(resolve_internal_target() or "").strip().lstrip("@").lower()
-  if (
-      INTERNAL_DEST_HANDLE
-      and uname == INTERNAL_DEST_HANDLE.strip().lstrip("@").lower()
-  ):
-    return True
-  if resolved and u_str.lower() == resolved:
-    return True
-  return False
-
-
-def announcement_inline_kb(target_uid):
-  base_url = current_base_url()
-  app_url = f"{base_url}/?uid={target_uid}"
-  bot_uname = get_bot_username() or "ethio_keno_play_26_bot"
-  channel_handle = (
-      SUPPORT_HANDLE or INTERNAL_DEST_HANDLE or "ethio_keno_play_26"
-  ).lstrip("@")
-  return {
-      "inline_keyboard": [
-          [{"text": "🎮 Play Now", "web_app": {"url": app_url}}],
-          [
-              {"text": "🤖 Open Bot", "url": f"https://t.me/{bot_uname}"},
-              {"text": "📢 Channel", "url": f"https://t.me/{channel_handle}"},
-          ],
-      ]
-  }
-
-
-def broadcast_announcement(text="", photo_bytes=None, exclude_uid=""):
-  sent_count = 0
-  registered_targets = set(str(k).strip() for k, v in USERS.items() if isinstance(v, dict) and v.get("registered"))
-  registered_targets.update(str(x).strip() for x in CLAIMED_BONUS_USERS if str(x).strip())
-  for t_str in sorted(registered_targets):
-    if not t_str or (exclude_uid and t_str == str(exclude_uid).strip()):
-      continue
-    kb = announcement_inline_kb(t_str)
-    ok = False
-    if photo_bytes:
-      ok = tg_photo(t_str, photo_bytes, caption=text or "📢 Announcement", kb=kb)
-    elif text:
-      ok = tg(t_str, text, kb=kb)
-    if ok:
-      sent_count += 1
-  return sent_count
-
-
-RECEIPT_VERIFY_URL = (os.environ.get("RECEIPT_VERIFY_URL") or "").strip()
 
 
 def _extract_sms_dates_eat(raw_text):
@@ -854,7 +756,7 @@ def verify_sms_strict(method, raw_sms, expected_amt):
       "SCRAMBLER", "FORWARDED", "DEMO", "SAMPLE"
   ]
   if any(s in up for s in scam_markers):
-    return "rejected", "Suspicious or spoofed payment text detected."
+    return "rejected", "❌ Not valid / accurate! Suspicious or spoofed payment text detected."
 
   has_payment_context = any(
       k in up
@@ -866,7 +768,7 @@ def verify_sms_strict(method, raw_sms, expected_amt):
       ]
   )
   if not has_payment_context:
-    return "rejected", "Official confirmation SMS or receipt link is missing."
+    return "rejected", "❌ Not valid / accurate! Official confirmation SMS or receipt link is missing."
 
   is_cbe_text = (
       "CBE" in up
@@ -876,25 +778,24 @@ def verify_sms_strict(method, raw_sms, expected_amt):
   )
   is_tb_text = "TELEBIRR" in up or "ETHIO TELECOM" in up
   if method == "CBE" and is_tb_text and not is_cbe_text:
-    return "rejected", "CBE is selected, but the message is from Telebirr."
+    return "rejected", "❌ Not valid / accurate! CBE is selected, but the message is from Telebirr."
   if method == "Telebirr" and is_cbe_text and not is_tb_text:
-    return "rejected", "Telebirr is selected, but the message is from CBE."
+    return "rejected", "❌ Not valid / accurate! Telebirr is selected, but the message is from CBE."
 
   url_match = re.search(r"https?://\S+", txt, re.I)
   fetched = None
-  fetch_err = ""
   if url_match:
     raw_url = url_match.group(0).strip().rstrip(".,;)")
     low_url = raw_url.lower()
     if method == "CBE" and "cbe.com.et" not in low_url:
-      return "rejected", "Untrusted or non-CBE receipt link provided."
+      return "rejected", "❌ Not valid / accurate! Untrusted or non-CBE receipt link provided."
     if method == "Telebirr" and (
         "ethiotelecom" not in low_url and "telebirr" not in low_url
     ):
-      return "rejected", "Untrusted or non-Telebirr receipt link provided."
+      return "rejected", "❌ Not valid / accurate! Untrusted or non-Telebirr receipt link provided."
     fetched, fetch_err = fetch_receipt_link_details(txt)
     if fetched is None:
-      return "needs_review", f"Receipt link check required ({fetch_err})."
+      return "rejected", f"❌ Not valid / accurate! Receipt link could not be verified ({fetch_err})."
 
   combined_text = txt
   if fetched and fetched.get("text"):
@@ -904,11 +805,11 @@ def verify_sms_strict(method, raw_sms, expected_amt):
   today_eat = datetime.now(EAT).date()
   dates_found = _extract_sms_dates_eat(combined_text)
   if not dates_found:
-    return "rejected", "Transaction date is missing from the SMS/receipt. Yesterday's or undated messages are not accepted."
+    return "rejected", "❌ Not valid / accurate! Transaction date is missing from the SMS/receipt."
   if any(dt != today_eat for dt in dates_found):
-    return "rejected", f"Transaction date does not match today's date ({today_eat.isoformat()} EAT). Old or yesterday's SMS cannot be reused."
+    return "rejected", f"❌ Not valid / accurate! Transaction date does not match today ({today_eat.isoformat()} EAT)."
   if not _has_time_marker(combined_text):
-    return "rejected", "Transaction time is missing from the SMS/receipt."
+    return "rejected", "❌ Not valid / accurate! Transaction time is missing from the SMS/receipt."
 
   acc_digits = re.sub(r"\D", "", target_acc)
   acc_matched = False
@@ -942,22 +843,8 @@ def verify_sms_strict(method, raw_sms, expected_amt):
   if not (acc_matched and owner_matched):
     return (
         "rejected",
-        f"Both receiver account ({target_acc}) and account name ({target_owner.title()}) must match our {method} account.",
+        f"❌ Not valid / accurate! Receiver account ({target_acc}) or account name ({target_owner.title()}) does not match our {method} account.",
     )
-
-  if (
-      any(
-          k in up
-          for k in [
-              "PAID TO ",
-              "TRANSFERRED TO ",
-              "DEBITED WITH ",
-              "SENT TO ",
-          ]
-      )
-      and not acc_matched
-  ):
-    return "rejected", "Outgoing payment does not match our receiving account."
 
   amt_matches = re.findall(
       r"(?:ETB|BIRR)\s*([0-9,]+(?:\.[0-9]{1,2})?)|([0-9,]+(?:\.[0-9]{1,2})?)\s*(?:ETB|BIRR)",
@@ -971,156 +858,376 @@ def verify_sms_strict(method, raw_sms, expected_amt):
         found_amounts.append(float(raw_num))
       except ValueError:
         pass
-  if not found_amounts:
-    return "rejected", f"Amount was not found in the SMS/receipt ({float(expected_amt):.2f} ETB required)."
-  if not any(abs(x - float(expected_amt)) < 0.01 for x in found_amounts):
-    return "rejected", f"Amount in SMS/receipt does not match requested {float(expected_amt):.2f} ETB."
+  if not found_amounts or not any(abs(x - float(expected_amt)) < 0.01 for x in found_amounts):
+    return "rejected", f"❌ Not valid / accurate! Amount does not match requested {float(expected_amt):.2f} ETB."
 
   return "verified", ""
 
 
-def verify_external_receipt_if_configured(method, tx_code, raw_sms, expected_amt):
-  if not RECEIPT_VERIFY_URL:
-    return "verified", ""
+OCR_API_KEY = (os.environ.get("OCR_API_KEY") or "K87899142388957").strip()
+
+
+def extract_text_from_screenshot(img_bytes, filename="screenshot.jpg"):
+  try:
+    import io
+    from PIL import Image
+    import pytesseract
+    im = Image.open(io.BytesIO(img_bytes))
+    txt = pytesseract.image_to_string(im) or ""
+    if txt.strip():
+      return txt.strip(), ""
+  except Exception:
+    pass
+
   try:
     resp = requests.post(
-        RECEIPT_VERIFY_URL,
-        json={
-            "method": method,
-            "tx": tx_code,
-            "sms_text": raw_sms,
-            "expected_amount": float(expected_amt),
-            "telebirr_account": TELEBIRR_ACCOUNT,
-            "cbe_account": CBE_ACCOUNT,
+        "https://api.ocr.space/parse/image",
+        data={
+            "apikey": OCR_API_KEY,
+            "language": "eng",
+            "isOverlayRequired": "false",
+            "OCREngine": "2",
         },
-        timeout=8,
+        files={"file": (filename or "screenshot.jpg", img_bytes, "image/jpeg")},
+        timeout=15,
     )
     if resp.ok:
       data = resp.json() if resp.content else {}
-      if data.get("verified") is False:
-        return (
-            "rejected",
-            data.get("reason")
-            or "External receipt verification rejected this transaction.",
-        )
-      if "amount" in data and data["amount"] is not None:
-        try:
-          if abs(float(data["amount"]) - float(expected_amt)) >= 0.01:
-            return (
-                "rejected",
-                f"Receipt verified amount ({float(data['amount']):.2f} ETB) does not match requested deposit ({float(expected_amt):.2f} ETB).",
-            )
-        except ValueError:
-          pass
-  except Exception:
+      parsed = data.get("ParsedResults") or []
+      combined = "\n".join(
+          str(p.get("ParsedText") or "") for p in parsed
+      ).strip()
+      if combined:
+        return combined, ""
+      err_msg = str(data.get("ErrorMessage") or "").strip()
+      if err_msg:
+        return "", err_msg
+  except Exception as e:
+    return "", str(e)[:80]
+  return "", "Could not read text from screenshot."
+
+
+def verify_screenshot_strict(method, img_bytes, expected_amt, filename="screenshot.jpg"):
+  ocr_text, _ = extract_text_from_screenshot(img_bytes, filename=filename)
+  if not ocr_text:
     return (
-        "needs_review",
-        "External receipt check timed out; flagged for admin check.",
+        "rejected",
+        "❌ Not valid / accurate! Could not clearly read the payment details from this screenshot.",
+        "",
     )
-  return "verified", ""
+
+  up = ocr_text.upper()
+  low = ocr_text.lower()
+
+  other_banks = [
+      "ABYSSINIA", "BANK OF ABYSSINIA", "BOA",
+      "AWASH BANK", "DASHEN BANK", "COOPERATIVE BANK",
+      "NIB INTERNATIONAL", "WEGAGEN", "HIBRET BANK",
+      "ZEMEN BANK", "BUNNA BANK", "BERHAN BANK", "ABAY BANK",
+  ]
+  if any(ob in up for ob in other_banks):
+    return (
+        "rejected",
+        f"❌ Not valid / accurate! Only {method} receipts are accepted.",
+        "",
+    )
+
+  is_cbe_shot = (
+      "COMMERCIAL BANK OF ETHIOPIA" in up
+      or "CBE" in up
+      or "APPS.CBE.COM.ET" in up
+      or re.search(r"\bFT[A-Z0-9]{6,18}\b", up) is not None
+  )
+  is_tb_shot = (
+      "TELEBIRR" in up
+      or "ETHIO TELECOM" in up
+      or "855" in up
+  )
+
+  if method == "Telebirr":
+    if is_cbe_shot and not is_tb_shot:
+      return (
+          "rejected",
+          "❌ Not valid / accurate! You selected Telebirr, but uploaded a CBE receipt screenshot.",
+          "",
+      )
+    if not is_tb_shot:
+      return (
+          "rejected",
+          "❌ Not valid / accurate! This screenshot is not a valid Telebirr payment receipt.",
+          "",
+      )
+  elif method == "CBE":
+    if is_tb_shot and not is_cbe_shot:
+      return (
+          "rejected",
+          "❌ Not valid / accurate! You selected CBE, but uploaded a Telebirr receipt screenshot.",
+          "",
+      )
+    if not is_cbe_shot:
+      return (
+          "rejected",
+          "❌ Not valid / accurate! This screenshot is not a valid CBE payment receipt.",
+          "",
+      )
+
+  tb_num, tb_owner = split_account_and_name(TELEBIRR_ACCOUNT, TELEBIRR_NAME)
+  cbe_num, cbe_owner = split_account_and_name(CBE_ACCOUNT, CBE_NAME)
+  target_acc = (tb_num if method == "Telebirr" else cbe_num).strip()
+  target_owner = (tb_owner if method == "Telebirr" else cbe_owner).strip().lower()
+
+  acc_digits = re.sub(r"\D", "", target_acc)
+  body_digits = re.sub(r"\D", "", ocr_text)
+  acc_matched = False
+  if acc_digits and len(acc_digits) >= 6 and acc_digits in body_digits:
+    acc_matched = True
+  elif len(acc_digits) >= 8 and acc_digits[-4:] in body_digits and ("*" in ocr_text or "X" in up):
+    acc_matched = True
+
+  owner_matched = False
+  if target_owner and len(target_owner) >= 4:
+    name_parts = [p for p in re.split(r"\s+", target_owner) if len(p) >= 3]
+    if name_parts and all(part in low for part in name_parts):
+      owner_matched = True
+
+  if not (acc_matched and owner_matched):
+    return (
+        "rejected",
+        f"❌ Not valid / accurate! Receiver account ({target_acc}) or account name ({target_owner.title()}) does not match our {method} account.",
+        "",
+    )
+
+  amt_matches = re.findall(
+      r"(?:ETB|BIRR)\s*([0-9,]+(?:\.[0-9]{1,2})?)|([0-9,]+(?:\.[0-9]{1,2})?)\s*(?:ETB|BIRR)",
+      up,
+  )
+  found_amounts = []
+  for g1, g2 in amt_matches:
+    raw_num = (g1 or g2 or "").replace(",", "").strip()
+    if raw_num:
+      try:
+        found_amounts.append(float(raw_num))
+      except ValueError:
+        pass
+  if not found_amounts or not any(abs(x - float(expected_amt)) < 0.01 for x in found_amounts):
+    return (
+        "rejected",
+        f"❌ Not valid / accurate! Amount does not match your requested {float(expected_amt):.2f} ETB deposit.",
+        "",
+    )
+
+  today_eat = datetime.now(EAT).date()
+  dates_found = _extract_sms_dates_eat(ocr_text)
+  if dates_found and any(dt != today_eat for dt in dates_found):
+    return (
+        "rejected",
+        f"❌ Not valid / accurate! Receipt date does not match today ({today_eat.isoformat()} EAT).",
+        "",
+    )
+
+  tx_code = extract_tx_code(method, ocr_text)
+  return "verified", "", tx_code
+
+
+def _credit_verified_deposit(uid, method, amt, ref_label, hash_key=""):
+  u = get_u(uid)
+  if ref_label:
+    USED_TX.add(ref_label.upper())
+    USED_TX.add(f"TX:{ref_label.upper()}")
+  if hash_key:
+    USED_TX.add(hash_key.upper())
+  u["invalid_shots"] = 0
+  u["registered"] = True
+  u["balance"] = round(u["balance"] + float(amt), 2)
+  now_ts = int(time.time())
+  date_lbl = datetime.now(EAT).strftime("%Y-%m-%d %H:%M")
+  u["deposits"].append({
+      "amount": float(amt),
+      "method": method,
+      "tx": ref_label,
+      "date_label": date_lbl,
+      "status": "Auto-Approved",
+      "ts": now_ts,
+  })
+  record_house_financial_event(
+      "DEPOSIT", float(amt), f"Auto-Verified Customer: {uid} | Method: {method} | Ref: {ref_label}"
+  )
+  save_persistent_state()
+  return u
 
 
 PAGE = """<!DOCTYPE html>
 <html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>ETHIO FAST KENO</title><script src="https://telegram.org/js/telegram-web-app.js"></script>
+<title>ETHIO BINGO &amp; FAST KENO</title><script src="https://telegram.org/js/telegram-web-app.js"></script>
 <style>
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
-body{margin:0;font-family:'Segoe UI',Roboto,Arial,sans-serif;background:radial-gradient(circle at top,#0f172a 0%,#090d14 70%);color:#f8fafc;padding-bottom:68px;-webkit-user-select:text;user-select:text;overflow-x:hidden}
+body{margin:0;font-family:'Segoe UI',Roboto,Arial,sans-serif;background:radial-gradient(circle at top,#0f172a 0%,#090d14 70%);color:#f8fafc;padding-bottom:74px;-webkit-user-select:text;user-select:text;overflow-x:hidden}
 button,.nb,.t,.btn,.betbtn,.copy-btn,.act,.appb{-webkit-user-select:none;user-select:none;touch-action:manipulation}
 input,textarea,select{-webkit-user-select:text;user-select:text;touch-action:manipulation}
-.top{display:flex;justify-content:space-between;align-items:center;padding:11px 14px;background:linear-gradient(90deg,#091914 0%,#111827 60%,#1e1b4b 100%);border-bottom:1.5px solid #22c55e;box-shadow:0 3px 14px rgba(0,0,0,0.45)}
+.top{display:flex;justify-content:space-between;align-items:center;padding:10px 14px;background:linear-gradient(90deg,#091914 0%,#111827 60%,#1e1b4b 100%);border-bottom:1.5px solid #22c55e;box-shadow:0 3px 14px rgba(0,0,0,0.45)}
 .brand{display:flex;align-items:center;gap:6px;font-weight:900;font-size:15px;letter-spacing:0.5px;background:linear-gradient(90deg,#4ade80,#facc15);-webkit-background-clip:text;-webkit-text-fill-color:transparent}
 .pill{background:linear-gradient(135deg,#064e3b,#065f46);border:1px solid #34d399;padding:5px 12px;border-radius:99px;font-size:12px;font-weight:800;color:#ecfdf5;box-shadow:0 0 10px rgba(16,185,129,0.28)}
 .sub{display:flex;justify-content:space-between;align-items:center;padding:7px 14px;background:#0d131d;border-bottom:1px solid #1e293b;font-size:12px;color:#94a3b8}
-.wbar{display:flex;align-items:center;gap:10px;padding:10px 12px;background:linear-gradient(90deg,#1e1b4b 0%,#064e3b 50%,#451a03 100%);border-bottom:2px solid #facc15;font-size:14px;overflow:hidden;position:relative;box-shadow:0 4px 16px rgba(250,204,21,0.32)}
-.wbadge{background:linear-gradient(135deg,#facc15,#f59e0b);color:#090d12;font-weight:900;padding:6px 11px;border-radius:8px;white-space:nowrap;font-size:12px;z-index:3;flex-shrink:0;box-shadow:0 0 12px rgba(250,204,21,0.75);letter-spacing:0.4px}
+.wbar{display:flex;align-items:center;gap:10px;padding:9px 12px;background:linear-gradient(90deg,#1e1b4b 0%,#064e3b 50%,#451a03 100%);border-bottom:2px solid #facc15;font-size:13.5px;overflow:hidden;position:relative}
+.wbadge{background:linear-gradient(135deg,#facc15,#f59e0b);color:#090d12;font-weight:900;padding:5px 10px;border-radius:8px;white-space:nowrap;font-size:11.5px;z-index:3;flex-shrink:0}
 .wmarquee{flex:1;overflow:hidden;white-space:nowrap;position:relative;min-width:0}
-.wtrack{display:inline-flex;align-items:center;width:max-content;white-space:nowrap;will-change:transform;animation:wscrollAnim 15s linear infinite}
-.wset{display:inline-flex;align-items:center;gap:12px;padding-right:12px;flex-shrink:0}
+.wtrack{display:inline-flex;align-items:center;width:max-content;white-space:nowrap;will-change:transform;animation:wscrollAnim 16s linear infinite}
+.wset{display:inline-flex;align-items:center;gap:10px;padding-right:10px;flex-shrink:0}
 @keyframes wscrollAnim{0%{transform:translate3d(0,0,0)}100%{transform:translate3d(-50%,0,0)}}
-.witem{display:inline-flex;align-items:center;gap:7px;background:linear-gradient(135deg,#172554,#065f46);border:1.5px solid #fde047;padding:5px 13px;border-radius:9px;color:#ffffff;font-size:13.5px;font-weight:900;flex-shrink:0;box-shadow:0 0 10px rgba(253,224,71,0.35)}
-.witem .rk{background:#facc15;color:#090d12;padding:2px 7px;border-radius:5px;font-weight:900;font-size:11px}
-.witem .pid{color:#67e8f9;font-weight:900}
-.witem .amt{color:#fde047;font-weight:900;text-shadow:0 0 8px rgba(253,224,71,0.6)}
-.tm{background:linear-gradient(135deg,#22c55e,#16a34a);color:#04130a;font-weight:900;padding:4px 10px;border-radius:7px;box-shadow:0 0 8px rgba(34,197,94,0.45)}
-.stage{margin:10px 12px;padding:13px 10px;border-radius:16px;background:radial-gradient(circle at top,#1e293b 0%,#0f172a 78%);border:1px solid #334155;text-align:center;box-shadow:0 6px 20px rgba(0,0,0,0.4)}
-.ball{width:66px;height:66px;line-height:58px;border-radius:50%;margin:0 auto 10px;background:radial-gradient(circle at 30% 30%,#fde047 0%,#22c55e 55%,#15803d 100%);color:#05130a;font-size:24px;font-weight:900;border:4px solid #fef08a;box-shadow:0 0 18px rgba(74,222,128,0.45)}
+.witem{display:inline-flex;align-items:center;gap:6px;background:linear-gradient(135deg,#172554,#065f46);border:1.5px solid #fde047;padding:4px 11px;border-radius:9px;color:#ffffff;font-size:12.5px;font-weight:800;flex-shrink:0}
+.witem .rk{background:#facc15;color:#090d12;padding:2px 6px;border-radius:5px;font-weight:900;font-size:10.5px}
+.witem .amt{color:#fde047;font-weight:900}
+.tm{background:linear-gradient(135deg,#22c55e,#16a34a);color:#04130a;font-weight:900;padding:4px 10px;border-radius:7px}
+
+/* Front & Clear Game Switcher */
+.game-hub{display:grid;grid-template-columns:1fr 1fr;gap:8px;padding:10px 12px 2px}
+.ghub-btn{padding:11px 10px;border-radius:11px;border:1.5px solid #334155;background:#111827;color:#e2e8f0;font-weight:900;font-size:13.5px;cursor:pointer}
+.ghub-btn.active{background:linear-gradient(135deg,#16a34a,#15803d);border-color:#fde047;color:#fff;box-shadow:0 0 12px rgba(34,197,94,0.4)}
+
+.stage{margin:10px 12px;padding:13px 10px;border-radius:16px;background:radial-gradient(circle at top,#1e293b 0%,#0f172a 78%);border:1px solid #334155;text-align:center}
+.ball{width:66px;height:66px;line-height:58px;border-radius:50%;margin:0 auto 10px;background:radial-gradient(circle at 30% 30%,#fde047 0%,#22c55e 55%,#15803d 100%);color:#05130a;font-size:24px;font-weight:900;border:4px solid #fef08a}
 .strip{display:flex;flex-wrap:wrap;gap:6px;justify-content:center;min-height:30px}
 .chip{width:29px;height:29px;line-height:25px;border-radius:50%;background:#1e293b;border:2px solid #475569;color:#f8fafc;font-size:11.5px;font-weight:800;text-align:center}
-.chip.h{background:radial-gradient(circle at 30% 30%,#fde047,#22c55e);border-color:#fef08a;color:#05130a;box-shadow:0 0 8px rgba(74,222,128,0.6)}
-.banner{margin:6px 12px;padding:11px;border-radius:11px;text-align:center;font-weight:900;font-size:16px;display:none}
-.winb{background:linear-gradient(135deg,#14532d,#065f46);color:#fde047;border:1.5px solid #4ade80;display:block;box-shadow:0 0 14px rgba(34,197,94,0.45)}
+.chip.h{background:radial-gradient(circle at 30% 30%,#fde047,#22c55e);border-color:#fef08a;color:#05130a}
+.banner{margin:6px 12px;padding:11px;border-radius:11px;text-align:center;font-weight:900;font-size:15px;display:none}
+.winb{background:linear-gradient(135deg,#14532d,#065f46);color:#fde047;border:1.5px solid #4ade80;display:block}
 .tryb{background:#3f1d24;color:#fda4af;border:1px solid #f43f5e;display:block}
 .grid{display:grid;grid-template-columns:repeat(10,1fr);gap:4.5px;padding:6px 12px}
-.t{height:35px;border:1px solid #334155;border-radius:7px;background:linear-gradient(180deg,#1e293b 0%,#131b2b 100%);color:#f1f5f9;font-weight:800;font-size:12px;box-shadow:0 2px 4px rgba(0,0,0,0.3)}
-.t.sel{background:linear-gradient(135deg,#22c55e,#15803d);border-color:#fde047;color:#fff;box-shadow:0 0 10px rgba(34,197,94,0.5)}
-.t.hit{background:#16a34a;color:#fff;border-color:#86efac}
-.t.miss{background:#2563eb}
+.t{height:35px;border:1px solid #334155;border-radius:7px;background:linear-gradient(180deg,#1e293b 0%,#131b2b 100%);color:#f1f5f9;font-weight:800;font-size:12px}
+.t.sel{background:linear-gradient(135deg,#22c55e,#15803d);border-color:#fde047;color:#fff}
 .ctrl{padding:6px 12px}.row{display:grid;grid-template-columns:40px 1fr 40px 48px 58px;gap:6px;margin-bottom:7px}
 .btn{background:#1e293b;color:#f8fafc;border:1px solid #334155;border-radius:8px;height:36px;font-weight:800}
-.betbtn{width:100%;height:43px;border:none;border-radius:10px;background:linear-gradient(135deg,#22c55e 0%,#16a34a 55%,#eab308 135%);color:#04130a;font-weight:900;font-size:15px;letter-spacing:0.4px;box-shadow:0 4px 14px rgba(34,197,94,0.4)}
+.btn.stake-on{background:#eab308;color:#090d12;border-color:#fef08a}
+.betbtn{width:100%;height:43px;border:none;border-radius:10px;background:linear-gradient(135deg,#22c55e 0%,#16a34a 55%,#eab308 135%);color:#04130a;font-weight:900;font-size:15px}
 .box{margin:8px 12px;padding:11px;border-radius:12px;background:#111827;border:1px solid #1f2937;font-size:12px;line-height:1.45}
 .acct-card{background:#0b111e;border:1px solid #263147;border-radius:9px;padding:9px 10px;margin-top:6px;display:flex;justify-content:space-between;align-items:center;gap:8px}
 .copy-btn{background:linear-gradient(135deg,#2563eb,#1d4ed8);color:#fff;border:none;border-radius:7px;padding:6px 11px;font-size:11px;font-weight:800;white-space:nowrap}
 .tcard{background:#0b111e;border:1px solid #222e42;border-radius:9px;padding:9px;margin-top:7px}
-.tcard.won-card{border-color:#22c55e;box-shadow:0 0 0 1px rgba(34,197,94,0.4)}
+.tcard.won-card{border-color:#22c55e}
 .tcard-top{display:flex;justify-content:space-between;align-items:center;font-size:12px;color:#d1d5db;margin-bottom:7px}
 .tnums{display:flex;flex-wrap:wrap;gap:6px}
 .tnum{min-width:30px;height:28px;line-height:28px;padding:0 6px;border-radius:6px;background:#1e293b;color:#f1f5f9;font-weight:800;font-size:12px;text-align:center;border:1px solid #334155}
-.tnum.matched{background:#16a34a;color:#ffffff;border-color:#fde047;box-shadow:0 0 8px rgba(34,197,94,0.65)}
-.st-wait{color:#fbbf24;font-weight:800}.st-win{color:#4ade80;font-weight:900}.st-lose{color:#f87171;font-weight:800}
+.tnum.matched{background:#16a34a;color:#ffffff;border-color:#fde047}
+
+/* Bingo UI */
+.b-stats{display:flex;justify-content:space-between;align-items:center;background:#0b111e;border:1px solid #263147;border-radius:9px;padding:8px 10px;margin-bottom:8px;font-size:12px;font-weight:800}
+.b-board75{display:grid;grid-template-columns:repeat(5,1fr);gap:4px;background:#0b111e;padding:8px;border-radius:10px;border:1px solid #222e42}
+.b-cell{background:#1e293b;color:#e2e8f0;text-align:center;padding:5px 0;border-radius:5px;font-size:11px;font-weight:800}
+.b-cell.called{background:#16a34a;color:#fff}
+.b-cell.latest{background:#eab308;color:#090d12}
+.b-picker200{display:grid;grid-template-columns:repeat(8,1fr);gap:4px;max-height:145px;overflow-y:auto;background:#0b111e;padding:8px;border-radius:9px;margin-top:6px}
+.b-cbtn{padding:6px 2px;font-size:11px;font-weight:800;border-radius:6px;border:1px solid #334155;background:#1e293b;color:#f8fafc}
+.b-cbtn.picked{background:#16a34a;border-color:#fde047;color:#fff}
+.b-ticket{background:#0b111e;border:1px solid #263147;border-radius:10px;padding:8px;margin-top:8px}
+.b-grid5{display:grid;grid-template-columns:repeat(5,1fr);gap:4px;margin-top:6px}
+.b-sq{padding:7px 0;text-align:center;border-radius:6px;background:#e2e8f0;color:#0f172a;font-weight:900;font-size:12px;cursor:pointer}
+.b-sq.green{background:#22c55e;color:#052e16}
+.b-sq.free{background:#eab308;color:#0f172a}
+
 .modal-bg{position:fixed;inset:0;background:rgba(0,0,0,0.72);display:none;align-items:center;justify-content:center;z-index:99;padding:16px}
 .modal-bg.open{display:flex}
 .modal-box{width:100%;max-width:320px;background:#111827;border:1px solid #334155;border-radius:14px;padding:14px;text-align:center}
 .modal-top{display:flex;justify-content:space-between;align-items:center;margin-bottom:8px}
 .modal-x{background:none;border:none;color:#9ca3af;font-size:18px;font-weight:900}
-.panel{display:none;padding:10px}.panel.active{display:block}
+.panel{display:none;padding:8px}.panel.active{display:block}
 input,select{width:100%;padding:9px;margin:5px 0 9px;border-radius:8px;border:1px solid #334155;background:#0b111e;color:#fff}
 .act{width:100%;padding:10px;border:none;border-radius:9px;font-weight:800;color:#fff;background:linear-gradient(135deg,#16a34a,#15803d)}
 .amb{background:linear-gradient(135deg,#d97706,#b45309)}.appb{background:#16a34a;color:#fff;border:none;padding:6px 12px;border-radius:6px;margin-top:6px;font-weight:800}
 .nav{position:fixed;bottom:0;left:0;right:0;height:56px;background:#0b111e;border-top:1px solid #1e293b;display:grid;grid-template-columns:repeat(4,1fr);z-index:50}
 .nb{background:none;border:none;color:#94a3b8;font-weight:800;font-size:11.5px}.nb.active{color:#4ade80;border-top:2px solid #4ade80}
 </style></head><body>
-<div class="top"><span class="brand">⚡ ETHIO FAST KENO</span><div class="pill">💰 <span id="bal">0.00</span> ETB</div></div>
-<div class="wbar"><span class="wbadge">🏆 TOP WINNERS</span><div class="wmarquee"><div class="wtrack" id="top-winners-bar"><span class="witem">Loading top winners...</span></div></div></div>
+<div class="top"><span class="brand">⚡ ETHIO BINGO &amp; KENO</span><div class="pill">💰 <span id="bal">10.00</span> ETB</div></div>
+<div class="wbar"><span class="wbadge">🏆 TOP WINS</span><div class="wmarquee"><div class="wtrack" id="top-winners-bar"><span class="witem">Loading top winners...</span></div></div></div>
 <div class="sub"><div>Picks: <strong id="cnt">0</strong>/10 | ID: <strong id="uid-lbl">-</strong></div><div class="tm" id="tm">01:00</div></div>
 
+<!-- Front & Clear Two-Way Game Switcher -->
+<div class="game-hub">
+  <button type="button" class="ghub-btn active" id="btn-mode-keno" onclick="switchGameView('keno')">⚡ ኢትዮ ኬኖ (1m)</button>
+  <button type="button" class="ghub-btn" id="btn-mode-bingo" onclick="switchGameView('bingo')">🎱 ኢትዮ ቢንጎ (45s)</button>
+</div>
+
 <div id="p-game" class="panel active">
-  <div class="stage">
-    <div style="font-size:11px;color:#9ca3af;margin-bottom:6px">Drawn Numbers: <strong id="dprog">0 / 20</strong> | Max Win: <strong id="mwin" style="color:#4ade80">0.00 ETB</strong></div>
-    <div class="ball" id="ball">--</div>
-    <div class="strip" id="strip"></div>
-    <button type="button" id="drawn-more-btn" onclick="toggleDrawnMore()" style="display:none;margin:8px auto 0;background:#1e293b;color:#4ade80;border:1px solid #334155;border-radius:7px;padding:4px 12px;font-size:11px;font-weight:800">Show More (All 20)</button>
-  </div>
-  <div id="out-banner" class="banner"></div>
-  <div id="board-wrap">
-  <div class="grid" id="grid"></div>
-  <div class="ctrl">
-    <div class="row" style="grid-template-columns:36px 1fr 36px 44px 54px">
-      <button class="btn" onclick="stepBet(-2)">-</button>
-      <input type="number" id="bval" min="2" step="any" value="2" oninput="onBetInput(this.value)" style="margin:0;height:35px;text-align:center;font-weight:800;background:#151920;border:1px solid #374151;border-radius:8px;color:#fff">
-      <button class="btn" onclick="stepBet(2)">+</button>
-      <button class="btn" onclick="setBetVal(bet*2)">X2</button>
-      <button class="btn" onclick="setBetVal(Math.max(2,Math.floor(bal)))">Max</button>
+  <!-- ================= KENO VIEW ================= -->
+  <div id="keno-view">
+    <div class="stage">
+      <div style="font-size:11px;color:#94a3b8;margin-bottom:6px">Drawn Numbers: <strong id="dprog">0 / 20</strong> | Max Win: <strong id="mwin" style="color:#4ade80">0.00 ETB</strong></div>
+      <div class="ball" id="ball">--</div>
+      <div class="strip" id="strip"></div>
     </div>
-    <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin-bottom:7px">
-      <button class="btn" onclick="setBetVal(2)">2 ETB</button>
-      <button class="btn" onclick="setBetVal(10)">10 ETB</button>
-      <button class="btn" onclick="setBetVal(50)">50 ETB</button>
-      <button class="btn" onclick="setBetVal(100)">100 ETB</button>
+    <div id="out-banner" class="banner"></div>
+    <div id="board-wrap">
+      <div class="grid" id="grid"></div>
+      <div class="ctrl">
+        <div class="row" style="grid-template-columns:36px 1fr 36px 44px 54px">
+          <button class="btn" onclick="stepBet(-2)">-</button>
+          <input type="number" id="bval" min="2" step="any" value="10" oninput="onBetInput(this.value)" style="margin:0;height:35px;text-align:center;font-weight:800;background:#151920;border:1px solid #374151;border-radius:8px;color:#fff">
+          <button class="btn" onclick="stepBet(2)">+</button>
+          <button class="btn" onclick="setBetVal(bet*2)">X2</button>
+          <button class="btn" onclick="setBetVal(Math.max(2,Math.floor(bal)))">Max</button>
+        </div>
+        <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin-bottom:7px">
+          <button class="btn" onclick="setBetVal(10)">10 ETB</button>
+          <button class="btn" onclick="setBetVal(20)">20 ETB</button>
+          <button class="btn" onclick="setBetVal(50)">50 ETB</button>
+          <button class="btn" onclick="setBetVal(100)">100 ETB</button>
+        </div>
+        <button class="betbtn" id="betbtn" onclick="lockBet()">PLACE BET</button>
+      </div>
     </div>
-    <button class="betbtn" id="betbtn" onclick="lockBet()">PLACE BET</button>
-  </div>
-  </div>
-  <div class="box" id="gmsg">Betting window is 1 minute. Pick 1 to 10 numbers and a stake (min 2 ETB), then tap Place Bet. When 01:00 ends, 20 numbers are drawn.</div>
-  <div class="box">
-    <div style="display:flex;justify-content:space-between;align-items:center">
-      <strong>🎟️ Active Tickets</strong>
-      <span id="tcount" style="color:#4ade80;font-weight:800">0</span>
+    <div class="box" id="gmsg">Pick 1 to 10 numbers (1 min round). House profit is monitored with ~60% player pool return.</div>
+    <div class="box">
+      <div style="display:flex;justify-content:space-between;align-items:center">
+        <strong>🎟️ Active Tickets</strong>
+        <span id="tcount" style="color:#4ade80;font-weight:800">0</span>
+      </div>
+      <div id="tickets-list"><div style="color:#9ca3af;margin-top:6px">No tickets placed in this round yet.</div></div>
     </div>
-    <div id="tickets-list"><div style="color:#9ca3af;margin-top:6px">No tickets placed in this round yet.</div></div>
   </div>
 
+  <!-- ================= BINGO VIEW ================= -->
+  <div id="bingo-view" style="display:none">
+    <div class="box">
+      <div class="b-stats">
+        <span>ተጫዋቾች: <strong id="b-pcount" style="color:#4ade80">0</strong></span>
+        <span>ቶታል (20% ቅናሽ): <strong id="b-pool" style="color:#facc15">0.00 ETB</strong></span>
+        <span>ሰዓት: <strong id="b-timer" style="color:#38bdf8">00:45</strong></span>
+      </div>
+      <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-bottom:8px">
+        <strong style="color:#facc15">መደብ:</strong>
+        <button type="button" class="btn b-stake stake-on" data-s="10" onclick="pickBingoStake(10)">10</button>
+        <button type="button" class="btn b-stake" data-s="20" onclick="pickBingoStake(20)">20</button>
+        <button type="button" class="btn b-stake" data-s="50" onclick="pickBingoStake(50)">50</button>
+        <button type="button" class="btn b-stake" data-s="100" onclick="pickBingoStake(100)">100</button>
+      </div>
+      <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-bottom:8px">
+        <strong style="color:#4ade80">ሁነታ:</strong>
+        <button type="button" class="btn b-mode stake-on" id="bmode-auto" onclick="setBingoMode('auto')">አውቶማቲክ (Auto)</button>
+        <button type="button" class="btn b-mode" id="bmode-manual" onclick="setBingoMode('manual')">ማኑዋል (Manual)</button>
+        <label style="font-size:11px;color:#cbd5e1">ተጨማሪ ተጫዋቾች: <input type="number" id="bplayers" value="0" min="0" max="500" oninput="refreshBingoPoolUi()" style="width:62px;display:inline-block;padding:4px 6px;margin:0"></label>
+      </div>
+      <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px">
+        <button type="button" class="act" id="b-play-btn" onclick="openBingoPicker()">Play (1–2 Card)</button>
+        <button type="button" class="act amb" id="b-draw-btn" onclick="drawBingoBall()" disabled>ቁጥር አውጣ</button>
+        <button type="button" class="act" style="background:#dc2626" id="b-claim-btn" onclick="claimBingoManual()" disabled>ቢንጎ (Manual)</button>
+      </div>
+      <div id="b-banner" style="margin-top:8px;padding:9px;border-radius:8px;background:#0b111e;border:1px solid #334155;color:#fde047;font-weight:800">
+        ከ200 ካርዶች 1 ወይም 2 ካርድ ይምረጡ (20% ኮሚሽን ተቀንሶ ቶታሉ ይቀመጣል)።
+      </div>
+      <div id="b-picker-wrap" style="display:none;margin-top:8px">
+        <div style="font-size:11px;color:#94a3b8">Select 1 or 2 cards from #1 to #200 (max 2):</div>
+        <div class="b-picker200" id="b-picker200"></div>
+        <button type="button" class="act" style="margin-top:6px" id="b-confirm-btn" onclick="confirmBingoCards()" disabled>Confirm Cards &amp; Start</button>
+      </div>
+    </div>
+    <div class="box">
+      <strong>75 Board (75 ሲወጣ "75" ይጠራል)</strong>
+      <div class="b-board75" id="b-board75" style="margin-top:6px"></div>
+    </div>
+    <div class="box" id="b-tickets-box">
+      <strong>Selected Bingo Cards</strong>
+      <div id="b-tickets-list"><div style="color:#94a3b8;margin-top:6px">No bingo cards active.</div></div>
+    </div>
+  </div>
 </div>
 
 <div id="insuf-modal" class="modal-bg" onclick="closeInsuf()">
@@ -1134,8 +1241,6 @@ input,select{width:100%;padding:9px;margin:5px 0 9px;border-radius:8px;border:1p
   </div>
 </div>
 
-
-
 <div id="p-hist" class="panel">
   <div class="box"><strong>💳 Deposit History (Last 20)</strong><div id="deplist">No deposits yet.</div></div>
   <div class="box"><strong>💸 Withdraw History (Last 20)</strong><div id="hwlist">No withdraw history yet.</div></div>
@@ -1146,10 +1251,10 @@ input,select{width:100%;padding:9px;margin:5px 0 9px;border-radius:8px;border:1p
 <div id="p-wallet" class="panel">
   <div class="box">
     <div style="display:flex;justify-content:space-between;align-items:center">
-      <strong style="font-size:16px">💳 Deposit</strong>
-      <span style="background:#1e293b;color:#fbbf24;padding:3px 9px;border-radius:99px;font-size:11px;font-weight:800">● Awaiting payment</span>
+      <strong style="font-size:16px">💳 Deposit (Bot Auto-Verify)</strong>
+      <span style="background:#064e3b;color:#4ade80;padding:3px 9px;border-radius:99px;font-size:11px;font-weight:800">● Auto Verified</span>
     </div>
-    <div style="font-size:11px;color:#9ca3af;margin-top:4px">Approval Hours: <b style="color:#4ade80">07:00 AM – 01:00 AM EAT</b> (ጠዋት 1 ሰዓት – ሌሊት 7 ሰዓት). Deposits sent after hours are accepted & approved at <b>07:00 AM EAT (ጠዋት 1 ሰዓት)</b>.</div>
+    <div style="font-size:11px;color:#94a3b8;margin-top:4px">Paste official SMS / receipt link OR upload receipt screenshot. Valid deposits are credited automatically by the bot; invalid ones are rejected immediately.</div>
     <div id="dep-step1">
       <select id="dm"><option value="Telebirr">Telebirr</option><option value="CBE">CBE</option></select>
       <input type="number" id="da" placeholder="Enter amount (min 50 ETB)" min="50" step="any">
@@ -1158,56 +1263,55 @@ input,select{width:100%;padding:9px;margin:5px 0 9px;border-radius:8px;border:1p
     <div id="dep-step2" style="display:none;margin-top:8px">
       <div style="background:#0f131a;border:1px solid #262e3d;border-radius:10px;padding:10px;margin-bottom:8px">
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
-          <div><b id="dep-sum-amt" style="font-size:16px;color:#fff">0 ETB</b> <span id="dep-sum-meta" style="font-size:11px;color:#9ca3af"></span></div>
-          <span style="background:#2a220c;color:#fbbf24;padding:3px 8px;border-radius:99px;font-size:10px;font-weight:800">● Awaiting payment</span>
+          <div><b id="dep-sum-amt" style="font-size:16px;color:#fff">0 ETB</b> <span id="dep-sum-meta" style="font-size:11px;color:#94a3b8"></span></div>
+          <span style="background:#064e3b;color:#4ade80;padding:3px 8px;border-radius:99px;font-size:10px;font-weight:800">● Auto Check</span>
         </div>
-        <div style="font-size:12px;font-weight:700;color:#e5e7eb;margin-bottom:6px">1) Send <span id="dep-send-amt">0</span> ETB to this <span id="dep-send-method">Telebirr</span> account</div>
+        <div style="font-size:12px;font-weight:700;color:#e5e7eb;margin-bottom:6px">1) Send <span id="dep-send-amt">0</span> ETB to <span id="dep-send-method">Telebirr</span></div>
         <div id="dep-tb-card" class="acct-card">
           <div>
-            <div style="font-size:10px;color:#9ca3af;font-weight:700">RECEIVER ACCOUNT (TELEBIRR)</div>
-            <div id="acc-tb" style="font-size:15px;font-weight:900;color:#fff;letter-spacing:0.3px;margin-top:2px">__TELEBIRR__</div>
-            <div style="font-size:11px;color:#9ca3af;margin-top:2px">Name: <b style="color:#e5e7eb">__TELEBIRR_NAME__</b></div>
+            <div style="font-size:10px;color:#94a3b8;font-weight:700">RECEIVER ACCOUNT (TELEBIRR)</div>
+            <div id="acc-tb" style="font-size:15px;font-weight:900;color:#fff;margin-top:2px">__TELEBIRR__</div>
+            <div style="font-size:11px;color:#94a3b8;margin-top:2px">Name: <b style="color:#e5e7eb">__TELEBIRR_NAME__</b></div>
           </div>
           <button class="copy-btn" onclick="copyById('acc-tb', this)">Copy</button>
         </div>
         <div id="dep-cbe-card" class="acct-card">
           <div>
-            <div style="font-size:10px;color:#9ca3af;font-weight:700">RECEIVER ACCOUNT (CBE)</div>
-            <div id="acc-cbe" style="font-size:15px;font-weight:900;color:#fff;letter-spacing:0.3px;margin-top:2px">__CBE__</div>
-            <div style="font-size:11px;color:#9ca3af;margin-top:2px">Name: <b style="color:#e5e7eb">__CBE_NAME__</b></div>
+            <div style="font-size:10px;color:#94a3b8;font-weight:700">RECEIVER ACCOUNT (CBE)</div>
+            <div id="acc-cbe" style="font-size:15px;font-weight:900;color:#fff;margin-top:2px">__CBE__</div>
+            <div style="font-size:11px;color:#94a3b8;margin-top:2px">Name: <b style="color:#e5e7eb">__CBE_NAME__</b></div>
           </div>
           <button class="copy-btn" onclick="copyById('acc-cbe', this)">Copy</button>
         </div>
       </div>
       <div style="background:#0f131a;border:1px solid #262e3d;border-radius:10px;padding:10px;margin-bottom:8px">
-        <div style="font-size:12px;font-weight:700;color:#e5e7eb">2) Upload Payment Screenshot</div>
-        <div style="font-size:11px;color:#9ca3af;margin-top:2px">Attach a clear screenshot of your Telebirr / CBE payment receipt and tap Confirm.</div>
-        <input type="file" id="dshot" accept="image/*" style="width:100%;padding:8px;margin:7px 0 4px;border-radius:8px;border:1px solid #374151;background:#111317;color:#fff">
-        <div id="dshot-name" style="font-size:11px;color:#4ade80;margin-top:2px"></div>
+        <div style="font-size:12px;font-weight:700;color:#e5e7eb">2) Paste Payment SMS / Receipt Link OR Upload Screenshot</div>
+        <input type="text" id="dsms" placeholder="Paste official Telebirr / CBE SMS or receipt link..." style="margin-top:6px">
+        <input type="file" id="dshot" accept="image/*" style="width:100%;padding:8px;margin:4px 0;border-radius:8px;border:1px solid #374151;background:#111317;color:#fff">
       </div>
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
         <button type="button" class="act" style="background:#232934;border:1px solid #374151" onclick="cancelDepositStep2()">Cancel</button>
-        <button type="button" id="dep-confirm-btn" class="act" onclick="dep()">✓ Confirm</button>
+        <button type="button" id="dep-confirm-btn" class="act" onclick="dep()">✓ Auto Verify &amp; Credit</button>
       </div>
     </div>
     <div id="dmsg" style="margin-top:8px;color:#93c5fd"></div>
   </div>
   <div class="box">
-    <strong>💸 Withdraw (08:00 AM – 09:00 PM EAT)</strong><br>
+    <strong>💸 Withdraw (Admin Approval Only | 08:00 AM – 09:00 PM EAT)</strong><br>
     <input type="number" id="wa" placeholder="Withdraw amount (min 200 ETB)" min="200" value="200">
     <select id="wm"><option value="Telebirr">Telebirr</option><option value="CBE">CBE</option></select>
     <input type="text" id="wd" placeholder="Account number & full name (e.g. 09... / 1000... - Name)">
-    <button class="act amb" onclick="wdr()">Request Withdraw</button>
+    <button class="act amb" onclick="wdr()">Request Withdraw (Admin Approval)</button>
     <div id="wmsg" style="margin-top:6px;color:#fcd34d"></div>
   </div>
   <div class="box"><strong>⏳ Withdraw Status</strong><div id="wlist">No withdraw requests yet.</div></div>
-  <div class="box"><strong>📜 Wallet History (Deposits & Withdrawals)</strong><div id="whlist">No wallet transactions yet.</div></div>
+  <div class="box"><strong>📜 Wallet History (Deposits &amp; Withdrawals)</strong><div id="whlist">No wallet transactions yet.</div></div>
 </div>
 
 <div id="p-rules" class="panel">
   <div class="box">
-    <strong>📜 Game Rules & Payout Table</strong>
-    <p style="margin:6px 0">Payouts follow the multiplier table below. Pick 1 to 10 numbers; your stake is multiplied based on how many of your picks match the 20 drawn numbers.</p>
+    <strong>📜 Game Rules, Commission &amp; Bonuses</strong>
+    <p style="margin:6px 0">• <b>Keno (1 min):</b> House profit is monitored; ~60% pool return with occasional full hit or partial hits.<br>• <b>Bingo (45s):</b> Fixed <b>20%</b> commission deducted across all stakes.<br>• Welcome Bonus: <b>+10 ETB</b>; Invite Bonus: <b>+10 ETB</b>.<br>• Deposits: <b>Auto-verified by bot</b>; Withdrawals: <b>Approved by Admin only</b>.</p>
     <div style="overflow-x:auto;margin-top:8px">
       <table style="width:100%;border-collapse:collapse;font-size:11px;text-align:center">
         <thead>
@@ -1255,7 +1359,30 @@ const params=new URLSearchParams(window.location.search);
 const uid=params.get("uid")||(tg&&tg.initDataUnsafe&&tg.initDataUnsafe.user?String(tg.initDataUnsafe.user.id):"874411134");
 document.getElementById("uid-lbl").textContent=uid;
 const PT={1:{1:3.5},2:{2:10},3:{2:1.5,3:30},4:{2:1,3:10,4:80},5:{3:2,4:15,5:150},6:{3:1.5,4:4,5:60,6:500},7:{3:1,4:3,5:15,6:80,7:1000},8:{4:2,5:10,6:25,7:200,8:2000},9:{4:2,5:5,6:15,7:125,8:800,9:5000},10:{5:2,6:10,7:30,8:100,9:1000,10:10000}};
-let bal=0,bet=2,drawing=false,roundSec=60,serverOffsetMs=0,lastDrawnCycle=-1,queued=null,tickets=[],drawnSoFar=new Set(),roundDone=false,lastServerPhase="betting",lastServerCycle=-1,syncTiming={roundDurationSec:60,drawStepSec:2,drawCount:20,resultHoldSec:5,cycleTotalSec:105}; const picks=new Set();
+let bal=10,bet=10,drawing=false,roundSec=60,bingoSec=45,serverOffsetMs=0,lastDrawnCycle=-1,queued=null,tickets=[],drawnSoFar=new Set(),roundDone=false,lastServerPhase="betting",lastServerCycle=-1,syncTiming={roundDurationSec:60,bingoRoundSec:45,drawStepSec:2,drawCount:20,resultHoldSec:5,cycleTotalSec:105};
+const picks=new Set();
+
+let activeMode = "keno";
+function switchGameView(mode){
+  activeMode = mode;
+  const isBingo = mode === "bingo";
+  document.getElementById("keno-view").style.display = isBingo ? "none" : "block";
+  document.getElementById("bingo-view").style.display = isBingo ? "block" : "none";
+  document.getElementById("btn-mode-keno").classList.toggle("active", !isBingo);
+  document.getElementById("btn-mode-bingo").classList.toggle("active", isBingo);
+  updateTopTimerLabel();
+  if(isBingo){ renderBingoBoard75(); refreshBingoPoolUi(); }
+}
+
+function updateTopTimerLabel(){
+  const sec = (activeMode === "bingo") ? bingoSec : roundSec;
+  const m=Math.floor(sec/60),s=sec%60;
+  const fmt = String(m).padStart(2,"0")+":"+String(s).padStart(2,"0");
+  document.getElementById("tm").textContent = fmt;
+  const bt = document.getElementById("b-timer");
+  if(bt) bt.textContent = fmt;
+}
+
 function setBetVal(v){
   if(drawing)return;
   const num=Number(v);
@@ -1290,13 +1417,15 @@ function calcGlobalCycleInfo(){
   const s=syncedNowSec();
   const cTotal=syncTiming.cycleTotalSec||105;
   const rDur=syncTiming.roundDurationSec||60;
+  const bDur=syncTiming.bingoRoundSec||45;
   const cycleNum=Math.floor(s/cTotal);
   const pos=((s%cTotal)+cTotal)%cTotal;
+  const bingoSecLeft=Math.max(1, bDur - Math.floor(((s%bDur)+bDur)%bDur));
   if(pos<rDur){
     const rem=Math.max(1,rDur-Math.floor(pos));
-    return {cycleNum,pos,phase:"betting",betSecLeft:rem,drawElapsedSec:0};
+    return {cycleNum,pos,phase:"betting",betSecLeft:rem,bingoSecLeft,drawElapsedSec:0};
   }
-  return {cycleNum,pos,phase:"drawing",betSecLeft:0,drawElapsedSec:pos-rDur};
+  return {cycleNum,pos,phase:"drawing",betSecLeft:0,bingoSecLeft,drawElapsedSec:pos-rDur};
 }
 const g=document.getElementById("grid");
 for(let i=1;i<=80;i++){
@@ -1315,24 +1444,14 @@ function copyById(elId,btn){
   const el=document.getElementById(elId);
   const txt=el?el.textContent.trim():"";
   if(!txt)return;
-  const scrollX=window.scrollX,scrollY=window.scrollY;
   if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(txt).catch(()=>{});}
   const ta=document.createElement("textarea");
-  ta.value=txt;
-  ta.setAttribute("readonly","");
-  ta.style.position="fixed";
-  ta.style.left="-9999px";
-  ta.style.top="0";
-  ta.style.opacity="0";
-  document.body.appendChild(ta);
-  try{ta.select({preventScroll:true});}catch(e){try{ta.select();}catch(e2){}}
+  ta.value=txt;ta.style.position="fixed";ta.style.left="-9999px";
+  document.body.appendChild(ta);ta.select();
   try{document.execCommand("copy");}catch(e){}
   document.body.removeChild(ta);
-  window.scrollTo(scrollX,scrollY);
   if(btn){const prev=btn.textContent;btn.textContent="Copied!";setTimeout(()=>btn.textContent=prev,1200);}
 }
-
-
 function ui(){
   document.getElementById("cnt").textContent=picks.size;
   const bi=document.getElementById("bval");if(bi&&document.activeElement!==bi){bi.value=bet;}
@@ -1340,35 +1459,24 @@ function ui(){
   const mx=Math.max(0,...Object.values(t));
   document.getElementById("mwin").textContent=(bet*mx).toFixed(2)+" ETB";
 }
-
 function tab(k){["game","wallet","hist","rules"].forEach(x=>{document.getElementById("p-"+x).classList.toggle("active",x===k);document.getElementById("n-"+x).classList.toggle("active",x===k);});load();}
-let depositOpenNow=true;
 function showDepositStep2(){
   const amt=Number(document.getElementById("da").value||0);
   if(!amt||amt<50)return alert("Minimum deposit is 50 ETB.");
   const m=document.getElementById("dm").value;
   document.getElementById("dep-sum-amt").textContent=`${amt} ETB`;
-  document.getElementById("dep-sum-meta").textContent=`• ${m} • just now`;
+  document.getElementById("dep-sum-meta").textContent=`• ${m} • Auto Check`;
   document.getElementById("dep-send-amt").textContent=`${amt}`;
   document.getElementById("dep-send-method").textContent=m;
   document.getElementById("dep-tb-card").style.display=m==="Telebirr"?"flex":"none";
   document.getElementById("dep-cbe-card").style.display=m==="CBE"?"flex":"none";
   document.getElementById("dep-step1").style.display="none";
   document.getElementById("dep-step2").style.display="block";
-  document.getElementById("dmsg").style.color="#4ade80";
-  document.getElementById("dmsg").textContent="✅ Success! Deposit request sent — awaiting payment confirmation.";
 }
 function cancelDepositStep2(){
   document.getElementById("dep-step2").style.display="none";
   document.getElementById("dep-step1").style.display="block";
-  document.getElementById("dt").value="";
   document.getElementById("dmsg").textContent="";
-}
-function calcTicketMaxWin(tk){
-  if(typeof tk.max_win==="number" && tk.max_win>0)return tk.max_win;
-  const tbl=PT[(tk.picks||[]).length]||{};
-  const mx=Math.max(0,...Object.values(tbl));
-  return Number(tk.bet||0)*mx;
 }
 function renderTickets(){
   const wrap=document.getElementById("tickets-list");
@@ -1385,26 +1493,20 @@ function renderTickets(){
   }).join("");
 }
 
-
-
 async function load(){
   try{
     const r=await fetch(`/api/state?uid=${encodeURIComponent(uid)}`);
     const d=await r.json();
     bal=d.balance;
-    if(typeof d.deposit_open==="boolean"){depositOpenNow=d.deposit_open;}
+    document.getElementById("bal").textContent=bal.toFixed(2);
     if(typeof d.server_now==="number"){serverOffsetMs=(d.server_now*1000)-Date.now();}
     if(typeof d.cycle_total_sec==="number"){
-      syncTiming={
-        roundDurationSec:d.round_duration_sec||60,
-        drawStepSec:d.draw_step_sec||2,
-        drawCount:d.draw_count||20,
-        resultHoldSec:d.result_hold_sec||5,
-        cycleTotalSec:d.cycle_total_sec||105
-      };
+      syncTiming={roundDurationSec:d.round_duration_sec||60,bingoRoundSec:d.bingo_round_sec||45,drawStepSec:d.draw_step_sec||2,drawCount:d.draw_count||20,resultHoldSec:d.result_hold_sec||5,cycleTotalSec:d.cycle_total_sec||105};
     }
     const cInfo=calcGlobalCycleInfo();
     roundSec=cInfo.betSecLeft;
+    bingoSec=cInfo.bingoSecLeft;
+    updateTopTimerLabel();
     if(!drawing){
       if(cInfo.phase==="drawing" && Number(d.cycle_num)===cInfo.cycleNum){
         tickets=d.tickets||[];
@@ -1413,7 +1515,6 @@ async function load(){
         drawnSoFar.clear();
         roundDone=false;
         tickets=(Number(d.cycle_num)===cInfo.cycleNum && cInfo.phase==="betting")?(d.tickets||[]):[];
-        document.getElementById("bal").textContent=bal.toFixed(2);
       }
     }
     renderTickets();
@@ -1421,68 +1522,38 @@ async function load(){
     if(twBar && Array.isArray(d.top_winners) && d.top_winners.length){
       const singleSet=d.top_winners.map((w,idx)=>{
         const rk=w.rank||(idx+1);
-        if(w.placeholder){
-          return `<span class="witem"><span class="rk">#${rk}</span> <span class="pid">Top Winner Spot</span></span>`;
-        }
-        return `<span class="witem"><span class="rk">#${rk}</span> ID <span class="pid">${w.player}</span> won <span class="amt">${Number(w.amount||0).toLocaleString(undefined,{minimumFractionDigits:2,maximumFractionDigits:2})} ETB</span></span>`;
+        return `<span class="witem"><span class="rk">#${rk}</span> <span class="pid">${w.player||"ETHIO"}</span> <span class="amt">${Number(w.amount||0).toLocaleString(undefined,{minimumFractionDigits:0,maximumFractionDigits:2})} ETB</span></span>`;
       }).join("");
       const newHtml=`<span class="wset">${singleSet}</span><span class="wset">${singleSet}</span>`;
-      if(twBar.dataset.rendered!==newHtml){
-        twBar.dataset.rendered=newHtml;
-        twBar.innerHTML=newHtml;
-      }
+      if(twBar.dataset.rendered!==newHtml){twBar.dataset.rendered=newHtml;twBar.innerHTML=newHtml;}
     }
     const depArr=(d.deposits||[]).slice(-20).reverse();
     const depEl=document.getElementById("deplist");
-    if(depEl){
-      if(!depArr.length){
-        depEl.innerHTML="No deposits yet.";
-      }else{
-        const expDep=depEl.dataset.expanded==="1";
-        const shownDep=expDep?depArr:depArr.slice(0,3);
-        const depMoreBtn=depArr.length>3?`<button type="button" onclick="const p=this.parentElement;p.dataset.expanded=p.dataset.expanded==='1'?'0':'1';load();" style="margin-top:6px;background:#1e293b;color:#4ade80;border:1px solid #334155;border-radius:6px;padding:4px 10px;font-size:11px;font-weight:800">${expDep?"Show Less (Top 3)":"Show More ("+depArr.length+")"}</button>`:"";
-        depEl.innerHTML=shownDep.map(x=>`<div style="padding:5px 0;border-bottom:1px solid #232934"><b>${Number(x.amount||0).toFixed(2)} ETB</b> | ${x.method} | ${x.tx||""} | <b>${x.status||"Approved"}</b> <span style="color:#9ca3af">${x.date_label||""}</span></div>`).join("")+depMoreBtn;
-      }
-    }
+    if(depEl)depEl.innerHTML=depArr.length?depArr.map(x=>`<div style="padding:5px 0;border-bottom:1px solid #232934"><b>${Number(x.amount||0).toFixed(2)} ETB</b> | ${x.method} | ${x.tx||""} | <b>${x.status||"Auto-Approved"}</b></div>`).join(""):"No deposits yet.";
     const wdHistArr=(d.wds||[]).slice(-20).reverse();
     const hwEl=document.getElementById("hwlist");
     if(hwEl)hwEl.innerHTML=wdHistArr.length?wdHistArr.map(w=>`<div style="padding:5px 0;border-bottom:1px solid #232934">${w.id} | <b>${Number(w.amount||0).toFixed(2)} ETB</b> | ${w.method} (${w.dest}) | <b>${w.status}</b></div>`).join(""):"No withdraw history yet.";
     const betArr=(d.bets||[]).slice(-20).reverse();
-    document.getElementById("hlist").innerHTML=betArr.length?betArr.map(x=>`<div style="padding:6px 0;border-bottom:1px solid #232934"><div>Round #${x.round||x.cycle||"-"} | Bet: <b>${x.bet} ETB</b> | Matches: <b>${x.matches}</b> | Win: <b style="color:#4ade80">${x.payout} ETB</b></div>${(x.picks&&x.picks.length)?`<div style="margin-top:3px;font-size:11px;color:#9ca3af">Picks: ${x.picks.join(", ")}</div>`:""}</div>`).join(""):"No bet history yet.";
+    document.getElementById("hlist").innerHTML=betArr.length?betArr.map(x=>`<div style="padding:6px 0;border-bottom:1px solid #232934">Round #${x.round||x.cycle||"-"} | Bet: <b>${x.bet} ETB</b> | Matches: <b>${x.matches}</b> | Win: <b style="color:#4ade80">${x.payout} ETB</b></div>`).join(""):"No bet history yet.";
     const ghArr=(d.game_history||[]).slice(0,20);
-    window._latestGameHistory=ghArr;
     const ghEl=document.getElementById("ghlist");
-    if(ghEl){
-      if(!ghArr.length){
-        ghEl.innerHTML="No completed rounds yet.";
-      }else{
-        const expGh=ghEl.dataset.expanded==="1";
-        const shownGh=expGh?ghArr:ghArr.slice(0,3);
-        const ghMoreBtn=ghArr.length>3?`<button type="button" onclick="const p=this.parentElement;p.dataset.expanded=p.dataset.expanded==='1'?'0':'1';load();" style="margin-top:6px;background:#1e293b;color:#4ade80;border:1px solid #334155;border-radius:6px;padding:4px 10px;font-size:11px;font-weight:800">${expGh?"Show Less (Top 3)":"Show More ("+ghArr.length+")"}</button>`:"";
-        ghEl.innerHTML=shownGh.map(g=>`<div style="padding:4px 0;border-bottom:1px solid #232934;font-size:11px;line-height:1.4"><span style="color:#4ade80;font-weight:700">Round #${g.round}:</span> <span style="color:#cbd5e1;font-weight:400">${(g.drawn||[]).join(", ")}</span></div>`).join("")+ghMoreBtn;
-      }
-    }
+    if(ghEl)ghEl.innerHTML=ghArr.length?ghArr.map(g=>`<div style="padding:4px 0;border-bottom:1px solid #232934;font-size:11px"><span style="color:#4ade80;font-weight:700">Round #${g.round}:</span> ${(g.drawn||[]).join(", ")}</div>`).join(""):"No completed rounds yet.";
     document.getElementById("wlist").innerHTML=d.wds.length?d.wds.slice().reverse().map(w=>`<div style="padding:6px 0;border-bottom:1px solid #2b303b">${w.id} | ${w.method} (${w.dest}) | ${w.amount} ETB | <b>${w.status}</b>${w.status==="Pending"?`<br><button class="appb" onclick="appw('${w.id}')">Approve (Complete)</button>`:""}</div>`).join(""):"No withdraw requests yet.";
     const whEl=document.getElementById("whlist");
     if(whEl){
       const combinedWh=[];
-      (d.deposits||[]).forEach(x=>combinedWh.push({ts:x.ts||0,html:`<div style="padding:5px 0;border-bottom:1px solid #232934">📥 <b>Deposit</b> ${Number(x.amount||0).toFixed(2)} ETB | ${x.method} | <b>${x.status||"Approved"}</b> <span style="color:#9ca3af">${x.date_label||""}</span></div>`}));
+      (d.deposits||[]).forEach(x=>combinedWh.push({ts:x.ts||0,html:`<div style="padding:5px 0;border-bottom:1px solid #232934">📥 <b>Deposit</b> ${Number(x.amount||0).toFixed(2)} ETB | ${x.method} | <b>${x.status||"Auto-Approved"}</b></div>`}));
       (d.wds||[]).forEach(w=>combinedWh.push({ts:w.ts||0,html:`<div style="padding:5px 0;border-bottom:1px solid #232934">📤 <b>Withdraw</b> ${Number(w.amount||0).toFixed(2)} ETB | ${w.method} (${w.dest}) | <b>${w.status}</b></div>`}));
       const sortedWh=combinedWh.slice(-20).reverse();
-      if(!sortedWh.length){
-        whEl.innerHTML="No wallet transactions yet.";
-      }else{
-        const expWh=whEl.dataset.expanded==="1";
-        const shownWh=expWh?sortedWh:sortedWh.slice(0,3);
-        const moreBtn=sortedWh.length>3?`<button type="button" onclick="const p=this.parentElement;p.dataset.expanded=p.dataset.expanded==='1'?'0':'1';load();" style="margin-top:6px;background:#1e293b;color:#4ade80;border:1px solid #334155;border-radius:6px;padding:4px 10px;font-size:11px;font-weight:800">${expWh?"Show Less":"Show More ("+sortedWh.length+")"}</button>`:"";
-        whEl.innerHTML=shownWh.map(i=>i.html).join("")+moreBtn;
-      }
+      whEl.innerHTML=sortedWh.length?sortedWh.map(i=>i.html).join(""):"No wallet transactions yet.";
     }
   }catch(e){}
 }
+
 function clearSelectionsAndBoard(){picks.clear();document.querySelectorAll(".t").forEach(x=>x.classList.remove("sel"));ui();}
 function setBoardVisible(show){const bw=document.getElementById("board-wrap");if(bw)bw.style.display=show?"block":"none";}
 function resetDrawStage(){drawnSoFar.clear();roundDone=false;tickets=[];document.getElementById("strip").innerHTML="";document.getElementById("dprog").textContent="0 / 20";document.getElementById("ball").textContent="--";const bn=document.getElementById("out-banner");bn.className="banner";bn.textContent="";renderTickets();}
+
 async function lockBet(){
   if(drawing)return;
   if(!picks.size)return alert("Please select at least 1 number.");
@@ -1496,54 +1567,15 @@ async function lockBet(){
   bal=d.balance;document.getElementById("bal").textContent=bal.toFixed(2);tickets=d.tickets||tickets;renderTickets();
   queued={picks:Array.from(picks),bet,cycleNum:d.cycle_num||cInfo.cycleNum};
   clearSelectionsAndBoard();
-  document.getElementById("gmsg").textContent=`✅ Bet locked (${bet} ETB on ${queued.picks.length} numbers). 20 numbers will be drawn when 01:00 ends.`;
+  document.getElementById("gmsg").textContent=`✅ Bet locked (${bet} ETB on ${queued.picks.length} numbers). ~60% pool target active.`;
 }
-let lastWatchedForStrip=new Set();
+
 function renderDrawnStrip(watchedSet){
-  lastWatchedForStrip=watchedSet||new Set();
   const stripEl=document.getElementById("strip");
-  const btnEl=document.getElementById("drawn-more-btn");
-  if(btnEl)btnEl.remove();
   if(!stripEl)return;
   const arr=Array.from(drawnSoFar);
-  stripEl.innerHTML=arr.map(n=>`<span class="chip${lastWatchedForStrip.has(n)?" h":""}">${n}</span>`).join("");
+  stripEl.innerHTML=arr.map(n=>`<span class="chip${watchedSet&&watchedSet.has(n)?" h":""}">${n}</span>`).join("");
 }
-
-function playKenoTone(type){
-  try{
-    const Ctx=window.AudioContext||window.webkitAudioContext;
-    if(!Ctx)return;
-    if(!window._kenoAudio)window._kenoAudio=new Ctx();
-    const ctx=window._kenoAudio;
-    if(ctx.state==="suspended")ctx.resume();
-    const osc=ctx.createOscillator();
-    const gain=ctx.createGain();
-    osc.connect(gain);gain.connect(ctx.destination);
-    const now=ctx.currentTime;
-    if(type==="win"){
-      osc.type="triangle";
-      osc.frequency.setValueAtTime(523.25,now);
-      osc.frequency.setValueAtTime(659.25,now+0.09);
-      osc.frequency.setValueAtTime(783.99,now+0.18);
-      gain.gain.setValueAtTime(0.14,now);
-      gain.gain.exponentialRampToValueAtTime(0.001,now+0.42);
-      osc.start(now);osc.stop(now+0.43);
-    }else if(type==="hit"){
-      osc.type="sine";
-      osc.frequency.setValueAtTime(740,now);
-      gain.gain.setValueAtTime(0.1,now);
-      gain.gain.exponentialRampToValueAtTime(0.001,now+0.14);
-      osc.start(now);osc.stop(now+0.15);
-    }else{
-      osc.type="sine";
-      osc.frequency.setValueAtTime(420,now);
-      gain.gain.setValueAtTime(0.04,now);
-      gain.gain.exponentialRampToValueAtTime(0.001,now+0.08);
-      osc.start(now);osc.stop(now+0.09);
-    }
-  }catch(e){}
-}
-
 
 const AMHARIC_NUMS = {
   1:"አንድ",2:"ሁለት",3:"ሶስት",4:"አራት",5:"አምስት",6:"ስድስት",7:"ሰባት",8:"ስምንት",9:"ዘጠኝ",10:"አስር",
@@ -1556,18 +1588,12 @@ const AMHARIC_NUMS = {
   71:"ሰባ አንድ",72:"ሰባ ሁለት",73:"ሰባ ሶስት",74:"ሰባ አራት",75:"ሰባ አምስት",76:"ሰባ ስድስት",77:"ሰባ ሰባት",78:"ሰባ ስምንት",79:"ሰባ ዘጠኝ",80:"ሰማንያ"
 };
 
-function speakAmharicNumber(n){
+function speakAmharicText(txt){
   try{
-    const word = AMHARIC_NUMS[Number(n)] || String(n);
     if(window.speechSynthesis){
       window.speechSynthesis.cancel();
-      const utt = new SpeechSynthesisUtterance(word);
-      const voices = window.speechSynthesis.getVoices ? window.speechSynthesis.getVoices() : [];
-      const amVoice = voices.find(v => (v.lang || "").toLowerCase().startsWith("am"));
-      if(amVoice) utt.voice = amVoice;
+      const utt = new SpeechSynthesisUtterance(txt);
       utt.lang = "am-ET";
-      utt.rate = 1.05;
-      utt.pitch = 1.05;
       window.speechSynthesis.speak(utt);
     }
   }catch(e){}
@@ -1578,8 +1604,7 @@ function appendDrawnChipInstant(n, watchedSet, updateMainBall){
   drawnSoFar.add(n);
   if(updateMainBall){
     document.getElementById("ball").textContent=n;
-    playKenoTone(watchedSet&&watchedSet.has(n)?"hit":"draw");
-    speakAmharicNumber(n);
+    speakAmharicText(AMHARIC_NUMS[Number(n)] || String(n));
   }
   document.getElementById("dprog").textContent=`${drawnSoFar.size} / 20`;
   renderDrawnStrip(watchedSet);
@@ -1593,35 +1618,25 @@ async function runRoundDraw(targetCycle, allowResync){
   lastDrawnCycle=cNum;
   drawing=true;
   setBoardVisible(false);
-  if(!isResync){
-    resetDrawStage();
-  }
+  if(!isResync)resetDrawStage();
   let activeBet=(queued && queued.cycleNum===cNum)?queued:null;
   if(activeBet)queued=null;
 
   const r=await fetch("/api/play",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({uid,cycle_num:cNum})});
   const d=await r.json();
-  if(!activeBet && d.my_ticket){
-    activeBet={picks:d.my_ticket.picks||[],bet:Number(d.my_ticket.bet||0),cycleNum:cNum};
-  }
+  if(!activeBet && d.my_ticket)activeBet={picks:d.my_ticket.picks||[],bet:Number(d.my_ticket.bet||0),cycleNum:cNum};
   if(d.tickets)tickets=d.tickets;
   renderTickets();
 
   const stepSec=syncTiming.drawStepSec||2;
   const drawnArr=d.drawn||[];
   const watched=new Set(activeBet?activeBet.picks:[]);
-
   const initInfo=calcGlobalCycleInfo();
   const alreadyCount=(initInfo.cycleNum===cNum && initInfo.phase==="drawing")
     ? Math.min(drawnArr.length, Math.max(0, Math.floor(initInfo.drawElapsedSec / stepSec) + 1))
     : 0;
-
-  if(alreadyCount > 0){
-    for(let i=0;i<alreadyCount;i++){
-      appendDrawnChipInstant(drawnArr[i], watched, i === alreadyCount - 1);
-    }
-    renderTickets();
-  }
+  for(let i=0;i<alreadyCount;i++)appendDrawnChipInstant(drawnArr[i], watched, i === alreadyCount - 1);
+  renderTickets();
 
   for(let i=alreadyCount;i<drawnArr.length;i++){
     const cNow=calcGlobalCycleInfo();
@@ -1631,11 +1646,8 @@ async function runRoundDraw(targetCycle, allowResync){
       const tickNow=calcGlobalCycleInfo();
       if(tickNow.phase==="betting" && tickNow.cycleNum!==cNum)break;
       if(tickNow.cycleNum!==cNum || tickNow.drawElapsedSec >= targetElapsed - 0.05)break;
-      const waitMs=Math.min(200, Math.max(40, (targetElapsed - tickNow.drawElapsedSec)*1000));
-      await new Promise(res=>setTimeout(res,waitMs));
+      await new Promise(res=>setTimeout(res,Math.min(200, Math.max(40, (targetElapsed - tickNow.drawElapsedSec)*1000))));
     }
-    const afterWait=calcGlobalCycleInfo();
-    if(afterWait.phase==="betting" && afterWait.cycleNum!==cNum)break;
     appendDrawnChipInstant(drawnArr[i], watched, true);
     renderTickets();
   }
@@ -1647,28 +1659,202 @@ async function runRoundDraw(targetCycle, allowResync){
   const pay=Number(d.payout||0);
   if(hasPlayed && pay>0){
     const mt=Number(d.matches||0);
-    const hList=d.hits||[];
-    playKenoTone("win");
     bn.className="banner winb";
-    bn.textContent=`🏆 WIN ${pay.toFixed(2)} ETB`;
-    document.getElementById("gmsg").innerHTML=`🏆 <b>WIN ${pay.toFixed(2)} ETB</b> | <b>Matches (${mt}):</b> ${hList.join(", ")}`;
-    await new Promise(res=>setTimeout(res,4000));
+    bn.textContent=`🏆 ${mt} ቁጥር አሸነፈዋል ዊን ${pay.toFixed(2)} ETB`;
+    speakAmharicText(`${mt} ቁጥር አሸነፈዋል ዊን ${pay.toFixed(0)} ብር`);
+    await new Promise(res=>setTimeout(res,3500));
   }else{
-    bn.className="banner";
-    bn.textContent="";
-    await new Promise(res=>setTimeout(res,2000));
+    await new Promise(res=>setTimeout(res,1500));
   }
-  if(typeof d.balance==="number"){
-    bal=d.balance;
-    document.getElementById("bal").textContent=bal.toFixed(2);
-  }
+  if(typeof d.balance==="number"){bal=d.balance;document.getElementById("bal").textContent=bal.toFixed(2);}
   bn.className="banner";bn.textContent="";
-  tickets=[];
-  clearSelectionsAndBoard();
-  setBoardVisible(true);
-  drawing=false;
-  load();
+  tickets=[];clearSelectionsAndBoard();setBoardVisible(true);drawing=false;load();
 }
+
+// ==================== BINGO LOGIC ====================
+let bStake=10, bMode="auto", bPhase="idle", bSelected=[], bCards200=[], bActive=[], bCalled=[], bLatest=null, bElim=false, bJoinedCount=0;
+function refreshBingoPoolUi(){
+  const extra=Math.max(0, Number(document.getElementById("bplayers")?.value||0));
+  const totalPlayers=bJoinedCount + extra;
+  const gross=totalPlayers * bStake;
+  const netPool=gross * 0.80;
+  const pc=document.getElementById("b-pcount");
+  const pl=document.getElementById("b-pool");
+  if(pc) pc.textContent=String(totalPlayers);
+  if(pl) pl.textContent=netPool.toFixed(2)+" ETB";
+}
+function pickBingoStake(v){
+  if(bPhase==="playing")return;
+  bStake=v;
+  document.querySelectorAll(".b-stake").forEach(x=>x.classList.toggle("stake-on", Number(x.dataset.s)===v));
+  refreshBingoPoolUi();
+}
+function setBingoMode(m){
+  bMode=m;
+  document.getElementById("bmode-auto").classList.toggle("stake-on", m==="auto");
+  document.getElementById("bmode-manual").classList.toggle("stake-on", m==="manual");
+}
+function gen200Cards(){
+  const ranges=[[1,15],[16,30],[31,45],[46,60],[61,75]];
+  const out=[];
+  for(let id=1;id<=200;id++){
+    const cols=ranges.map(([a,b])=>{
+      const arr=[];for(let n=a;n<=b;n++)arr.push(n);
+      for(let i=arr.length-1;i>0;i--){const j=Math.floor(Math.random()*(i+1));[arr[i],arr[j]]=[arr[j],arr[i]];}
+      return arr.slice(0,5);
+    });
+    const grid=[];
+    for(let r=0;r<5;r++){
+      const row=[];
+      for(let c=0;c<5;c++){
+        if(r===2&&c===2)row.push({num:"FREE",marked:true,free:true});
+        else row.push({num:cols[c][r],marked:false,free:false});
+      }
+      grid.push(row);
+    }
+    out.push({id,grid});
+  }
+  return out;
+}
+function renderBingoBoard75(){
+  const el=document.getElementById("b-board75");
+  if(!el)return;
+  el.innerHTML="";
+  for(let n=1;n<=75;n++){
+    const d=document.createElement("div");
+    d.className="b-cell";
+    if(bCalled.includes(n))d.classList.add("called");
+    if(bLatest===n)d.classList.add("latest");
+    d.textContent=n;
+    el.appendChild(d);
+  }
+}
+function openBingoPicker(){
+  if(bal<bStake)return showInsuf();
+  bCards200=gen200Cards();
+  bSelected=[];
+  bPhase="picking";
+  document.getElementById("b-picker-wrap").style.display="block";
+  document.getElementById("b-confirm-btn").disabled=true;
+  const wrap=document.getElementById("b-picker200");
+  wrap.innerHTML="";
+  for(let i=1;i<=200;i++){
+    const btn=document.createElement("button");
+    btn.type="button";btn.className="b-cbtn";btn.textContent="#"+i;
+    btn.onclick=()=>{
+      if(bPhase!=="picking")return;
+      const idx=bSelected.indexOf(i);
+      if(idx>-1){bSelected.splice(idx,1);btn.classList.remove("picked");}
+      else{
+        if(bSelected.length>=2)return alert("1 ወይም 2 ካርድ ብቻ ይምረጡ (ከ2 በላይ አይቻልም)።");
+        bSelected.push(i);btn.classList.add("picked");
+      }
+      document.getElementById("b-confirm-btn").disabled=bSelected.length===0;
+    };
+    wrap.appendChild(btn);
+  }
+}
+async function confirmBingoCards(){
+  if(bSelected.length<1||bSelected.length>2)return;
+  const extra=Math.max(0, Number(document.getElementById("bplayers")?.value||0));
+  const r=await fetch("/api/bingo/start",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({uid,stake:bStake,cards:bSelected,extra_players:extra})});
+  const d=await r.json();
+  if(!d.ok){if(d.insufficient)return showInsuf();return alert(d.msg);}
+  bal=d.balance;document.getElementById("bal").textContent=bal.toFixed(2);
+  bJoinedCount=Number(d.players_count || (bJoinedCount + 1));
+  refreshBingoPoolUi();
+  bActive=bCards200.filter(c=>bSelected.includes(c.id));
+  bCalled=[];bLatest=null;bElim=false;bPhase="playing";
+  document.getElementById("b-picker-wrap").style.display="none";
+  document.getElementById("b-play-btn").disabled=true;
+  document.getElementById("b-draw-btn").disabled=false;
+  document.getElementById("b-claim-btn").disabled=(bMode==="auto");
+  renderBingoBoard75();renderBingoCards();
+  document.getElementById("b-banner").textContent=`ተጫዋች ${bJoinedCount} ሆኗል | ቢንጎ ተጀምሯል (${bMode==="auto"?"አውቶማቲክ":"ማኑዋል"}) — ቁጥር አውጣ ይጫኑ።`;
+}
+function drawBingoBall(){
+  if(bPhase!=="playing"||bElim)return;
+  const rem=[];for(let n=1;n<=75;n++)if(!bCalled.includes(n))rem.push(n);
+  if(!rem.length)return;
+  const num=rem[Math.floor(Math.random()*rem.length)];
+  bCalled.push(num);bLatest=num;
+  speakAmharicText(num===75 ? "75" : (AMHARIC_NUMS[num]||String(num)));
+  renderBingoBoard75();
+  if(bMode==="auto"){
+    bActive.forEach(t=>t.grid.forEach(row=>row.forEach(cell=>{if(!cell.free && cell.num===num)cell.marked=true;})));
+    renderBingoCards();
+    if(bActive.some(t=>hasBingoLine(t.grid))){finishBingoWin(true);}
+  }
+}
+function renderBingoCards(){
+  const box=document.getElementById("b-tickets-list");
+  box.innerHTML="";
+  bActive.forEach(t=>{
+    const card=document.createElement("div");
+    card.className="b-ticket";
+    card.innerHTML=`<div style="font-weight:900;color:#fde047">Card #${t.id}</div>`;
+    const g5=document.createElement("div");g5.className="b-grid5";
+    t.grid.forEach(row=>row.forEach(cell=>{
+      const sq=document.createElement("div");
+      sq.className="b-sq";
+      if(cell.free){sq.classList.add("free");sq.textContent="FREE";}
+      else{
+        sq.textContent=cell.num;
+        if(cell.marked)sq.classList.add("green");
+        sq.onclick=()=>{
+          if(bPhase!=="playing"||bElim)return;
+          if(!bCalled.includes(cell.num))return alert("ቁጥር "+cell.num+" ገና አልወጣም!");
+          cell.marked=true;renderBingoCards();
+          if(bMode==="auto" && hasBingoLine(t.grid))finishBingoWin(true);
+        };
+      }
+      g5.appendChild(sq);
+    }));
+    card.appendChild(g5);box.appendChild(card);
+  });
+}
+function hasBingoLine(grid){
+  const ok=(r,c)=>grid[r][c].free||(grid[r][c].marked && bCalled.includes(grid[r][c].num));
+  for(let i=0;i<5;i++){
+    if([0,1,2,3,4].every(c=>ok(i,c)))return true;
+    if([0,1,2,3,4].every(r=>ok(r,i)))return true;
+  }
+  if([0,1,2,3,4].every(i=>ok(i,i)))return true;
+  if([0,1,2,3,4].every(i=>ok(i,4-i)))return true;
+  return false;
+}
+async function finishBingoWin(isAuto){
+  bPhase="ended";
+  document.getElementById("b-draw-btn").disabled=true;
+  document.getElementById("b-claim-btn").disabled=true;
+  document.getElementById("b-play-btn").disabled=false;
+  const extra=Math.max(0, Number(document.getElementById("bplayers")?.value||0));
+  const totalPlayers=Math.max(1, bJoinedCount + extra);
+  const r=await fetch("/api/bingo/win",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({uid,stake:bStake,players:totalPlayers})});
+  const d=await r.json();
+  if(d.ok){
+    bal=d.balance;document.getElementById("bal").textContent=bal.toFixed(2);
+    bJoinedCount=0;
+    refreshBingoPoolUi();
+    document.getElementById("b-banner").textContent=`🎉 ቢንጎ! ቶታል ${Number(d.payout).toFixed(2)} ETB (20% ኮሚሽን ተቀንሷል)`;
+    speakAmharicText(`ቢንጎ አሸነፍክ ${Math.round(d.payout)} ብር`);
+    load();
+  }
+}
+function claimBingoManual(){
+  if(bPhase!=="playing"||bElim)return;
+  if(hasBingoLine(bActive[0].grid) || (bActive[1] && hasBingoLine(bActive[1].grid))){
+    finishBingoWin(false);
+  }else{
+    bElim=true;bPhase="ended";
+    document.getElementById("b-draw-btn").disabled=true;
+    document.getElementById("b-claim-btn").disabled=true;
+    document.getElementById("b-play-btn").disabled=false;
+    document.getElementById("b-banner").textContent="❌ አላሸነፍክም፤ ከዚህ ዙር ትባረራለህ!";
+    speakAmharicText("አላሸነፍክም ከዚህ ዙር ትባረራለህ");
+  }
+}
+
 function readFileAsDataUrl(file){
   return new Promise((resolve,reject)=>{
     const reader=new FileReader();
@@ -1680,28 +1866,32 @@ function readFileAsDataUrl(file){
 async function dep(){
   const fin=document.getElementById("dshot");
   const file=fin&&fin.files&&fin.files[0]?fin.files[0]:null;
-  if(!file)return alert("Please select a payment screenshot image first.");
+  const smsTxt=(document.getElementById("dsms")?document.getElementById("dsms").value:"").trim();
+  const amt=Number(document.getElementById("da").value||0);
+  const method=document.getElementById("dm").value;
+  if(!amt||amt<50)return alert("Minimum deposit is 50 ETB.");
+  if(!file && !smsTxt)return alert("Please paste payment SMS/receipt link or attach a payment screenshot.");
   const msgEl=document.getElementById("dmsg");
   msgEl.style.color="#fbbf24";
-  msgEl.textContent="⏳ Sending screenshot... In process.";
+  msgEl.textContent="⏳ Bot verifying deposit...";
   let imgData="";
-  try{imgData=await readFileAsDataUrl(file);}catch(e){return alert("Could not read screenshot image.");}
-  const r=await fetch("/api/deposit",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({uid,mode:"screenshot",method:document.getElementById("dm").value,amount:document.getElementById("da").value,screenshot:imgData,filename:file.name||"screenshot.jpg"})});
+  if(file){
+    try{imgData=await readFileAsDataUrl(file);}catch(e){return alert("Could not read screenshot image.");}
+  }
+  const r=await fetch("/api/deposit",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({uid,method,amount:amt,sms_text:smsTxt,screenshot:imgData,filename:file?(file.name||"screenshot.jpg"):""})});
   const d=await r.json();
   if(d.ok){
     msgEl.style.color="#4ade80";
     msgEl.textContent=d.msg;
     if(fin)fin.value="";
-    const sn=document.getElementById("dshot-name");if(sn)sn.textContent="";
+    if(document.getElementById("dsms"))document.getElementById("dsms").value="";
     document.getElementById("da").value="";
     document.getElementById("dep-step2").style.display="none";
     document.getElementById("dep-step1").style.display="block";
     load();
-  }else if(d.msg){
-    msgEl.style.color="#f87171";
-    msgEl.textContent=d.msg;
   }else{
-    msgEl.textContent="";
+    msgEl.style.color="#f87171";
+    msgEl.textContent=d.msg||"ትክክል አይደለም";
   }
 }
 async function wdr(){
@@ -1716,18 +1906,14 @@ async function appw(id){
 setInterval(()=>{
   const cInfo=calcGlobalCycleInfo();
   roundSec=cInfo.betSecLeft;
+  bingoSec=cInfo.bingoSecLeft;
+  updateTopTimerLabel();
   if(!drawing){
-    const m=Math.floor(roundSec/60),s=roundSec%60;
-    document.getElementById("tm").textContent=String(m).padStart(2,"0")+":"+String(s).padStart(2,"0");
     if(cInfo.phase==="drawing" && lastDrawnCycle!==cInfo.cycleNum){
-      document.getElementById("tm").textContent="00:00";
+      if(activeMode==="keno") document.getElementById("tm").textContent="00:00";
       runRoundDraw(cInfo.cycleNum);
     }else if(lastServerPhase==="drawing" && cInfo.phase==="betting" && lastServerCycle!==cInfo.cycleNum){
-      setBoardVisible(true);
-      resetDrawStage();
-      tickets=[];
-      renderTickets();
-      load();
+      setBoardVisible(true);resetDrawStage();tickets=[];renderTickets();load();
     }
   }
   lastServerPhase=cInfo.phase;
@@ -1740,7 +1926,7 @@ ui();load();
 @app.route("/ping")
 @app.route("/healthz")
 def healthz():
-  return jsonify({"ok": True, "service": "ethio-fast-keno", "ts": int(time.time())})
+  return jsonify({"ok": True, "service": "ethio-bingo-keno", "ts": int(time.time())})
 
 
 @app.route("/")
@@ -1765,17 +1951,7 @@ def set_my_webhook():
       params={"url": target},
       timeout=12,
   )
-  menu_res = None
-  try:
-    m = requests.post(
-        f"https://api.telegram.org/bot{BOT_TOKEN}/setChatMenuButton",
-        json={"menu_button": {"type": "commands"}},
-        timeout=10,
-    )
-    menu_res = m.json()
-  except Exception:
-    pass
-  return jsonify({"target": target, "telegram_response": r.json(), "menu_button": menu_res})
+  return jsonify({"target": target, "telegram_response": r.json()})
 
 
 @app.route("/webhook", methods=["POST"])
@@ -1795,167 +1971,38 @@ def webhook():
           u.get("registered")
           or u.get("bonus_claimed")
           or u.get("claimed_10_bonus")
-          or u.get("welcome_bonus_given")
-          or u.get("bonus_count", 0) >= 1
           or uid in CLAIMED_BONUS_USERS
       )
       if not already_claimed:
         u["registered"] = True
         u["bonus_claimed"] = True
         u["claimed_10_bonus"] = True
-        u["welcome_bonus_given"] = True
-        u["bonus_count"] = 1
         CLAIMED_BONUS_USERS.add(uid)
-        u["balance"] = round(float(u.get("balance", 0.0) or 0.0) + 10.0, 2)
+        u["balance"] = round(float(u.get("balance", 0.0) or 0.0) + WELCOME_BONUS_ETB, 2)
         inviter_id = (u.get("referred_by") or REFERRED_USERS.get(uid) or "").strip()
-        if (
-            inviter_id
-            and inviter_id != uid
-            and not u.get("ref_rewarded")
-        ):
+        if inviter_id and inviter_id != uid and not u.get("ref_rewarded"):
           u["ref_rewarded"] = True
           inv_u = get_u(inviter_id)
-          inv_u["balance"] = round(inv_u["balance"] + 10.0, 2)
+          inv_u["balance"] = round(inv_u["balance"] + INVITE_BONUS_ETB, 2)
           inv_u["referrals"] = int(inv_u.get("referrals", 0)) + 1
           tg(
               inviter_id,
-              f"🎉 Your friend registered for the first time via your referral link!\n🎁 You received a one-time 10.00 ETB referral bonus. Total referrals: {inv_u['referrals']} | Balance: {inv_u['balance']:.2f} ETB",
+              f"🎉 Your friend registered via your referral link!\n🎁 You received +{INVITE_BONUS_ETB:.2f} ETB referral bonus. Balance: {inv_u['balance']:.2f} ETB",
           )
         save_persistent_state()
-        tg_answer_cb(cb_id, "Registration complete! 10.00 ETB one-time bonus credited.")
-        ref_status = "Yes (+10.00 ETB credited to inviter)" if (u.get("ref_rewarded")) else "No"
+        tg_answer_cb(cb_id, "Registration complete! +10 ETB bonus credited.")
         tg(
             uid,
-            "✅ Registration Verified & Completed!\n"
-            "━━━━━━━━━━━━━━━━━━━━\n"
-            f"👤 User ID: {uid}\n"
-            "🎁 Welcome Bonus: +10.00 ETB\n"
-            f"🤝 Referral Bonus Applied: {ref_status}\n"
-            f"💰 Current Balance: {u['balance']:.2f} ETB\n"
-            "🎮 Tap 'Play' below to start playing!",
+            f"✅ Registration Verified!\n🎁 Welcome Bonus: +{WELCOME_BONUS_ETB:.2f} ETB\n💰 Balance: {u['balance']:.2f} ETB",
             main_reply_kb(uid, base_url),
         )
       else:
         u["registered"] = True
         u["bonus_claimed"] = True
         CLAIMED_BONUS_USERS.add(uid)
-        u["referred_by"] = ""
-        REFERRED_USERS.pop(uid, None)
         save_persistent_state()
-        tg_answer_cb(cb_id, "Already registered! No bonus available.")
-        tg(
-            uid,
-            f"ℹ️ You are already registered. No welcome or referral bonus is granted for already-registered accounts.\n💰 Your Balance: {u['balance']:.2f} ETB",
-            main_reply_kb(uid, base_url),
-        )
-    elif data.startswith("approve_dep:"):
-      did = data.split(":", 1)[1].strip()
-      dep_obj = PENDING_DEPOSITS.get(did)
-      if dep_obj and dep_obj.get("status") in ("Pending", "In Process", "Scheduled (07:00 AM EAT)"):
-        dep_obj["status"] = "Approved"
-        target_uid = dep_obj["uid"]
-        amt = float(dep_obj["amount"])
-        tx = dep_obj["tx"]
-        m = dep_obj["method"]
-        for dep_item in reversed(get_u(target_uid).get("deposits", [])):
-          if dep_item.get("id") == did:
-            dep_item["status"] = "Rejected"
-            break
-        u = get_u(target_uid)
-        USED_TX.add(tx)
-        USED_TX.add(f"TX:{tx}")
-        if dep_obj.get("url_key"):
-          USED_TX.add(dep_obj["url_key"])
-        if dep_obj.get("img_key"):
-          USED_TX.add(dep_obj["img_key"])
-        for dep_item in reversed(u.get("deposits", [])):
-          if dep_item.get("id") == did:
-            dep_item["status"] = "Approved"
-            break
-        u["invalid_shots"] = 0
-        u["registered"] = True
-        u["balance"] = round(u["balance"] + amt, 2)
-        u["deposits"].append({
-            "amount": amt,
-            "method": m,
-            "tx": tx,
-            "date_label": datetime.now(EAT).strftime("%Y-%m-%d %H:%M"),
-            "status": "Approved",
-        })
-        record_house_financial_event("DEPOSIT", amt, f"Customer: {target_uid} | Method: {m} | Ref: {tx}")
-        tg_answer_cb(cb_id, f"✅ Deposit {did} approved ({amt:.2f} ETB).")
-        tg(
-            target_uid,
-            f"✅ Deposit Approved! {amt:.2f} ETB via {m} ({tx}) has been added to your balance.\n💰 New Balance: {u['balance']:.2f} ETB",
-            main_reply_kb(target_uid, base_url),
-        )
-        msg_obj = cb.get("message") or {}
-        chat_obj = msg_obj.get("chat") or {}
-        if chat_obj.get("id") and msg_obj.get("message_id"):
-          try:
-            requests.post(
-                f"https://api.telegram.org/bot{BOT_TOKEN}/editMessageText",
-                json={
-                    "chat_id": chat_obj.get("id"),
-                    "message_id": msg_obj.get("message_id"),
-                    "text": (
-                        f"✅ Deposit Approved by @{INTERNAL_DEST_HANDLE}\n"
-                        f"ID: {did}\n"
-                        f"Customer ID: {target_uid}\n"
-                        f"Method: {m}\n"
-                        f"Ref: {tx}\n"
-                        f"Amount: {amt:.2f} ETB"
-                    ),
-                },
-                timeout=8,
-            )
-          except Exception:
-            pass
-      else:
-        tg_answer_cb(cb_id, "Deposit already processed or not found.")
-    elif data.startswith("reject_dep:"):
-      did = data.split(":", 1)[1].strip()
-      dep_obj = PENDING_DEPOSITS.get(did)
-      if dep_obj and dep_obj.get("status") in ("Pending", "In Process", "Scheduled (07:00 AM EAT)"):
-        dep_obj["status"] = "Rejected"
-        target_uid = dep_obj["uid"]
-        amt = float(dep_obj["amount"])
-        tx = dep_obj["tx"]
-        m = dep_obj["method"]
-        for dep_item in reversed(get_u(target_uid).get("deposits", [])):
-          if dep_item.get("id") == did:
-            dep_item["status"] = "Rejected"
-            break
-        tg_answer_cb(cb_id, f"❌ Deposit {did} rejected.")
-        tg(
-            target_uid,
-            f"❌ Not valid / accurate! Your {amt:.2f} ETB ({m} / {tx}) deposit details are not valid or accurate.",
-            main_reply_kb(target_uid, base_url),
-        )
-        msg_obj = cb.get("message") or {}
-        chat_obj = msg_obj.get("chat") or {}
-        if chat_obj.get("id") and msg_obj.get("message_id"):
-          try:
-            requests.post(
-                f"https://api.telegram.org/bot{BOT_TOKEN}/editMessageText",
-                json={
-                    "chat_id": chat_obj.get("id"),
-                    "message_id": msg_obj.get("message_id"),
-                    "text": (
-                        f"❌ Deposit Rejected by @{INTERNAL_DEST_HANDLE}\n"
-                        f"ID: {did}\n"
-                        f"Customer ID: {target_uid}\n"
-                        f"Method: {m}\n"
-                        f"Ref: {tx}\n"
-                        f"Amount: {amt:.2f} ETB"
-                    ),
-                },
-                timeout=8,
-            )
-          except Exception:
-            pass
-      else:
-        tg_answer_cb(cb_id, "Deposit already processed or not found.")
+        tg_answer_cb(cb_id, "Already registered.")
+        tg(uid, f"ℹ️ Already registered. Balance: {u['balance']:.2f} ETB", main_reply_kb(uid, base_url))
     elif data.startswith("approve_wd:"):
       wid = data.split(":", 1)[1].strip()
       w = WITHDRAWALS.get(wid)
@@ -1965,165 +2012,37 @@ def webhook():
           if item["id"] == wid:
             item["status"] = "Completed"
         save_persistent_state()
-        tg_answer_cb(cb_id, f"{wid} Approved & Completed!")
-        tg(
-            w["uid"],
-            f"✅ Completed! Your withdrawal request of {w['amount']:.2f} ETB ({wid}) has been sent to {w['dest']}.",
-        )
-        msg_obj = cb.get("message") or {}
-        chat_obj = msg_obj.get("chat") or {}
-        if chat_obj.get("id") and msg_obj.get("message_id"):
-          try:
-            requests.post(
-                f"https://api.telegram.org/bot{BOT_TOKEN}/editMessageText",
-                json={
-                    "chat_id": chat_obj.get("id"),
-                    "message_id": msg_obj.get("message_id"),
-                    "text": (
-                        f"✅ Withdraw Approved (Completed)\n"
-                        f"ID: {wid}\n"
-                        f"Customer ID: {w['uid']}\n"
-                        f"Bank: {w['method']}\n"
-                        f"Amount: {w['amount']:.2f} ETB\n"
-                        f"Customer Account: {w['dest']}"
-                    ),
-                },
-                timeout=8,
-            )
-          except Exception:
-            pass
-      else:
-        tg_answer_cb(cb_id, "Request not found.")
+        tg_answer_cb(cb_id, f"{wid} Approved!")
+        tg(w["uid"], f"✅ Completed! Your withdrawal of {w['amount']:.2f} ETB ({wid}) has been sent to {w['dest']}.")
     return jsonify({"ok": True})
 
   msg = upd.get("message") or upd.get("edited_message") or {}
   text = (msg.get("text") or "").strip()
-  caption = (msg.get("caption") or "").strip()
-  photos = msg.get("photo") or []
   chat = msg.get("chat") or {}
   uid = str(chat.get("id", "")).strip()
-  if not uid:
-    return jsonify({"ok": True})
-
-  sender_username = ((msg.get("from") or {}).get("username") or "").strip()
-  if photos and BOT_TOKEN:
-    cap_low = caption.lower()
-    if is_admin_user(uid, sender_username) and (
-        cap_low.startswith("/broadcast")
-        or cap_low.startswith("/post")
-        or "#post" in cap_low
-        or "#broadcast" in cap_low
-    ):
-      best_photo = photos[-1]
-      file_id = best_photo.get("file_id")
-      img_bytes = b""
-      if file_id:
-        try:
-          gf = requests.get(
-              f"https://api.telegram.org/bot{BOT_TOKEN}/getFile",
-              params={"file_id": file_id},
-              timeout=10,
-          ).json()
-          fpath = ((gf.get("result") or {}).get("file_path") or "").strip()
-          if fpath:
-            fr = requests.get(
-                f"https://api.telegram.org/file/bot{BOT_TOKEN}/{fpath}",
-                timeout=15,
-            )
-            if fr.ok:
-              img_bytes = fr.content
-        except Exception:
-          pass
-      if img_bytes:
-        clean_cap = re.sub(r"(?i)^/(broadcast|post)\s*", "", caption)
-        clean_cap = re.sub(r"(?i)#(broadcast|post)", "", clean_cap).strip()
-        cnt = broadcast_announcement(text=clean_cap, photo_bytes=img_bytes, exclude_uid=uid)
-        tg(uid, f"📢 Announcement sent to {cnt} users.", main_reply_kb(uid, base_url))
-      return jsonify({"ok": True})
-
-    tg(
-        uid,
-        "❌ Screenshots are not accepted. Please copy and paste your official payment SMS or receipt link in Wallet -> Deposit (text only).",
-        main_reply_kb(uid, base_url),
-    )
-    return jsonify({"ok": True})
-
-  if not text:
+  if not uid or not text:
     return jsonify({"ok": True})
 
   u = get_u(uid)
   if text.startswith("/start"):
     parts = text.split(maxsplit=1)
-    already_registered = bool(
-        u.get("registered")
-        or u.get("bonus_claimed")
-        or u.get("claimed_10_bonus")
-        or uid in CLAIMED_BONUS_USERS
-    )
-    if already_registered:
-      u["registered"] = True
-      u["bonus_claimed"] = True
-      u["claimed_10_bonus"] = True
-      CLAIMED_BONUS_USERS.add(uid)
-      save_persistent_state()
-    elif len(parts) == 2 and parts[1].strip().startswith("ref_"):
+    already_registered = bool(u.get("registered") or u.get("bonus_claimed") or uid in CLAIMED_BONUS_USERS)
+    if not already_registered and len(parts) == 2 and parts[1].strip().startswith("ref_"):
       inviter_id = parts[1].strip()[4:].strip()
-      if (
-          inviter_id
-          and inviter_id != uid
-          and not u.get("referred_by")
-          and uid not in REFERRED_USERS
-          and not u.get("ref_rewarded")
-      ):
+      if inviter_id and inviter_id != uid and not u.get("ref_rewarded"):
         u["referred_by"] = inviter_id
         REFERRED_USERS[uid] = inviter_id
         save_persistent_state()
     if not already_registered:
-      ref_note = (
-          "\n🎁 You joined via a referral link! Complete registration below to claim your 10.00 ETB bonus."
-          if (u.get("referred_by") or REFERRED_USERS.get(uid))
-          else ""
-      )
       tg(
           uid,
-          "Welcome to ETHIO FAST KENO!\n"
-          "━━━━━━━━━━━━━━━━━━━━\n"
-          "Please register first to activate your account and claim your one-time 10.00 ETB welcome bonus."
-          + ref_note,
-          {
-              "inline_keyboard": [[{
-                  "text": "✅ Register & Claim 10 ETB Bonus",
-                  "callback_data": "register_bonus",
-              }]]
-          },
+          "Welcome to ETHIO BINGO & FAST KENO!\nRegister below to activate and claim +10.00 ETB welcome bonus.",
+          {"inline_keyboard": [[{"text": "✅ Register & Claim 10 ETB Bonus", "callback_data": "register_bonus"}]]},
       )
     else:
       tg(
           uid,
-          "Welcome back to ETHIO FAST KENO!\n"
-          "━━━━━━━━━━━━━━━━━━━━\n"
-          f"👤 User ID: {uid}\n"
-          "✅ Status: Registered\n"
-          f"💰 Balance: {u['balance']:.2f} ETB\n"
-          "🎮 Tap 'Play' below to open the game.",
-          main_reply_kb(uid, base_url),
-      )
-    return jsonify({"ok": True})
-
-  if text in ("🎮 Play", "Play", "Play Games"):
-    if not u["registered"]:
-      tg(
-          uid,
-          "Please register first to start playing.",
-          {"inline_keyboard": [[{
-              "text": "✅ Register & Claim 10 ETB Bonus",
-              "callback_data": "register_bonus",
-          }]]},
-      )
-    else:
-      tg(
-          uid,
-          f"🎮 Tap the 'Play' button below to launch the game.\n💰 Your Balance: {u['balance']:.2f} ETB",
+          f"Welcome back!\n💰 Balance: {u['balance']:.2f} ETB\nTap 'Play' below to open.",
           main_reply_kb(uid, base_url),
       )
     return jsonify({"ok": True})
@@ -2131,67 +2050,15 @@ def webhook():
   if text in ("✉️ Invite Friends", "Invite Friends"):
     bot_info_user = get_bot_username() or "ethio_keno_play_26_bot"
     ref_link = f"https://t.me/{bot_info_user}?start=ref_{uid}"
-    share_url = (
-        "https://t.me/share/url?"
-        + requests.compat.urlencode({
-            "url": ref_link,
-            "text": "Join ETHIO FAST KENO and register to get a 10 ETB bonus!",
-        })
-    )
-    share_kb = {
-        "inline_keyboard": [[{
-            "text": "Share Referral Link ↗",
-            "url": share_url,
-        }]]
-    }
-    tg(
-        uid,
-        "🚀 Invite your friends!\n\n"
-        "When your friend opens this link, taps Start, and completes registration:\n"
-        "• Your friend gets a 10.00 ETB welcome bonus\n"
-        "• You get a 10.00 ETB referral bonus\n\n"
-        f"Your Referral Link:\n{ref_link}",
-        share_kb,
-    )
+    tg(uid, f"🚀 Invite Friends (+{INVITE_BONUS_ETB:.0f} ETB each):\n{ref_link}")
     return jsonify({"ok": True})
 
   if text in ("🆘 Support", "Support"):
     target_handle = (SUPPORT_HANDLE or INTERNAL_DEST_HANDLE or "ethio_keno_play_26").lstrip("@")
-    sup_url = f"https://t.me/{target_handle}"
-    sup_kb = {
-        "inline_keyboard": [[{
-            "text": "Talk to Support ↗",
-            "url": sup_url,
-        }]]
-    }
-    tg(
-        uid,
-        f"🆘 Customer Support:\nMessage @{target_handle} directly for help and support.",
-        sup_kb,
-    )
+    tg(uid, f"🆘 Support: @{target_handle}")
     return jsonify({"ok": True})
-
-  if is_admin_user(uid, sender_username) and (
-      text.lower().startswith("/broadcast ") or text.lower().startswith("/post ")
-  ):
-    ann_txt = re.sub(r"(?i)^/(broadcast|post)\s+", "", text).strip()
-    if ann_txt:
-      cnt = broadcast_announcement(text=ann_txt, exclude_uid=uid)
-      tg(uid, f"📢 Announcement sent to {cnt} users.", main_reply_kb(uid, base_url))
-    else:
-      tg(uid, "ℹ️ To send an announcement: type /post followed by your message, or send a photo with caption.", main_reply_kb(uid, base_url))
-    return jsonify({"ok": True})
-
-  if u["registered"] and not text.startswith("/"):
-    notify_internal(f"💬 Support Message\nCustomer ID: {uid}\nMessage: {text}")
-    tg(
-        uid,
-        "✅ Your message has been sent to Support. We will reply shortly.",
-        main_reply_kb(uid, base_url),
-    )
 
   return jsonify({"ok": True})
-
 
 
 def sort_tickets_for_display(entries, viewer_uid):
@@ -2231,10 +2098,7 @@ def api_state():
     shown_cnt = 0
     show_result = False
 
-  raw_entries_state = [
-      {**e, "payout": e["payout"] if show_result else 0.0}
-      for e in entries
-  ]
+  raw_entries_state = [{**e, "payout": e["payout"] if show_result else 0.0} for e in entries]
   public_tickets = sort_tickets_for_display(raw_entries_state, uid)
   my_entry = next((e for e in reversed(entries) if e["uid"] == uid), None)
 
@@ -2258,12 +2122,13 @@ def api_state():
       "show_result": show_result,
       "wds": list(WITHDRAWALS.values()) if adm else u["wds"],
       "deposit_open": is_deposit_hours(),
-      "deposit_hours_label": "07:00 AM – 01:00 AM EAT (ጠዋት 1 ሰዓት – ሌሊት 7 ሰዓት)",
       "is_admin": adm,
       "server_now": st["server_now"],
       "cycle_num": c_num,
       "phase": st["phase"],
       "bet_sec_left": st["bet_sec_left"],
+      "bingo_sec_left": st["bingo_sec_left"],
+      "bingo_round_sec": BINGO_ROUND_SEC,
       "draw_elapsed_sec": st["draw_elapsed_sec"],
       "cycle_total_sec": CYCLE_TOTAL_SEC,
       "round_duration_sec": ROUND_DURATION_SEC,
@@ -2277,20 +2142,16 @@ def api_state():
 def api_reserve_bet():
   d = request.get_json(force=True)
   uid = str(d.get("uid", "874411134")).strip()
-  picks = sorted(
-      list({int(x) for x in (d.get("picks") or []) if 1 <= int(x) <= 80})
-  )
+  picks = sorted(list({int(x) for x in (d.get("picks") or []) if 1 <= int(x) <= 80}))
   bet = float(d.get("bet", 0) or 0)
   u = get_u(uid)
   st = current_cycle_state(time.time())
   if st["phase"] != "betting":
-    return jsonify({"ok": False, "msg": "Betting for this round has closed. Please wait for the next round."})
+    return jsonify({"ok": False, "msg": "Betting for this round has closed."})
   if not (1 <= len(picks) <= 10) or bet < 2:
-    return jsonify({"ok": False, "msg": "Please pick 1 to 10 numbers and bet at least 2 ETB."})
+    return jsonify({"ok": False, "msg": "Pick 1 to 10 numbers and bet at least 2 ETB."})
   if u["balance"] <= 0 or bet > u["balance"]:
-    return jsonify(
-        {"ok": False, "insufficient": True, "msg": "Insufficient balance."}
-    )
+    return jsonify({"ok": False, "insufficient": True, "msg": "Insufficient balance."})
   u["balance"] = round(u["balance"] - bet, 2)
   save_persistent_state()
   c_num = st["cycle_num"]
@@ -2304,12 +2165,11 @@ def api_reserve_bet():
       "payout": 0.0,
       "settled": False,
   })
-  public_tickets = sort_tickets_for_display(ROUND_BETS[c_num], uid)
   return jsonify({
       "ok": True,
       "balance": u["balance"],
       "cycle_num": c_num,
-      "tickets": public_tickets,
+      "tickets": sort_tickets_for_display(ROUND_BETS[c_num], uid),
   })
 
 
@@ -2328,359 +2188,63 @@ def api_play():
   total_my_payout = round(sum(float(e.get("payout", 0.0) or 0.0) for e in my_entries), 2)
   all_my_hits = sorted(list({int(h) for e in my_entries for h in (e.get("hits") or [])}))
   total_my_matches = sum(int(e.get("matches", 0) or 0) for e in my_entries)
-  public_tickets = [
-      {
-          "player": e["player"],
-          "picks": e["picks"],
-          "bet": e["bet"],
-          "max_win": round(
-              float(e["bet"]) * max(PAYTABLE.get(len(e["picks"]), {}).values() or [0.0]),
-              2,
-          ),
-          "payout": e["payout"],
-      }
-      for e in entries[-25:]
-  ]
   return jsonify({
       "ok": True,
       "balance": u["balance"],
       "cycle_num": c_num,
       "drawn": drawn,
       "my_ticket": my_entry,
-      "my_tickets": my_entries,
       "my_bet": total_my_bet,
       "hits": all_my_hits,
       "matches": total_my_matches,
       "payout": total_my_payout,
-      "tickets": public_tickets,
+      "tickets": sort_tickets_for_display(entries, uid),
   })
 
 
-RECEIPT_VERIFY_URL = (os.environ.get("RECEIPT_VERIFY_URL") or "").strip()
+@app.route("/api/bingo/start", methods=["POST"])
+def api_bingo_start():
+  d = request.get_json(force=True)
+  uid = str(d.get("uid", "874411134")).strip()
+  stake = float(d.get("stake", 10) or 10)
+  cards = d.get("cards") or []
+  extra_p = max(0, int(d.get("extra_players", 0) or 0))
+  if stake not in (10.0, 20.0, 50.0, 100.0):
+    return jsonify({"ok": False, "msg": "መደብ 10, 20, 50 ወይም 100 መሆን አለበት።"})
+  if not (1 <= len(cards) <= 2):
+    return jsonify({"ok": False, "msg": "1 ወይም 2 ካርድ ብቻ ይምረጡ።"})
+  u = get_u(uid)
+  if u["balance"] < stake:
+    return jsonify({"ok": False, "insufficient": True, "msg": "Insufficient balance."})
+  u["balance"] = round(u["balance"] - stake, 2)
+  BINGO_ACTIVE_PLAYERS[uid] = BINGO_ACTIVE_PLAYERS.get(uid, 0) + 1
+  total_players = BINGO_ACTIVE_PLAYERS[uid] + extra_p
+  save_persistent_state()
+  return jsonify({"ok": True, "balance": u["balance"], "players_count": total_players})
 
 
-def verify_external_receipt_if_configured(method, tx_code, raw_sms, expected_amt):
-  if not RECEIPT_VERIFY_URL:
-    return "verified", ""
-  try:
-    resp = requests.post(
-        RECEIPT_VERIFY_URL,
-        json={
-            "method": method,
-            "tx": tx_code,
-            "sms_text": raw_sms,
-            "expected_amount": float(expected_amt),
-            "telebirr_account": TELEBIRR_ACCOUNT,
-            "cbe_account": CBE_ACCOUNT,
-        },
-        timeout=8,
-    )
-    if resp.ok:
-      data = resp.json() if resp.content else {}
-      if data.get("verified") is False:
-        return "rejected", data.get("reason") or "External receipt verification rejected this transaction."
-      if "amount" in data and data["amount"] is not None:
-        try:
-          if abs(float(data["amount"]) - float(expected_amt)) >= 0.01:
-            return "rejected", f"Receipt verified amount ({float(data['amount']):.2f} ETB) does not match requested deposit ({float(expected_amt):.2f} ETB)."
-        except ValueError:
-          pass
-  except Exception:
-    return "needs_review", "External receipt check timed out; flagged for admin check."
-  return "verified", ""
-
-
-def fetch_receipt_link_details(raw_sms):
-  m_url = re.search(r"https?://\S+", raw_sms or "", re.I)
-  if not m_url:
-    return None, ""
-  receipt_url = m_url.group(0).strip().rstrip(".,;)")
-  try:
-    resp = requests.get(receipt_url, timeout=10, headers={"User-Agent": "Mozilla/5.0"})
-    if not resp.ok or not resp.text:
-      return None, f"Receipt link could not be fetched (status {resp.status_code})."
-    plain = re.sub(r"<[^>]+>", " ", resp.text)
-    plain = re.sub(r"\s+", " ", plain).strip()
-    return {"url": receipt_url, "text": plain}, ""
-  except Exception as e:
-    return None, f"Could not open receipt link online ({str(e)[:80]})."
-
-
-def verify_sms_strict(method, raw_sms, expected_amt):
-  txt = (raw_sms or "").strip()
-  up = txt.upper()
-  tb_num, tb_owner = split_account_and_name(TELEBIRR_ACCOUNT, TELEBIRR_NAME)
-  cbe_num, cbe_owner = split_account_and_name(CBE_ACCOUNT, CBE_NAME)
-
-  target_acc = (tb_num if method == "Telebirr" else cbe_num).strip()
-  target_owner = (tb_owner if method == "Telebirr" else cbe_owner).strip().lower()
-
-  scam_markers = ["FAKE RECEIPT", "PHISHING", "TEST PAYMENT", "SIMULATED", "SCRAMBLER", "FORWARDED", "DEMO", "SAMPLE"]
-  if any(s in up for s in scam_markers):
-    return "rejected", "Suspicious or spoofed payment text detected."
-
-  has_payment_context = any(k in up for k in [
-      "TELEBIRR", "ETHIO TELECOM", "TRANSACTION NUMBER", "TRANSACTION ID",
-      "COMMERCIAL BANK OF ETHIOPIA", "CBE", "DEBITED", "TRANSFERRED",
-      "PAID TO", "RECEIVED", "CREDITED", "ETB", "BIRR", "ACCT", "ACCOUNT",
-      "APPS.CBE.COM.ET", "RECEIPT", "HTTPS://", "HTTP://"
-  ])
-  if not has_payment_context:
-    return "rejected", "Official confirmation SMS or receipt link is missing."
-
-  is_cbe_text = ("CBE" in up or "COMMERCIAL BANK OF ETHIOPIA" in up or "APPS.CBE.COM.ET" in up or re.search(r"\bFT[A-Z0-9]{6,18}\b", up) is not None)
-  is_tb_text = ("TELEBIRR" in up or "ETHIO TELECOM" in up)
-  if method == "CBE" and is_tb_text and not is_cbe_text:
-    return "rejected", "CBE is selected, but the message is from Telebirr."
-  if method == "Telebirr" and is_cbe_text and not is_tb_text:
-    return "rejected", "Telebirr is selected, but the message is from CBE."
-
-  url_match = re.search(r"https?://\S+", txt, re.I)
-  fetched = None
-  fetch_err = ""
-  if url_match:
-    raw_url = url_match.group(0).strip().rstrip(".,;)")
-    low_url = raw_url.lower()
-    if method == "CBE" and "cbe.com.et" not in low_url:
-      return "rejected", "Untrusted or non-CBE receipt link provided."
-    if method == "Telebirr" and ("ethiotelecom" not in low_url and "telebirr" not in low_url):
-      return "rejected", "Untrusted or non-Telebirr receipt link provided."
-    fetched, fetch_err = fetch_receipt_link_details(txt)
-    if fetched is None:
-      return "needs_review", f"Disputed/unreadable receipt link; sent to admin ({fetch_err})."
-
-  combined_text = txt
-  if fetched and fetched.get("text"):
-    combined_text = f"{txt}\n{fetched['text']}"
-  comb_up = combined_text.upper()
-
-  today_eat = datetime.now(EAT).date()
-  dates_found = _extract_sms_dates_eat(combined_text)
-  if not dates_found:
-    return "rejected", "Transaction date is missing from the SMS/receipt. Yesterday's or undated messages are not accepted."
-  if any(dt != today_eat for dt in dates_found):
-    return "rejected", f"Transaction date does not match today's date ({today_eat.isoformat()} EAT). Old or yesterday's SMS cannot be reused."
-  if not _has_time_marker(combined_text):
-    return "rejected", "Transaction time is missing from the SMS/receipt."
-
-  acc_digits = re.sub(r"\D", "", target_acc)
-  acc_matched = False
-  url_suffix_matches = re.findall(r"[?&/]([0-9]{6,13})\b", txt)
-  for suf in url_suffix_matches:
-    if acc_digits.endswith(suf) or suf.endswith(acc_digits[-8:]):
-      acc_matched = True
-      break
-
-  body_without_urls = re.sub(r"https?://\S+", " ", combined_text)
-  body_digits = re.sub(r"\D", "", body_without_urls)
-  if not acc_matched and acc_digits and len(acc_digits) >= 6 and acc_digits in body_digits:
-    acc_matched = True
-  if not acc_matched and len(acc_digits) >= 8:
-    if acc_digits[-4:] in body_digits and ("*" in body_without_urls or "X" in body_without_urls.upper()):
-      acc_matched = True
-
-  owner_matched = False
-  if target_owner and len(target_owner) >= 4:
-    name_parts = [p for p in re.split(r"\s+", target_owner) if len(p) >= 3]
-    if name_parts and all(part in combined_text.lower() for part in name_parts):
-      owner_matched = True
-
-  if not (acc_matched and owner_matched):
-    return "rejected", f"Both receiver account ({target_acc}) and account name ({target_owner.title()}) must match our {method} account."
-
-  if any(k in up for k in ["PAID TO ", "TRANSFERRED TO ", "DEBITED WITH ", "SENT TO "]) and not acc_matched:
-    return "rejected", "Outgoing payment does not match our receiving account."
-
-  amt_matches = re.findall(r"(?:ETB|BIRR)\s*([0-9,]+(?:\.[0-9]{1,2})?)|([0-9,]+(?:\.[0-9]{1,2})?)\s*(?:ETB|BIRR)", comb_up)
-  found_amounts = []
-  for g1, g2 in amt_matches:
-    raw_num = (g1 or g2 or "").replace(",", "").strip()
-    if raw_num:
-      try:
-        found_amounts.append(float(raw_num))
-      except ValueError:
-        pass
-  if not found_amounts:
-    return "rejected", f"Amount was not found in the SMS/receipt ({float(expected_amt):.2f} ETB required)."
-  if not any(abs(x - float(expected_amt)) < 0.01 for x in found_amounts):
-    return "rejected", f"Amount in SMS/receipt does not match requested {float(expected_amt):.2f} ETB."
-
-  return "verified", ""
-
-
-
-OCR_API_KEY = (os.environ.get("OCR_API_KEY") or "K87899142388957").strip()
-
-
-def extract_text_from_screenshot(img_bytes, filename="screenshot.jpg"):
-  """Extract text from screenshot via local Tesseract (if present) or OCR.space API."""
-  # 1. Try local pytesseract if installed on host
-  try:
-    import io
-    from PIL import Image
-    import pytesseract
-    im = Image.open(io.BytesIO(img_bytes))
-    txt = pytesseract.image_to_string(im) or ""
-    if txt.strip():
-      return txt.strip(), ""
-  except Exception:
-    pass
-
-  # 2. Cloud OCR fallback (works out-of-the-box on Render without system binaries)
-  try:
-    resp = requests.post(
-        "https://api.ocr.space/parse/image",
-        data={
-            "apikey": OCR_API_KEY,
-            "language": "eng",
-            "isOverlayRequired": "false",
-            "OCREngine": "2",
-        },
-        files={"file": (filename or "screenshot.jpg", img_bytes, "image/jpeg")},
-        timeout=15,
-    )
-    if resp.ok:
-      data = resp.json() if resp.content else {}
-      parsed = data.get("ParsedResults") or []
-      combined = "\n".join(
-          str(p.get("ParsedText") or "") for p in parsed
-      ).strip()
-      if combined:
-        return combined, ""
-      err_msg = str(data.get("ErrorMessage") or "").strip()
-      if err_msg:
-        return "", err_msg
-  except Exception as e:
-    return "", str(e)[:80]
-  return "", "Could not read text from screenshot."
-
-
-def verify_screenshot_strict(method, img_bytes, expected_amt, filename="screenshot.jpg"):
-  """Strictly validate bank/provider, receiver account & name, amount, and date before notifying Admin."""
-  ocr_text, ocr_err = extract_text_from_screenshot(img_bytes, filename=filename)
-  if not ocr_text:
-    return (
-        "rejected",
-        "❌ Not valid / accurate! Could not clearly read the payment details from this screenshot. Please upload a clear Telebirr or CBE receipt screenshot.",
-        "",
-    )
-
-  up = ocr_text.upper()
-  low = ocr_text.lower()
-
-  # Reject other banks (Abyssinia, Awash, Dashen, Cooperative, Nib, Wegagen, etc.)
-  other_banks = [
-      "ABYSSINIA", "BANK OF ABYSSINIA", "BOA",
-      "AWASH BANK", "DASHEN BANK", "COOPERATIVE BANK",
-      "NIB INTERNATIONAL", "WEGAGEN", "HIBRET BANK",
-      "ZEMEN BANK", "BUNNA BANK", "BERHAN BANK", "ABAY BANK",
-  ]
-  if any(ob in up for ob in other_banks):
-    return (
-        "rejected",
-        f"❌ Not valid / accurate! Only {method} receipts are accepted — screenshots from other banks are rejected.",
-        "",
-    )
-
-  is_cbe_shot = (
-      "COMMERCIAL BANK OF ETHIOPIA" in up
-      or "CBE" in up
-      or "APPS.CBE.COM.ET" in up
-      or re.search(r"\bFT[A-Z0-9]{6,18}\b", up) is not None
-  )
-  is_tb_shot = (
-      "TELEBIRR" in up
-      or "ETHIO TELECOM" in up
-      or "855" in up
-  )
-
-  if method == "Telebirr":
-    if is_cbe_shot and not is_tb_shot:
-      return (
-          "rejected",
-          "❌ Not valid / accurate! You selected Telebirr, but uploaded a CBE receipt screenshot.",
-          "",
-      )
-    if not is_tb_shot:
-      return (
-          "rejected",
-          "❌ Not valid / accurate! This screenshot is not a valid Telebirr payment receipt.",
-          "",
-      )
-  elif method == "CBE":
-    if is_tb_shot and not is_cbe_shot:
-      return (
-          "rejected",
-          "❌ Not valid / accurate! You selected CBE, but uploaded a Telebirr receipt screenshot.",
-          "",
-      )
-    if not is_cbe_shot:
-      return (
-          "rejected",
-          "❌ Not valid / accurate! This screenshot is not a valid CBE payment receipt.",
-          "",
-      )
-
-  # Check receiver account number & receiver full name
-  tb_num, tb_owner = split_account_and_name(TELEBIRR_ACCOUNT, TELEBIRR_NAME)
-  cbe_num, cbe_owner = split_account_and_name(CBE_ACCOUNT, CBE_NAME)
-  target_acc = (tb_num if method == "Telebirr" else cbe_num).strip()
-  target_owner = (tb_owner if method == "Telebirr" else cbe_owner).strip().lower()
-
-  acc_digits = re.sub(r"\D", "", target_acc)
-  body_digits = re.sub(r"\D", "", ocr_text)
-  acc_matched = False
-  if acc_digits and len(acc_digits) >= 6 and acc_digits in body_digits:
-    acc_matched = True
-  elif len(acc_digits) >= 8 and acc_digits[-4:] in body_digits and ("*" in ocr_text or "X" in up):
-    acc_matched = True
-
-  owner_matched = False
-  if target_owner and len(target_owner) >= 4:
-    name_parts = [p for p in re.split(r"\s+", target_owner) if len(p) >= 3]
-    if name_parts and all(part in low for part in name_parts):
-      owner_matched = True
-
-  if not (acc_matched and owner_matched):
-    return (
-        "rejected",
-        f"❌ Not valid / accurate! Receiver account ({target_acc}) or account name ({target_owner.title()}) does not match our {method} account.",
-        "",
-    )
-
-  # Check exact amount match (e.g., 100 ETB requested vs 1,000 ETB screenshot -> rejected!)
-  amt_matches = re.findall(
-      r"(?:ETB|BIRR)\s*([0-9,]+(?:\.[0-9]{1,2})?)|([0-9,]+(?:\.[0-9]{1,2})?)\s*(?:ETB|BIRR)",
-      up,
-  )
-  found_amounts = []
-  for g1, g2 in amt_matches:
-    raw_num = (g1 or g2 or "").replace(",", "").strip()
-    if raw_num:
-      try:
-        found_amounts.append(float(raw_num))
-      except ValueError:
-        pass
-  if not found_amounts or not any(abs(x - float(expected_amt)) < 0.01 for x in found_amounts):
-    return (
-        "rejected",
-        f"❌ Not valid / accurate! The amount on the screenshot does not match your requested {float(expected_amt):.2f} ETB deposit.",
-        "",
-    )
-
-  # Check today's date (EAT) so old/yesterday screenshots cannot be reused
-  today_eat = datetime.now(EAT).date()
-  dates_found = _extract_sms_dates_eat(ocr_text)
-  if dates_found and any(dt != today_eat for dt in dates_found):
-    return (
-        "rejected",
-        f"❌ Not valid / accurate! The receipt date does not match today ({today_eat.isoformat()} EAT).",
-        "",
-    )
-
-  # Extract reference / FT code if present to prevent duplicate receipt reuse
-  tx_code = extract_tx_code(method, ocr_text)
-  return "verified", "", tx_code
+@app.route("/api/bingo/win", methods=["POST"])
+def api_bingo_win():
+  d = request.get_json(force=True)
+  uid = str(d.get("uid", "874411134")).strip()
+  stake = float(d.get("stake", 10) or 10)
+  players = max(1, int(d.get("players", 1) or 1))
+  gross = players * stake
+  # Fixed 20% house commission deducted across all stakes
+  net_payout = round(gross * (1.0 - BINGO_COMMISSION_RATE), 2)
+  BINGO_ACTIVE_PLAYERS[uid] = 0
+  u = get_u(uid)
+  u["balance"] = round(u["balance"] + net_payout, 2)
+  record_top_winner_if_big(uid, net_payout, "BINGO", 1)
+  u["bets"].append({
+      "round": "BINGO",
+      "picks": [],
+      "bet": stake,
+      "matches": 5,
+      "payout": net_payout,
+  })
+  save_persistent_state()
+  return jsonify({"ok": True, "balance": u["balance"], "payout": net_payout})
 
 
 @app.route("/api/deposit", methods=["POST"])
@@ -2689,95 +2253,61 @@ def api_deposit():
   uid = str(d.get("uid", "874411134")).strip()
   m = str(d.get("method", "Telebirr")).strip()
   amt = float(d.get("amount", 0) or 0)
+  sms_txt = str(d.get("sms_text") or "").strip()
   shot_b64 = str(d.get("screenshot") or "").strip()
   fname = str(d.get("filename") or "screenshot.jpg").strip()
-  u = get_u(uid)
 
+  if m not in ("Telebirr", "CBE"):
+    return jsonify({"ok": False, "msg": "❌ Not valid / accurate! Only Telebirr or CBE is supported."})
   if amt < 50:
     return jsonify({"ok": False, "msg": "❌ Minimum deposit is 50 ETB."})
 
+  if sms_txt:
+    tx_code = extract_tx_code(m, sms_txt)
+    if tx_code and (tx_code.upper() in USED_TX or f"TX:{tx_code.upper()}" in USED_TX):
+      return jsonify({"ok": False, "msg": "❌ Not valid / accurate! This transaction has already been used."})
+    st_code, reason = verify_sms_strict(m, sms_txt, amt)
+    if st_code != "verified":
+      return jsonify({"ok": False, "msg": reason or "❌ Not valid / accurate!"})
+    ref_label = tx_code or f"SMS-{hashlib.sha256(sms_txt.encode('utf-8')).hexdigest()[:10].upper()}"
+    u = _credit_verified_deposit(uid, m, amt, ref_label)
+    return jsonify({
+        "ok": True,
+        "balance": u["balance"],
+        "msg": f"✅ Auto-verified by bot! +{amt:.2f} ETB ({m}) credited. Balance: {u['balance']:.2f} ETB",
+    })
+
   if not shot_b64:
-    return jsonify({"ok": False, "msg": "❌ Please attach a payment screenshot."})
+    return jsonify({"ok": False, "msg": "❌ Not valid / accurate! Provide SMS/receipt link or screenshot."})
 
   raw_b64 = shot_b64.split(",", 1)[1] if "," in shot_b64 else shot_b64
   try:
     img_bytes = base64.b64decode(raw_b64)
   except Exception:
-    return jsonify({"ok": False, "msg": "❌ Invalid screenshot image data."})
+    return jsonify({"ok": False, "msg": "❌ Not valid / accurate! Invalid screenshot image."})
 
   if not img_bytes or len(img_bytes) < 200:
-    return jsonify({"ok": False, "msg": "❌ Screenshot image is too small or unreadable."})
+    return jsonify({"ok": False, "msg": "❌ Not valid / accurate! Screenshot is too small or unreadable."})
 
   img_hash = hashlib.sha256(img_bytes).hexdigest()[:16].upper()
   hash_key = f"IMG:{img_hash}"
   if hash_key in USED_TX:
-    return jsonify({"ok": False, "msg": "⚠️ Duplicate screenshot! This payment screenshot has already been submitted."})
+    return jsonify({"ok": False, "msg": "❌ Not valid / accurate! Duplicate screenshot already used."})
 
-  # Strictly verify bank/provider, receiver account & name, exact amount, and date BEFORE sending to Admin
   v_status, v_msg, detected_tx = verify_screenshot_strict(m, img_bytes, amt, filename=fname)
   if v_status != "verified":
-    return jsonify({"ok": False, "msg": v_msg})
+    return jsonify({"ok": False, "msg": v_msg or "❌ Not valid / accurate!"})
 
   if detected_tx and (detected_tx.upper() in USED_TX or f"TX:{detected_tx.upper()}" in USED_TX):
-    return jsonify({"ok": False, "msg": "⚠️ Duplicate transaction! This payment receipt has already been used."})
+    return jsonify({"ok": False, "msg": "❌ Not valid / accurate! Duplicate transaction receipt."})
 
-  did = "DEP-" + uuid.uuid4().hex[:6].upper()
-  now_ts = int(time.time())
-  date_lbl = datetime.now(EAT).strftime("%Y-%m-%d %H:%M")
   ref_label = detected_tx if detected_tx else f"IMG-{img_hash}"
-
-  PENDING_DEPOSITS[did] = {
-      "id": did,
-      "uid": uid,
-      "method": m,
-      "tx": ref_label,
-      "img_key": hash_key,
-      "amount": amt,
-      "filename": fname,
-      "status": "In Process",
-      "created_ts": now_ts,
-  }
-  u["deposits"].append({
-      "id": did,
-      "amount": amt,
-      "method": m,
-      "tx": ref_label,
-      "date_label": date_lbl,
-      "status": "In Process",
-      "ts": now_ts,
-  })
-  save_persistent_state()
-
-  dep_kb = {
-      "inline_keyboard": [[
-          {"text": f"✅ Approve ({did})", "callback_data": f"approve_dep:{did}"},
-          {"text": f"❌ Reject ({did})", "callback_data": f"reject_dep:{did}"},
-      ]]
-  }
-  caption_txt = (
-      f"🔔💰 [DEPOSIT ALERT] Verified Payment Screenshot\n"
-      f"ID: {did}\n"
-      f"Customer ID: {uid}\n"
-      f"Method: {m}\n"
-      f"Ref / TX: {ref_label}\n"
-      f"Amount: {amt:.2f} ETB\n"
-      f"✅ Auto-Check: Bank, Account, Name & Amount Matched"
-  )
-  admin_target = ADMIN_CHAT_ID or "8865329771"
-  sent_photo = False
-  if admin_target:
-    sent_photo = tg_photo(admin_target, img_bytes, caption=caption_txt, kb=dep_kb)
-  if not sent_photo:
-    notify_internal_kb(caption_txt, dep_kb)
-
+  u = _credit_verified_deposit(uid, m, amt, ref_label, hash_key=hash_key)
   return jsonify({
       "ok": True,
-      "pending": True,
       "balance": u["balance"],
-      "msg": f"⏳ Deposit ({did}) for {amt:.2f} ETB is in process. Your balance will update once approved.",
+      "msg": f"✅ Auto-verified by bot! +{amt:.2f} ETB ({m}) credited. Balance: {u['balance']:.2f} ETB",
   })
-
-
 
 
 @app.route("/api/withdraw", methods=["POST"])
@@ -2785,9 +2315,7 @@ def api_withdraw():
   if not is_wd_hours():
     return jsonify({
         "ok": False,
-        "msg": (
-            "⏰ Withdrawals are available daily from 08:00 AM to 09:00 PM EAT. Deposits are open 24/7."
-        ),
+        "msg": "⏰ Withdrawals are available daily from 08:00 AM to 09:00 PM EAT.",
     })
   d = request.get_json(force=True)
   uid, amt, m, dest = (
@@ -2805,7 +2333,9 @@ def api_withdraw():
     return jsonify({"ok": False, "msg": "Please enter your account number and full name."})
   u["balance"] = round(u["balance"] - amt, 2)
   wid = "WD-" + uuid.uuid4().hex[:6].upper()
-  bal_before_wd, bal_after_wd = record_house_financial_event("WITHDRAW", amt, f"ID: {wid} | Customer: {uid} | Bank: {m} -> {dest}")
+  bal_before_wd, bal_after_wd = record_house_financial_event(
+      "WITHDRAW", amt, f"ID: {wid} | Customer: {uid} | Bank: {m} -> {dest}"
+  )
   obj = {
       "id": wid,
       "uid": uid,
@@ -2818,7 +2348,7 @@ def api_withdraw():
   u["wds"].append(obj)
   save_persistent_state()
   wd_text = (
-      f"🚨💸 [WITHDRAW ALERT] Pending Payout Request\n"
+      f"🚨💸 [WITHDRAW ALERT - ADMIN APPROVAL REQUIRED]\n"
       f"ID: {wid}\n"
       f"Customer ID: {uid}\n"
       f"Bank: {m}\n"
@@ -2838,9 +2368,7 @@ def api_withdraw():
   return jsonify({
       "ok": True,
       "balance": u["balance"],
-      "msg": (
-          f"⏳ Your withdrawal request of {amt:.2f} ETB ({wid}) is Pending and will be processed shortly."
-      ),
+      "msg": f"⏳ Your withdrawal request of {amt:.2f} ETB ({wid}) is Pending Admin approval.",
   })
 
 
@@ -2860,9 +2388,7 @@ def api_approve():
       w["uid"],
       f"✅ Completed! Your withdrawal of {w['amount']:.2f} ETB ({wid}) has been sent to {w['dest']}.",
   )
-  return jsonify(
-      {"ok": True, "msg": f"{wid} marked as Completed and customer notified."}
-  )
+  return jsonify({"ok": True, "msg": f"{wid} marked as Completed and customer notified."})
 
 
 if __name__ == "__main__":
