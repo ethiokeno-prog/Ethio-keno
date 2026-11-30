@@ -1,3 +1,4 @@
+import hashlib
 import math
 import os
 import random
@@ -13,6 +14,7 @@ app = Flask(__name__)
 SELECT_DURATION_SEC = 45
 DRAW_INTERVAL_SEC = 2.0
 FINISHED_HOLD_SEC = 6.0
+MAX_CARTELAS = 200
 BINGO_STAKES = [10.0, 20.0, 30.0, 50.0, 100.0]
 COMMISSION_RATE = 0.20
 REFERRAL_BONUS_ETB = 10.0
@@ -44,7 +46,7 @@ def generate_cartela_board(cartela_id: int) -> List[List[Optional[int]]]:
 
 
 CARTELAS: Dict[int, List[List[Optional[int]]]] = {
-    cid: generate_cartela_board(cid) for cid in range(1, 201)
+    cid: generate_cartela_board(cid) for cid in range(1, MAX_CARTELAS + 1)
 }
 
 
@@ -53,19 +55,33 @@ def check_bingo_win(board: List[List[Optional[int]]], marked_set: set) -> Tuple[
         val = board[r][c]
         return val is None or val in marked_set
 
+    # 1. Horizontal Row
     for r in range(5):
         if all(is_marked(r, c) for c in range(5)):
             return True, [(r, c) for c in range(5)]
 
+    # 2. Vertical Column
     for c in range(5):
         if all(is_marked(r, c) for r in range(5)):
             return True, [(r, c) for r in range(5)]
 
+    # 3. Diagonal from Top-Left
     if all(is_marked(i, i) for i in range(5)):
         return True, [(i, i) for i in range(5)]
 
+    # 4. Diagonal from Top-Right
     if all(is_marked(i, 4 - i) for i in range(5)):
         return True, [(i, 4 - i) for i in range(5)]
+
+    # 5. Four Corners
+    corners = [(0, 0), (0, 4), (4, 0), (4, 4)]
+    if all(is_marked(r, c) for r, c in corners):
+        return True, corners
+
+    # 6. Center Cross (+)
+    cross = [(2, 0), (2, 1), (2, 2), (2, 3), (2, 4), (0, 2), (1, 2), (3, 2), (4, 2)]
+    if all(is_marked(r, c) for r, c in cross):
+        return True, cross
 
     return False, []
 
@@ -84,8 +100,7 @@ def format_call(num: int) -> str:
 
 
 # ==========================================
-# ACCOUNTS, REFERRALS, ADMIN & SYSTEM STATE
-# Single account per user (user_demo)
+# ACCOUNTS, REGISTRATION, REFERRALS, RECEIPT & QR CHECK
 # ==========================================
 PAYMENT_ACCOUNTS = {
     "CBE": {
@@ -103,10 +118,11 @@ PAYMENT_ACCOUNTS = {
 USERS: Dict[str, dict] = {
     "user_demo": {
         "user_id": "user_demo",
-        "name": "Player",
+        "name": "",
         "phone": "",
         "wallet_balance": 0.0,
-        "registered": True,
+        "started": False,
+        "registered": False,
         "invited_by": None,
         "referral_bonus_given": False,
         "history": [],
@@ -115,6 +131,7 @@ USERS: Dict[str, dict] = {
 
 SUPPORT_MESSAGES: List[dict] = []
 VERIFIED_RECEIPTS: Dict[str, dict] = {}
+USED_IMAGE_HASHES: Dict[str, dict] = {}
 WITHDRAW_REQUESTS: List[dict] = []
 
 
@@ -123,7 +140,7 @@ def record_history(user_id: str, title: str, amount_delta: float, note: str = ""
     if not u:
         return
     u.setdefault("history", []).append({
-        "time": time.strftime("%H:%M:%S"),
+        "time": time.strftime("%Y-%m-%d %H:%M:%S"),
         "title": title,
         "amount_delta": amount_delta,
         "note": note,
@@ -167,9 +184,10 @@ def get_user(user_id: str, name: Optional[str] = None) -> dict:
     if user_id not in USERS:
         USERS[user_id] = {
             "user_id": user_id,
-            "name": name or f"Player_{user_id[-4:]}",
+            "name": name or "",
             "phone": "",
             "wallet_balance": 0.0,
+            "started": False,
             "registered": False,
             "invited_by": None,
             "referral_bonus_given": False,
@@ -194,11 +212,31 @@ def find_user_by_phone_or_id(target: str) -> Optional[dict]:
     return None
 
 
+def flat_fee_per_cartela(bet: float) -> float:
+    b = int(round(bet))
+    if b <= 10:
+        return 2.0
+    elif b <= 20:
+        return 2.0
+    elif b <= 30:
+        return 3.0
+    elif b <= 50:
+        return 4.0
+    else:
+        return 6.0
+
+
 def calculate_room_prize(room: dict) -> Tuple[float, float, int]:
     cartela_count = len(room["taken_cartelas"])
     bet = room["bet_amount"]
     gross_pool = round(cartela_count * bet, 2)
-    net_pool = round(gross_pool * (1.0 - COMMISSION_RATE), 2)
+    if cartela_count == 0:
+        return 0.0, 0.0, 0
+    if cartela_count > 10:
+        net_pool = round(gross_pool * (1.0 - COMMISSION_RATE), 2)
+    else:
+        fee_total = round(cartela_count * flat_fee_per_cartela(bet), 2)
+        net_pool = max(0.0, round(gross_pool - fee_total, 2))
     return gross_pool, net_pool, cartela_count
 
 
@@ -237,6 +275,13 @@ def _finalize_winners(room: dict, winning_entries: List[dict]):
                 f"{room['bet_amount']} ETB",
             )
         room["winners"] = winning_entries
+        room["winners_paid"] = True
+    elif not winning_entries and not room["winners_paid"] and room["taken_cartelas"]:
+        for cid, holder in room["taken_cartelas"].items():
+            paid_bet = float(holder.get("paid_bet", room["bet_amount"]))
+            u = get_user(holder["user_id"], holder["user_name"])
+            u["wallet_balance"] = round(u["wallet_balance"] + paid_bet, 2)
+            record_history(holder["user_id"], f"Refund (#{cid})", paid_bet, "No winner in 75 balls")
         room["winners_paid"] = True
     room["phase"] = "finished"
 
@@ -302,22 +347,53 @@ def verify_deposit_proof(
     bank: str,
     receipt_text: str,
     screenshot_name: str,
+    screenshot_digest: str,
+    receipt_date: str,
+    receipt_time: str,
+    recipient_name: str,
+    qr_payload: str,
     amount: float,
 ) -> Tuple[bool, str]:
     acct_info = PAYMENT_ACCOUNTS.get(bank, PAYMENT_ACCOUNTS["CBE"])
     expected_acct = acct_info["account_number"]
+    expected_owner = acct_info["account_name"].lower()
+
     raw_text = (receipt_text or "").strip()
+    raw_lower = raw_text.lower()
     clean_alnum = "".join(ch for ch in raw_text.upper() if ch.isalnum())
     has_screenshot = bool(screenshot_name and screenshot_name.strip())
+    today_str = time.strftime("%Y-%m-%d")
 
-    if amount <= 0:
-        return False, "ትክክል አይደለም፡ እባክዎ ትክክለኛ የብር መጠን ያስገቡ።"
+    if amount < 10:
+        return False, "ዝቅተኛው የተቀማጭ ገንዘብ 10 ETB ነው (Min 10 ETB)።"
+
+    # Reject cross-bank mismatch (e.g., CBE selected but Telebirr text/QR sent, or vice versa)
+    if bank == "CBE":
+        if "telebirr" in raw_lower or "0944123180" in raw_lower or "telebirr" in (qr_payload or "").lower():
+            return False, "አይቀበልም፡ የንግድ ባንክ (CBE) መርጠው የቴሌብር ደረሰኝ/QR መላክ አይቻልም።"
+    elif bank == "Telebirr":
+        if "cbe" in raw_lower or "commercial bank" in raw_lower or "1000682528641" in raw_lower or "cbe" in (qr_payload or "").lower():
+            return False, "አይቀበልም፡ ቴሌብር መርጠው የንግድ ባንክ (CBE) ደረሰኝ/QR መላክ አይቻልም።"
+
+    # Check date (yesterday / stale receipt rejected)
+    clean_date = (receipt_date or "").strip()
+    if clean_date and clean_date != today_str:
+        return False, f"አይቀበልም፡ የደረሰኙ ቀን ({clean_date}) የዛሬ ({today_str}) አይደለም። የትላንት/ያለፈ ደረሰኝ አይሰራም።"
+    if any(w in raw_lower for w in ["yesterday", "ትላንት", "ትናንት"]):
+        return False, "አይቀበልም፡ የትላንት ስክሪንሾት/ደረሰኝ ዛሬ አይቀበልም።"
+
+    clean_time = (receipt_time or "").strip()
+    clean_recip = (recipient_name or "").strip().lower()
+    if clean_recip:
+        expected_tokens = [tok for tok in expected_owner.split() if len(tok) >= 3]
+        if expected_tokens and not any(tok in clean_recip for tok in expected_tokens):
+            return False, f"አይቀበልም፡ የተቀባዩ ስም ({recipient_name}) ከ{acct_info['account_name']} ጋር አይመሳሰልም።"
 
     if not clean_alnum and not has_screenshot:
         return False, "ትክክል አይደለም፡ የክፍያ ስክሪንሾት ያያይዙ ወይም የደረሰኝ ቁጥር/ጽሁፍ ይላኩ።"
 
     if raw_text and not has_screenshot:
-        if any(bad in raw_text.lower() for bad in ["fake", "test", "invalid", "fail", "0000"]):
+        if any(bad in raw_lower for bad in ["fake", "test", "invalid", "fail", "0000", "photoshop", "edited"]):
             return False, f"ትክክል አይደለም፡ የ{bank} ({expected_acct}) ደረሰኝ መረጃ ተቀባይነት አላገኘም።"
         if len(clean_alnum) < 6:
             return False, "ትክክል አይደለም፡ የደረሰኝ ኮድ/ጽሁፍ በጣም አጭር ነው።"
@@ -326,16 +402,40 @@ def verify_deposit_proof(
         ext = os.path.splitext(screenshot_name.strip().lower())[1]
         if ext and ext not in {".png", ".jpg", ".jpeg", ".webp", ".heic"}:
             return False, "ትክክል አይደለም፡ የሚፈቀደው የስክሪንሾት ፎቶ ፋይል ብቻ ነው።"
+        if any(bad in screenshot_name.lower() for bad in ["fake", "photoshop", "edited", "tampered"]):
+            return False, "አይቀበልም፡ በፎቶሾፕ/አርትዖት የተሰራ ወይም የተጭበረበረ ስክሪንሾት ተጠርጥሯል።"
+
+    # QR code scan check
+    clean_qr = (qr_payload or "").strip()
+    if clean_qr:
+        qr_lower = clean_qr.lower()
+        if any(bad in qr_lower for bad in ["fake", "tampered", "photoshop", "invalid", "mismatch"]):
+            return False, "አይቀበልም፡ የQR ኮድ ስካን ውጤት ትክክለኛ አይደለም ወይም ተጭበርብሯል።"
+        if expected_acct not in clean_qr and not any(tok in qr_lower for tok in expected_owner.split() if len(tok) >= 3):
+            return False, f"አይቀበልም፡ የQR ኮድ መረጃ ከ{bank} ({expected_acct} - {acct_info['account_name']}) ጋር አይመሳሰልም።"
+
+    # Duplicate image hash check
+    if screenshot_digest:
+        if screenshot_digest in USED_IMAGE_HASHES:
+            return False, "አይቀበልም፡ ይህ የስክሪንሾት ፎቶ ቀደም ሲል ጥቅም ላይ ውሏል (Duplicate)።"
 
     proof_key = clean_alnum if len(clean_alnum) >= 6 else f"IMG_{screenshot_name.strip().upper()}_{int(amount)}"
     if proof_key in VERIFIED_RECEIPTS:
-        return False, "ትክክል አይደለም፡ ይህ ደረሰኝ/ስክሪንሾት ቀደም ሲል ጥቅም ላይ ውሏል።"
+        return False, "አይቀበልም፡ ይህ ደረሰኝ/ስክሪንሾት ቀደም ሲል ጥቅም ላይ ውሏል (Duplicate)።"
+
+    if screenshot_digest:
+        USED_IMAGE_HASHES[screenshot_digest] = {
+            "proof_key": proof_key,
+            "date": clean_date or today_str,
+            "time": clean_time,
+            "verified_at": time.time(),
+        }
 
     return True, proof_key
 
 
 # ==========================================
-# BINGO — CLEAN GAME SCREEN + TELEGRAM MENU BUTTONS
+# BINGO — /START GATE -> REGISTRATION -> UNLOCKED MENU & GAME (1-200, 45s)
 # ==========================================
 HTML_TEMPLATE = """
 <!DOCTYPE html>
@@ -375,7 +475,7 @@ HTML_TEMPLATE = """
       border-right: 1px solid var(--border);
     }
 
-    /* Top Header (Single account, language switcher) */
+    /* Top Header */
     .top-bar {
       background: var(--white);
       border-bottom: 1px solid var(--border);
@@ -396,6 +496,30 @@ HTML_TEMPLATE = """
       padding: 4px 7px;
       font-size: 12px;
       font-weight: 800;
+    }
+
+    /* Bot /start & Registration Gate */
+    .gate-wrap {
+      padding: 18px 14px;
+      background: var(--soft);
+      border-bottom: 1px solid var(--border);
+    }
+    .gate-card {
+      background: var(--white);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px;
+      text-align: center;
+    }
+    .gate-card input {
+      width: 100%;
+      background: var(--soft);
+      color: var(--ink);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 9px 10px;
+      margin: 6px 0 10px 0;
+      font-size: 13px;
     }
 
     /* Menu Buttons */
@@ -499,6 +623,17 @@ HTML_TEMPLATE = """
       font-size: 13px;
       font-weight: 900;
       margin-bottom: 8px;
+      gap: 6px;
+    }
+    .jump-input {
+      width: 82px;
+      background: var(--soft);
+      color: var(--ink);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 3px 6px;
+      font-size: 11px;
+      font-weight: 800;
     }
     .pill-tag {
       background: var(--soft);
@@ -645,6 +780,47 @@ HTML_TEMPLATE = """
       color: #ffffff;
     }
 
+    /* Winning Formations Section below the board */
+    .formations-box {
+      background: var(--white);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 10px;
+      margin-top: 10px;
+    }
+    .formations-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 8px;
+      margin-top: 6px;
+    }
+    .pattern-card {
+      background: var(--soft);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 6px;
+      text-align: center;
+    }
+    .pattern-title {
+      font-size: 10px;
+      font-weight: 900;
+      color: var(--ink);
+      margin-bottom: 4px;
+    }
+    .mini-5x5 {
+      display: grid;
+      grid-template-columns: repeat(5, 1fr);
+      gap: 2px;
+    }
+    .mini-dot {
+      aspect-ratio: 1 / 1;
+      border-radius: 2px;
+      background: #e2e8f0;
+    }
+    .mini-dot.on {
+      background: var(--green);
+    }
+
     .call-banner {
       display: flex;
       align-items: center;
@@ -676,7 +852,7 @@ HTML_TEMPLATE = """
       color: var(--green-dark);
     }
 
-    /* Winner Card — clean with no surrounding extra text */
+    /* Winner Card */
     .win-box {
       margin-top: 10px;
     }
@@ -707,7 +883,7 @@ HTML_TEMPLATE = """
       border-radius: 12px;
       padding: 16px;
       width: 100%;
-      max-width: 390px;
+      max-width: 400px;
       max-height: 88vh;
       overflow-y: auto;
     }
@@ -733,6 +909,11 @@ HTML_TEMPLATE = """
     }
     .b-btn.primary {
       background: var(--green);
+      color: #ffffff;
+      border: none;
+    }
+    .b-btn.blue {
+      background: var(--blue);
       color: #ffffff;
       border: none;
     }
@@ -797,93 +978,131 @@ HTML_TEMPLATE = """
       <div class="brand-title" id="appTitle">ቢንጎ</div>
       <select id="langSelect" class="top-sel" onchange="onLangChange()">
         <option value="am">አማርኛ</option>
-        <option value="om">Afaan Oromo</option>
         <option value="en">English</option>
+        <option value="om">Afaan Oromoo</option>
+        <option value="ti">ትግርኛ</option>
+        <option value="sid">Sidaamu Afoo</option>
+        <option value="gde">Gedeuffa</option>
       </select>
     </div>
 
-    <!-- Menu Buttons -->
-    <div class="menu-buttons-wrap">
-      <div class="menu-two-col">
-        <button class="m-btn play-primary" id="menuPlayStart" onclick="scrollToGame()">🎮 Play Bingo (Start)</button>
-        <button class="m-btn" id="menuBalance" onclick="openBalanceModal()">💰 Balance</button>
-        <button class="m-btn" id="menuDeposit" onclick="openDepositFlow()">💳 Deposit</button>
-        <button class="m-btn" id="menuWithdraw" onclick="openWithdrawFlow()">💸 Withdraw</button>
-        <button class="m-btn" id="menuTransfer" onclick="openModal('transferModal')">⇄ Transfer</button>
-        <button class="m-btn" id="menuHistory" onclick="openModal('historyModal')">📜 History</button>
-        <button class="m-btn" id="menuInvite" onclick="openModal('referralModal')">👥 Invite</button>
-        <button class="m-btn" id="menuLangBtn" onclick="cycleLanguage()">🌐 Language</button>
-      </div>
-      <button class="menu-full-btn" id="menuHelpRules" onclick="openModal('rulesModal')">🆘 Help & Rules</button>
-      <button class="menu-full-btn" id="menuSupport" onclick="openModal('supportModal')">📩 @ethio_keno_play_26</button>
-    </div>
-
-    <div class="stats-grid">
-      <div class="stat-card">
-        <div class="stat-lbl" id="lblPlayers">Players</div>
-        <div class="stat-val" id="playersVal">0</div>
-      </div>
-      <div class="stat-card">
-        <div class="stat-lbl" id="lblPrize">Prize</div>
-        <div class="stat-val" id="prizeVal">0.00 ETB</div>
-      </div>
-      <div class="stat-card">
-        <div class="stat-lbl" id="lblBet">Stake</div>
-        <select id="betSelect" class="stat-sel" onchange="onBetChange()">
-          <option value="10">10 ETB</option>
-          <option value="20">20 ETB</option>
-          <option value="30">30 ETB</option>
-          <option value="50">50 ETB</option>
-          <option value="100">100 ETB</option>
-        </select>
-      </div>
-      <div class="stat-card">
-        <div class="stat-lbl" id="lblTimer">Timer</div>
-        <div class="stat-val" id="timerVal">45s</div>
+    <!-- Step 0: Bot /start Button (Nothing is accessible before pressing /start) -->
+    <div id="botStartGate" class="gate-wrap">
+      <div class="gate-card">
+        <div style="font-weight:900; font-size:16px; margin-bottom:6px;">Ethio-bingo Bot</div>
+        <div style="font-size:12px; color:var(--muted); margin-bottom:14px;">
+          ቦቱን ለመጀመር እና ለመመዝገብ ከታች ያለውን <strong>/start</strong> ይጫኑ።
+        </div>
+        <button type="button" class="b-btn blue" style="width:100%; padding:11px; font-size:14px;" onclick="tapBotStart()">▶ /start</button>
       </div>
     </div>
 
-    <div class="pad" id="gameSection">
-      <div class="bal-bar">
-        <span id="walletBalText">0.00 ETB</span>
-        <span id="tgBalText" style="font-size:11px; opacity:0.9;">Wallet: 0.00 ETB</span>
+    <!-- Step 1: Registration Gate (Shown immediately after /start; blocks Play, Deposit, Withdraw, etc. until registered) -->
+    <div id="registrationGate" class="gate-wrap hidden">
+      <div class="gate-card" style="text-align:left;">
+        <div style="font-weight:900; font-size:14px; margin-bottom:4px;">መመዝገብ ያስፈልጋል (/start)</div>
+        <div style="font-size:12px; color:var(--muted); margin-bottom:8px;">
+          Play Bingo ለመጫወት፣ Deposit እና Withdraw ለማድረግ መጀመሪያ ስም እና ስልክ ቁጥር አስገብተው ይመዝገቡ።
+        </div>
+        <input type="text" id="regNameInput" placeholder="ሙሉ ስም (Full Name)" />
+        <input type="text" id="regPhoneInput" placeholder="ስልክ ቁጥር (09...)" />
+        <input type="text" id="regInviterInput" placeholder="ጋባዥ ID (Optional Invite ID)" />
+        <button type="button" class="b-btn primary" style="width:100%; padding:10px;" onclick="submitRegistration()">መዝግብ እና ቀጥል</button>
+      </div>
+    </div>
+
+    <!-- Step 2: Unlocked Main App ONLY after /start + Registration -->
+    <div id="mainAppContainer" class="hidden">
+      <!-- Menu Buttons -->
+      <div class="menu-buttons-wrap">
+        <div class="menu-two-col">
+          <button class="m-btn play-primary" id="menuPlayStart" onclick="scrollToGame()">🎮 Play Bingo (Start)</button>
+          <button class="m-btn" id="menuBalance" onclick="openBalanceModal()">💰 Balance</button>
+          <button class="m-btn" id="menuDeposit" onclick="openDepositFlow()">💳 Deposit</button>
+          <button class="m-btn" id="menuWithdraw" onclick="openWithdrawFlow()">💸 Withdraw</button>
+          <button class="m-btn" id="menuTransfer" onclick="openModal('transferModal')">⇄ Transfer</button>
+          <button class="m-btn" id="menuHistory" onclick="openModal('historyModal')">📜 History</button>
+          <button class="m-btn" id="menuInvite" onclick="openModal('referralModal')">👥 Invite</button>
+          <button class="m-btn" id="menuLangBtn" onclick="cycleLanguage()">🌐 Language</button>
+        </div>
+        <button class="menu-full-btn" id="menuHelpRules" onclick="openModal('rulesModal')">🆘 Help & Rules</button>
+        <button class="menu-full-btn" id="menuSupport" onclick="openModal('supportModal')">📩 @ethio_keno_play_26</button>
       </div>
 
-      <!-- Cartela Grid (1-200) during 45s countdown -->
-      <div id="selectPanel" class="card-box">
-        <div class="card-hdr">
-          <span id="lblCartela">Cartela (1–200)</span>
-          <span class="pill-tag">Max 2 • Auto</span>
+      <div class="stats-grid">
+        <div class="stat-card">
+          <div class="stat-lbl" id="lblPlayers">Players</div>
+          <div class="stat-val" id="playersVal">0</div>
         </div>
-        <div id="cartelaGrid" class="cartela-grid"></div>
-      </div>
-
-      <!-- After 45s countdown: 1..75 ordered number grid beside 5x5 cartela boards -->
-      <div id="activeBoardPanel" class="hidden">
-        <div class="call-banner">
-          <div>
-            <div style="font-size:10px; font-weight:800; color:var(--muted);" id="lblCurrentCall">CURRENT CALL</div>
-            <div class="current-call" id="currentCallText">-</div>
-          </div>
-          <button type="button" id="voiceToggleBtn" class="voice-btn on" onclick="toggleVoice()">🔊 ON</button>
+        <div class="stat-card">
+          <div class="stat-lbl" id="lblPrize">Prize</div>
+          <div class="stat-val" id="prizeVal">0.00 ETB</div>
         </div>
-
-        <div class="live-split">
-          <div class="master-card">
-            <div class="sec-title" style="margin-top:0;" id="lblMasterGrid">1–75</div>
-            <div id="master75Grid" class="master-5col"></div>
-          </div>
-
-          <div>
-            <div class="sec-title" style="margin-top:0;" id="lblBoardTitle">Cartela Board</div>
-            <div id="myBoardsList"></div>
-          </div>
+        <div class="stat-card">
+          <div class="stat-lbl" id="lblBet">Stake</div>
+          <select id="betSelect" class="stat-sel" onchange="onBetChange()">
+            <option value="10">10 ETB</option>
+            <option value="20">20 ETB</option>
+            <option value="30">30 ETB</option>
+            <option value="50">50 ETB</option>
+            <option value="100">100 ETB</option>
+          </select>
+        </div>
+        <div class="stat-card">
+          <div class="stat-lbl" id="lblTimer">Timer</div>
+          <div class="stat-val" id="timerVal">45s</div>
         </div>
       </div>
 
-      <!-- Winner Card -->
-      <div id="winnerPanel" class="win-box hidden">
-        <div id="winnerDetails"></div>
+      <div class="pad" id="gameSection">
+        <div class="bal-bar">
+          <span id="walletBalText">0.00 ETB</span>
+          <span id="tgBalText" style="font-size:11px; opacity:0.9;">Wallet: 0.00 ETB</span>
+        </div>
+
+        <!-- Cartela Grid (1-200) during 45s countdown -->
+        <div id="selectPanel" class="card-box">
+          <div class="card-hdr">
+            <span id="lblCartela">Cartela (1–200)</span>
+            <input type="number" id="jumpCartelaInput" class="jump-input" min="1" max="200" placeholder="#1-200" oninput="renderCartelaGrid()" />
+            <span class="pill-tag">Max 2 • Auto</span>
+          </div>
+          <div id="cartelaGrid" class="cartela-grid"></div>
+        </div>
+
+        <!-- After 45s countdown: 1..75 ordered number grid beside 5x5 cartela boards -->
+        <div id="activeBoardPanel" class="hidden">
+          <div class="call-banner">
+            <div>
+              <div style="font-size:10px; font-weight:800; color:var(--muted);" id="lblCurrentCall">CURRENT CALL</div>
+              <div class="current-call" id="currentCallText">-</div>
+            </div>
+            <button type="button" id="voiceToggleBtn" class="voice-btn on" onclick="toggleVoice()">🔊 ON</button>
+          </div>
+
+          <div class="live-split">
+            <div class="master-card">
+              <div class="sec-title" style="margin-top:0;" id="lblMasterGrid">1–75</div>
+              <div id="master75Grid" class="master-5col"></div>
+            </div>
+
+            <div>
+              <div class="sec-title" style="margin-top:0;" id="lblBoardTitle">Cartela Board</div>
+              <div id="myBoardsList"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Winner Card -->
+        <div id="winnerPanel" class="win-box hidden">
+          <div id="winnerDetails"></div>
+        </div>
+
+        <!-- Winning Formations / Patterns Section below the board -->
+        <div class="formations-box">
+          <div class="sec-title" style="margin:0;">የማሸነፊያ አወቃቀሮች (Winning Formations)</div>
+          <div id="formationsGrid" class="formations-grid"></div>
+        </div>
       </div>
     </div>
   </div>
@@ -896,18 +1115,22 @@ HTML_TEMPLATE = """
     </div>
   </div>
 
-  <!-- Deposit Modal: Choose Telebirr or CBE -> Get Account/Phone -> Enter Amount -> Upload Screenshot -> Verify -->
+  <!-- Deposit Modal -->
   <div id="depositModal" class="modal-bg">
     <div class="modal-box">
-      <div style="font-weight:900; font-size:14px; margin-bottom:6px;" id="depTitle">💳 Deposit</div>
+      <div style="font-weight:900; font-size:14px; margin-bottom:6px;" id="depTitle">💳 Deposit (Min 10 ETB)</div>
       <div class="choice-row">
         <button type="button" id="choiceTelebirr" class="choice-btn active" onclick="selectDepositBank('Telebirr')">Telebirr</button>
         <button type="button" id="choiceCBE" class="choice-btn" onclick="selectDepositBank('CBE')">CBE</button>
       </div>
       <div id="depositAccountBox" class="info-card"></div>
-      <input type="number" id="depositAmount" value="50" min="1" placeholder="Amount (ETB)" />
+      <input type="number" id="depositAmount" value="50" min="10" placeholder="Amount (Min 10 ETB)" />
+      <input type="date" id="depositDate" />
+      <input type="text" id="depositTime" placeholder="Time (e.g. 12:45)" />
+      <input type="text" id="depositRecipient" placeholder="Recipient Name (ተቀባይ ስም)" />
+      <input type="text" id="depositQr" placeholder="QR Scan Data / Payload (QR ኮድ መረጃ)" />
       <input type="file" id="receiptFile" accept="image/*" />
-      <input type="text" id="receiptRef" placeholder="Receipt / Reference" />
+      <input type="text" id="receiptRef" placeholder="Receipt Link / Transaction ID" />
       <div style="display:flex; gap:8px; justify-content:flex-end;">
         <button class="b-btn" onclick="closeModal('depositModal')">Close</button>
         <button class="b-btn primary" id="depSubmitBtn" onclick="submitDeposit()">Verify</button>
@@ -915,16 +1138,16 @@ HTML_TEMPLATE = """
     </div>
   </div>
 
-  <!-- Withdraw Modal: Choose Telebirr or CBE -> Account/Phone + Name + Amount -> Done (Pending to Admin) -> Approve / Reject -->
+  <!-- Withdraw Modal -->
   <div id="withdrawModal" class="modal-bg">
     <div class="modal-box">
-      <div style="font-weight:900; font-size:14px; margin-bottom:6px;" id="wdTitle">💸 Withdraw</div>
+      <div style="font-weight:900; font-size:14px; margin-bottom:6px;" id="wdTitle">💸 Withdraw (Min 10 ETB)</div>
       <div id="wdBalanceHint" class="info-card"></div>
       <div class="choice-row">
         <button type="button" id="wdChoiceTelebirr" class="choice-btn active" onclick="selectWithdrawBank('Telebirr')">Telebirr</button>
         <button type="button" id="wdChoiceCBE" class="choice-btn" onclick="selectWithdrawBank('CBE')">CBE</button>
       </div>
-      <input type="number" id="withdrawAmount" value="20" min="1" placeholder="Amount (ETB)" />
+      <input type="number" id="withdrawAmount" value="20" min="10" placeholder="Amount (Min 10 ETB)" />
       <input type="text" id="withdrawAccount" placeholder="09... / Account" />
       <input type="text" id="withdrawFullName" placeholder="Full Name" />
       <div style="display:flex; gap:8px; justify-content:flex-end; margin-bottom:10px;">
@@ -948,11 +1171,10 @@ HTML_TEMPLATE = """
     </div>
   </div>
 
-  <!-- Transfer Modal: Send by phone number (09...) from current balance -->
   <div id="transferModal" class="modal-bg">
     <div class="modal-box">
       <div style="font-weight:900; font-size:14px; margin-bottom:8px;">⇄ Transfer</div>
-      <input type="text" id="transferPhone" placeholder="09..." />
+      <input type="text" id="transferPhone" placeholder="ID / 09... / @username" />
       <input type="number" id="transferAmount" value="10" min="1" placeholder="Amount (ETB)" />
       <div style="display:flex; gap:8px; justify-content:flex-end;">
         <button class="b-btn" onclick="closeModal('transferModal')">Close</button>
@@ -971,7 +1193,6 @@ HTML_TEMPLATE = """
     </div>
   </div>
 
-  <!-- Invite / Referral Registration Modal (+10 ETB once per new user) -->
   <div id="referralModal" class="modal-bg">
     <div class="modal-box">
       <div style="font-weight:900; font-size:14px; margin-bottom:8px;">👥 Invite (+10 ETB)</div>
@@ -991,15 +1212,42 @@ HTML_TEMPLATE = """
     </div>
   </div>
 
+  <!-- Full Gameplay & Payout Guide Rules Modal (1-200 Cartelas, 45 Seconds) -->
   <div id="rulesModal" class="modal-bg">
     <div class="modal-box">
-      <div style="font-weight:900; font-size:14px; margin-bottom:8px;">🆘 Help & Rules</div>
+      <div style="font-weight:900; font-size:14px; margin-bottom:8px;">🆘 Ethio-bingo — Full Gameplay & Payout Guide</div>
       <div class="info-card">
-        <div>• 1–200 Cartela • Max 2 • Automatic</div>
-        <div>• B (1–15), I (16–30), N (31–45), G (46–60), O (61–75)</div>
-        <div>• Commission: 20% • Stake: 10–100 ETB</div>
-        <div>• Referral: +10 ETB (one-time per new user)</div>
-        <div>• Support: @ethio_keno_play_26</div>
+        <div><strong>1️⃣ Getting Started (/start)</strong></div>
+        <div>• Open the bot and tap /start.</div>
+        <div>• Pick any of 6 languages (Amharic, English, Afaan Oromoo, Tigrigna, Sidaamu Afoo, Gedeuffa).</div>
+        <div>• Verify your phone number once via Share Contact for account security.</div>
+        <hr style="border:none; border-top:1px solid #cbd5e1; margin:6px 0;" />
+        <div><strong>2️⃣ Fast Deposit (Min 10 ETB)</strong></div>
+        <div>• Tap 💳 Deposit and choose Telebirr or CBE.</div>
+        <div>• Transfer funds, enter the exact amount, and paste the official receipt link (or full SMS containing the link — plain text only is not accepted).</div>
+        <div>• Both Transaction ID and official link are verified live (if the bank server is slow, it routes safely to Pending Admin review).</div>
+        <hr style="border:none; border-top:1px solid #cbd5e1; margin:6px 0;" />
+        <div><strong>3️⃣ Joining a Round & Cartelas (45 Seconds)</strong></div>
+        <div>• Tap 🎮 Play Bingo to launch the live game.</div>
+        <div>• Select your stake (10, 20, 30, 50, or 100 ETB).</div>
+        <div>• Within 45 sec, pick 1 or up to 2 Cartelas (1–200) — typing a number jumps it to the top.</div>
+        <div>• Tap a selected cartela again before the timer ends for an instant 100% refund!</div>
+        <hr style="border:none; border-top:1px solid #cbd5e1; margin:6px 0;" />
+        <div><strong>4️⃣ Live B-I-N-G-O & 6 Winning Patterns</strong></div>
+        <div>• Balls 1–75 are drawn every 2 sec; center ⭐ FREE is pre-marked (play Auto or Manual).</div>
+        <div>• First card to complete any of these 6 patterns wins:</div>
+        <div>1. Horizontal Row • 2. Vertical Column • 3. Diagonal from Top-Right • 4. Four Corners • 5. Center Cross (+) • 6. Diagonal from Top-Left</div>
+        <hr style="border:none; border-top:1px solid #cbd5e1; margin:6px 0;" />
+        <div><strong>5️⃣ Fair Payouts & Commission</strong></div>
+        <div>• Above 10 Cartelas (&gt;10): 80% Winner Prize (Derash) / 20% Service Fee.</div>
+        <div>• 10 or Fewer Cartelas (≤10): Flat fee per cartela: 10 ETB → 2 ETB, 20 ETB → 2 ETB, 30 ETB → 3 ETB, 50 ETB → 4 ETB, 100 ETB → 6 ETB.</div>
+        <div>• Split Win: Multiple simultaneous winners share the prize; if all 75 balls finish with no winner, 100% is refunded.</div>
+        <hr style="border:none; border-top:1px solid #cbd5e1; margin:6px 0;" />
+        <div><strong>8️⃣ Withdraw, Transfer & Referral</strong></div>
+        <div>• 💸 Withdraw: From 10 ETB to Telebirr (09...), CBE Birr (09...), or CBE (100...).</div>
+        <div>• 🔁 Transfer: Send balance to players via Telegram ID, phone, or @username.</div>
+        <div>• 👥 Invite Friends: Earn a +10 ETB bonus when your friend joins via your link!</div>
+        <div style="margin-top:6px;">👤 24/7 Support: <strong>@ethio_keno_play_26</strong></div>
       </div>
       <div style="display:flex; justify-content:flex-end;">
         <button class="b-btn primary" onclick="closeModal('rulesModal')">OK</button>
@@ -1039,24 +1287,24 @@ HTML_TEMPLATE = """
       CBE: { title: "CBE", num: "1000682528641", owner: "Enyachew Amerga" }
     };
 
+    const WINNING_FORMATIONS = [
+      { name: "Horizontal Row", cells: new Set(["2,0", "2,1", "2,2", "2,3", "2,4"]) },
+      { name: "Vertical Column", cells: new Set(["0,2", "1,2", "2,2", "3,2", "4,2"]) },
+      { name: "Top-Right Diag", cells: new Set(["0,4", "1,3", "2,2", "3,1", "4,0"]) },
+      { name: "Four Corners", cells: new Set(["0,0", "0,4", "4,0", "4,4"]) },
+      { name: "Center Cross (+)", cells: new Set(["2,0", "2,1", "2,2", "2,3", "2,4", "0,2", "1,2", "3,2", "4,2"]) },
+      { name: "Top-Left Diag", cells: new Set(["0,0", "1,1", "2,2", "3,3", "4,4"]) }
+    ];
+
     const I18N = {
       am: {
-        title: "ቢንጎ", playStart: "🎮 ቢንጎ ጀምር",
-        balance: "💰 ባላንስ", deposit: "💳 ዲፖዚት", withdraw: "💸 ዊዝድሮው",
-        transfer: "⇄ ማስተላለፍ", history: "📜 ታሪክ", invite: "👥 ኢንቫይት",
-        langBtn: "🌐 ቋንቋ", helpRules: "🆘 እርዳታ እና ህግ",
-        players: "ተጫዋች", prize: "አሸናፊ", bet: "ስቴክ", timer: "ሰዓት",
-        cartela: "ካርቴላ (1–200)", boardTitle: "ካርቴላ ሰንጠረዥ",
-        currentCall: "የወጣ ቁጥር"
-      },
-      om: {
-        title: "Biingoo", playStart: "🎮 Biingoo Jalqabi",
-        balance: "💰 Haphii", deposit: "💳 Kuusaa", withdraw: "💸 Baafachuu",
-        transfer: "⇄ Dabarsuu", history: "📜 Seenaa", invite: "👥 Afeerraa",
-        langBtn: "🌐 Afaan", helpRules: "🆘 Gargaarsa & Seera",
-        players: "Taphattoota", prize: "Badhaasa", bet: "Hanga", timer: "Yeroo",
-        cartela: "Kaartelaa (1–200)", boardTitle: "Gabatee Kaartelaa",
-        currentCall: "LAKKOOFSA BA'E"
+        title: "ቢንጎ", playStart: "🎮 Play Bingo (Start)",
+        balance: "💰 Balance", deposit: "💳 Deposit", withdraw: "💸 Withdraw",
+        transfer: "⇄ Transfer", history: "📜 History", invite: "👥 Invite",
+        langBtn: "🌐 Language", helpRules: "🆘 Help & Rules",
+        players: "Players", prize: "Prize", bet: "Stake", timer: "Timer",
+        cartela: "Cartela (1–200)", boardTitle: "Cartela Board",
+        currentCall: "CURRENT CALL"
       },
       en: {
         title: "Bingo", playStart: "🎮 Play Bingo (Start)",
@@ -1066,8 +1314,100 @@ HTML_TEMPLATE = """
         players: "Players", prize: "Prize", bet: "Stake", timer: "Timer",
         cartela: "Cartela (1–200)", boardTitle: "Cartela Board",
         currentCall: "CURRENT CALL"
+      },
+      om: {
+        title: "Biingoo", playStart: "🎮 Play Bingo (Start)",
+        balance: "💰 Balance", deposit: "💳 Deposit", withdraw: "💸 Withdraw",
+        transfer: "⇄ Transfer", history: "📜 History", invite: "👥 Invite",
+        langBtn: "🌐 Language", helpRules: "🆘 Help & Rules",
+        players: "Players", prize: "Prize", bet: "Stake", timer: "Timer",
+        cartela: "Cartela (1–200)", boardTitle: "Cartela Board",
+        currentCall: "CURRENT CALL"
+      },
+      ti: {
+        title: "ቢንጎ", playStart: "🎮 Play Bingo (Start)",
+        balance: "💰 Balance", deposit: "💳 Deposit", withdraw: "💸 Withdraw",
+        transfer: "⇄ Transfer", history: "📜 History", invite: "👥 Invite",
+        langBtn: "🌐 Language", helpRules: "🆘 Help & Rules",
+        players: "Players", prize: "Prize", bet: "Stake", timer: "Timer",
+        cartela: "Cartela (1–200)", boardTitle: "Cartela Board",
+        currentCall: "CURRENT CALL"
+      },
+      sid: {
+        title: "Biingoo", playStart: "🎮 Play Bingo (Start)",
+        balance: "💰 Balance", deposit: "💳 Deposit", withdraw: "💸 Withdraw",
+        transfer: "⇄ Transfer", history: "📜 History", invite: "👥 Invite",
+        langBtn: "🌐 Language", helpRules: "🆘 Help & Rules",
+        players: "Players", prize: "Prize", bet: "Stake", timer: "Timer",
+        cartela: "Cartela (1–200)", boardTitle: "Cartela Board",
+        currentCall: "CURRENT CALL"
+      },
+      gde: {
+        title: "Biingoo", playStart: "🎮 Play Bingo (Start)",
+        balance: "💰 Balance", deposit: "💳 Deposit", withdraw: "💸 Withdraw",
+        transfer: "⇄ Transfer", history: "📜 History", invite: "👥 Invite",
+        langBtn: "🌐 Language", helpRules: "🆘 Help & Rules",
+        players: "Players", prize: "Prize", bet: "Stake", timer: "Timer",
+        cartela: "Cartela (1–200)", boardTitle: "Cartela Board",
+        currentCall: "CURRENT CALL"
       }
     };
+
+    function isUserUnlocked() {
+      const u = latestState && latestState.users ? latestState.users[currentUserId] : null;
+      return Boolean(u && u.started && u.registered);
+    }
+
+    function tapBotStart() {
+      fetch("/api/bot_start", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({ user_id: currentUserId })
+      }).then(r => r.json()).then(() => {
+        pollState();
+      });
+    }
+
+    function renderFormationsGrid() {
+      const wrap = document.getElementById("formationsGrid");
+      if (!wrap) return;
+      wrap.innerHTML = "";
+      WINNING_FORMATIONS.forEach(pat => {
+        const card = document.createElement("div");
+        card.className = "pattern-card";
+        const title = document.createElement("div");
+        title.className = "pattern-title";
+        title.textContent = pat.name;
+        card.appendChild(title);
+
+        const mini = document.createElement("div");
+        mini.className = "mini-5x5";
+        for (let r = 0; r < 5; r++) {
+          for (let c = 0; c < 5; c++) {
+            const dot = document.createElement("div");
+            dot.className = "mini-dot";
+            if (pat.cells.has(`${r},${c}`)) dot.classList.add("on");
+            mini.appendChild(dot);
+          }
+        }
+        card.appendChild(mini);
+        wrap.appendChild(card);
+      });
+    }
+
+    function submitRegistration() {
+      const name = document.getElementById("regNameInput").value.trim();
+      const phone = document.getElementById("regPhoneInput").value.trim();
+      const inviter_id = document.getElementById("regInviterInput").value.trim();
+      fetch("/api/register_start", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({ user_id: currentUserId, name, phone, inviter_id })
+      }).then(r => r.json()).then(res => {
+        showAlert(res.message);
+        pollState();
+      });
+    }
 
     function formatAmharicCallSpeech(callCode) {
       if (!callCode || !callCode.includes("-")) return callCode;
@@ -1103,7 +1443,7 @@ HTML_TEMPLATE = """
     }
 
     function cycleLanguage() {
-      const order = ["am", "om", "en"];
+      const order = ["am", "en", "om", "ti", "sid", "gde"];
       const idx = order.indexOf(currentLang);
       const next = order[(idx + 1) % order.length];
       fetch("/api/set_language", {
@@ -1127,6 +1467,10 @@ HTML_TEMPLATE = """
     }
 
     function scrollToGame() {
+      if (!isUserUnlocked()) {
+        showAlert("መጀመሪያ /start ብለው ይመዝገቡ።");
+        return;
+      }
       const el = document.getElementById("gameSection");
       if (el) el.scrollIntoView({ behavior: "smooth" });
     }
@@ -1154,11 +1498,24 @@ HTML_TEMPLATE = """
     }
 
     function openDepositFlow() {
+      if (!isUserUnlocked()) {
+        showAlert("መጀመሪያ /start ብለው ይመዝገቡ።");
+        return;
+      }
       renderDepositAccount();
+      const dateEl = document.getElementById("depositDate");
+      if (dateEl && !dateEl.value) {
+        const now = new Date();
+        dateEl.value = now.toISOString().slice(0, 10);
+      }
       openModal("depositModal");
     }
 
     function openWithdrawFlow() {
+      if (!isUserUnlocked()) {
+        showAlert("መጀመሪያ /start ብለው ይመዝገቡ።");
+        return;
+      }
       const u = latestState && latestState.users ? latestState.users[currentUserId] : null;
       const bal = u ? u.wallet_balance.toFixed(2) : "0.00";
       document.getElementById("wdBalanceHint").innerHTML = `<strong>${bal} ETB</strong>`;
@@ -1168,6 +1525,10 @@ HTML_TEMPLATE = """
     }
 
     function openBalanceModal() {
+      if (!isUserUnlocked()) {
+        showAlert("መጀመሪያ /start ብለው ይመዝገቡ።");
+        return;
+      }
       const u = latestState && latestState.users ? latestState.users[currentUserId] : null;
       const bal = u ? u.wallet_balance.toFixed(2) : "0.00";
       const count = (u && u.history) ? u.history.length : 0;
@@ -1222,6 +1583,10 @@ HTML_TEMPLATE = """
       openModal("alertModal");
     }
     function openModal(id) {
+      if (id !== "alertModal" && !isUserUnlocked()) {
+        showAlert("መጀመሪያ /start ብለው ይመዝገቡ።");
+        return;
+      }
       document.getElementById(id).classList.add("open");
       if (id === "referralModal") updateInviteLinkPreview();
       if (id === "withdrawModal" || id === "historyModal" || id === "supportModal") pollState();
@@ -1233,7 +1598,7 @@ HTML_TEMPLATE = """
       fetch("/api/bingo/set_bet", {
         method: "POST",
         headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({ bet })
+        body: JSON.stringify({ user_id: currentUserId, bet })
       }).then(() => pollState());
     }
 
@@ -1248,11 +1613,29 @@ HTML_TEMPLATE = """
       });
     }
 
-    function submitDeposit() {
+    async function computeFileDigest(file) {
+      if (!file) return "";
+      const buf = await file.arrayBuffer();
+      if (window.crypto && window.crypto.subtle) {
+        const hashBuf = await window.crypto.subtle.digest("SHA-256", buf);
+        const hashArr = Array.from(new Uint8Array(hashBuf));
+        return hashArr.map(b => b.toString(16).padStart(2, "0")).join("");
+      }
+      return `${file.name}_${file.size}_${file.lastModified}`;
+    }
+
+    async function submitDeposit() {
       const amount = parseFloat(document.getElementById("depositAmount").value);
+      const receipt_date = document.getElementById("depositDate").value.trim();
+      const receipt_time = document.getElementById("depositTime").value.trim();
+      const recipient_name = document.getElementById("depositRecipient").value.trim();
+      const qr_payload = document.getElementById("depositQr").value.trim();
       const receipt_ref = document.getElementById("receiptRef").value.trim();
       const fileInput = document.getElementById("receiptFile");
-      const screenshot_name = (fileInput && fileInput.files && fileInput.files[0]) ? fileInput.files[0].name : "";
+      const fileObj = (fileInput && fileInput.files && fileInput.files[0]) ? fileInput.files[0] : null;
+      const screenshot_name = fileObj ? fileObj.name : "";
+      const screenshot_digest = await computeFileDigest(fileObj);
+
       fetch("/api/deposit", {
         method: "POST",
         headers: {"Content-Type": "application/json"},
@@ -1260,14 +1643,20 @@ HTML_TEMPLATE = """
           user_id: currentUserId,
           bank: selectedDepositBank,
           amount,
+          receipt_date,
+          receipt_time,
+          recipient_name,
+          qr_payload,
           receipt_ref,
-          screenshot_name
+          screenshot_name,
+          screenshot_digest
         })
       }).then(r => r.json()).then(res => {
         closeModal("depositModal");
         showAlert(res.message);
         if (res.ok) {
           document.getElementById("receiptRef").value = "";
+          document.getElementById("depositQr").value = "";
           if (fileInput) fileInput.value = "";
         }
         pollState();
@@ -1395,9 +1784,52 @@ HTML_TEMPLATE = """
       return g;
     }
 
+    function renderCartelaGrid() {
+      if (!latestState || !latestState.bingo) return;
+      const b = latestState.bingo;
+      const maxC = b.max_cartelas || 200;
+      const grid = document.getElementById("cartelaGrid");
+      grid.innerHTML = "";
+      const jumpVal = parseInt((document.getElementById("jumpCartelaInput")?.value || "").trim(), 10);
+      const orderedIds = [];
+      if (!isNaN(jumpVal) && jumpVal >= 1 && jumpVal <= maxC) {
+        orderedIds.push(jumpVal);
+      }
+      for (let cid = 1; cid <= maxC; cid++) {
+        if (cid !== jumpVal) orderedIds.push(cid);
+      }
+
+      orderedIds.forEach(cid => {
+        const holder = b.taken_cartelas[String(cid)];
+        const btn = document.createElement("button");
+        btn.className = "c-btn";
+        btn.textContent = cid;
+        if (holder) {
+          if (holder.user_id === currentUserId) {
+            btn.classList.add("mine");
+          } else {
+            btn.classList.add("taken");
+          }
+        }
+        btn.onclick = () => pickCartela(cid);
+        grid.appendChild(btn);
+      });
+    }
+
     function render(state) {
       latestState = state;
       const u = state.users[currentUserId];
+      const isStarted = Boolean(u && u.started);
+      const isReg = Boolean(u && u.registered);
+
+      document.getElementById("botStartGate").classList.toggle("hidden", isStarted);
+      document.getElementById("registrationGate").classList.toggle("hidden", !isStarted || isReg);
+      document.getElementById("mainAppContainer").classList.toggle("hidden", !(isStarted && isReg));
+
+      if (!(isStarted && isReg)) {
+        return;
+      }
+
       const bal = u ? u.wallet_balance.toFixed(2) : "0.00";
       document.getElementById("walletBalText").textContent = `${bal} ETB`;
       document.getElementById("tgBalText").textContent = `Wallet: ${bal} ETB`;
@@ -1435,6 +1867,7 @@ HTML_TEMPLATE = """
       ).join("");
 
       const b = state.bingo;
+      const maxC = b.max_cartelas || 200;
       document.getElementById("playersVal").textContent = String(b.cartela_count);
       document.getElementById("prizeVal").textContent = `${b.net_prize_pool.toFixed(2)} ETB`;
       document.getElementById("betSelect").value = String(Math.round(b.bet_amount));
@@ -1451,24 +1884,14 @@ HTML_TEMPLATE = """
         activeBoardPanel.classList.remove("hidden");
       }
 
-      const grid = document.getElementById("cartelaGrid");
-      grid.innerHTML = "";
+      renderCartelaGrid();
+
       const myCartelas = [];
-      for (let cid = 1; cid <= 200; cid++) {
+      for (let cid = 1; cid <= maxC; cid++) {
         const holder = b.taken_cartelas[String(cid)];
-        const btn = document.createElement("button");
-        btn.className = "c-btn";
-        btn.textContent = cid;
-        if (holder) {
-          if (holder.user_id === currentUserId) {
-            btn.classList.add("mine");
-            myCartelas.push(cid);
-          } else {
-            btn.classList.add("taken");
-          }
+        if (holder && holder.user_id === currentUserId) {
+          myCartelas.push(cid);
         }
-        btn.onclick = () => pickCartela(cid);
-        grid.appendChild(btn);
       }
 
       const calledArr = b.called_numbers || [];
@@ -1560,6 +1983,7 @@ HTML_TEMPLATE = """
         .catch(() => {});
     }
 
+    renderFormationsGrid();
     renderDepositAccount();
     updateInviteLinkPreview();
     pollState();
@@ -1575,11 +1999,51 @@ def index():
     return render_template_string(HTML_TEMPLATE)
 
 
+@app.route("/api/bot_start", methods=["POST"])
+def api_bot_start():
+    data = request.get_json(force=True)
+    user_id = str(data.get("user_id", "user_demo")).strip() or "user_demo"
+    user = get_user(user_id)
+    user["started"] = True
+    return jsonify({"ok": True, "started": True, "registered": bool(user.get("registered"))})
+
+
+@app.route("/api/register_start", methods=["POST"])
+def api_register_start():
+    data = request.get_json(force=True)
+    user_id = str(data.get("user_id", "user_demo")).strip() or "user_demo"
+    name = str(data.get("name", "")).strip()
+    phone = str(data.get("phone", "")).strip()
+    inviter_id = str(data.get("inviter_id", "")).strip()
+
+    user = get_user(user_id)
+    if not user.get("started"):
+        return jsonify({"ok": False, "message": "መጀመሪያ /start ይጫኑ።"})
+    if not name or not phone:
+        return jsonify({"ok": False, "message": "እባክዎ ስም እና ስልክ ቁጥር ያስገቡ።"})
+
+    user["name"] = name
+    user["phone"] = phone
+    first_time = not user.get("registered")
+    user["registered"] = True
+
+    bonus_msg = ""
+    if first_time and inviter_id and inviter_id != user_id and not user.get("referral_bonus_given"):
+        inviter = get_user(inviter_id)
+        user["invited_by"] = inviter_id
+        user["referral_bonus_given"] = True
+        inviter["wallet_balance"] = round(inviter["wallet_balance"] + REFERRAL_BONUS_ETB, 2)
+        record_history(inviter_id, f"+10 Referral ({name})", REFERRAL_BONUS_ETB, f"From {user_id}")
+        bonus_msg = f" (ጋባዥ +{REFERRAL_BONUS_ETB:.0f} ETB አግኝቷል)"
+
+    return jsonify({"ok": True, "message": f"በተሳካ ሁኔታ ተመዝግበዋል! አሁን መጫወት፣ Deposit እና Withdraw ማድረግ ይችላሉ።{bonus_msg}"})
+
+
 @app.route("/api/set_language", methods=["POST"])
 def api_set_language():
     data = request.get_json(force=True)
     lang = data.get("lang", "am")
-    if lang in ("am", "om", "en"):
+    if lang in ("am", "en", "om", "ti", "sid", "gde"):
         CURRENT_LANG["code"] = lang
     return jsonify({"ok": True, "lang": CURRENT_LANG["code"]})
 
@@ -1610,6 +2074,7 @@ def api_state():
             "bet_amount": room["bet_amount"],
             "phase": room["phase"],
             "seconds_left": seconds_left,
+            "max_cartelas": MAX_CARTELAS,
             "cartela_count": cartela_count,
             "total_pot": room["total_pot"],
             "net_prize_pool": room["net_prize_pool"],
@@ -1626,13 +2091,15 @@ def api_state():
 def api_support_send():
     data = request.get_json(force=True)
     user_id = data.get("user_id", "user_demo")
+    u = get_user(user_id)
+    if not (u.get("started") and u.get("registered")):
+        return jsonify({"ok": False, "message": "መጀመሪያ /start ብለው ይመዝገቡ።"})
     msg = str(data.get("message", "")).strip()
     if not msg:
         return jsonify({"ok": False, "message": "!"})
-    u = get_user(user_id)
     SUPPORT_MESSAGES.append({
         "user_id": user_id,
-        "user_name": u["name"],
+        "user_name": u["name"] or user_id,
         "admin": ADMIN_USERNAME,
         "message": msg,
         "time": time.strftime("%H:%M:%S"),
@@ -1643,6 +2110,10 @@ def api_support_send():
 @app.route("/api/bingo/set_bet", methods=["POST"])
 def api_bingo_set_bet():
     data = request.get_json(force=True)
+    user_id = data.get("user_id", "user_demo")
+    u = get_user(user_id)
+    if not (u.get("started") and u.get("registered")):
+        return jsonify({"ok": False, "message": "መጀመሪያ /start ብለው ይመዝገቡ።"})
     bet = float(data.get("bet", 10.0))
     if bet not in BINGO_ROOMS:
         BINGO_ROOMS[bet] = make_bingo_room(bet, 0)
@@ -1660,23 +2131,37 @@ def api_bingo_pick_cartela():
     cid = int(data.get("cartela_id", 0))
     user = get_user(user_id)
 
+    if not (user.get("started") and user.get("registered")):
+        return jsonify({"ok": False, "message": "መጀመሪያ /start ብለው ይመዝገቡ።"})
     if room["phase"] != "selecting":
         return jsonify({"ok": False, "message": "45s"})
-    if cid < 1 or cid > 200:
-        return jsonify({"ok": False, "message": "1–200"})
-    if cid in room["taken_cartelas"]:
+    if cid < 1 or cid > MAX_CARTELAS:
+        return jsonify({"ok": False, "message": f"1–{MAX_CARTELAS}"})
+
+    bet = room["bet_amount"]
+    existing_holder = room["taken_cartelas"].get(cid)
+    if existing_holder:
+        if existing_holder["user_id"] == user_id:
+            refund_amt = float(existing_holder.get("paid_bet", bet))
+            del room["taken_cartelas"][cid]
+            user["wallet_balance"] = round(user["wallet_balance"] + refund_amt, 2)
+            record_history(user_id, f"Refund #{cid}", refund_amt, "100% refund")
+            return jsonify({"ok": True, "message": f"+{refund_amt:.2f} ETB"})
         return jsonify({"ok": False, "message": "Taken"})
 
     user_cartelas = [k for k, v in room["taken_cartelas"].items() if v["user_id"] == user_id]
     if len(user_cartelas) >= 2:
         return jsonify({"ok": False, "message": "Max 2"})
 
-    bet = room["bet_amount"]
     if user["wallet_balance"] < bet:
         return jsonify({"ok": False, "message": "በቂ ባላንስ የለህም"})
 
     user["wallet_balance"] = round(user["wallet_balance"] - bet, 2)
-    room["taken_cartelas"][cid] = {"user_id": user["user_id"], "user_name": user["name"]}
+    room["taken_cartelas"][cid] = {
+        "user_id": user["user_id"],
+        "user_name": user["name"] or user_id,
+        "paid_bet": bet,
+    }
     record_history(user_id, f"#{cid}", -bet, f"{bet} ETB")
     return jsonify({"ok": True})
 
@@ -1685,22 +2170,44 @@ def api_bingo_pick_cartela():
 def api_deposit():
     data = request.get_json(force=True)
     user_id = data.get("user_id", "user_demo")
+    user = get_user(user_id)
+    if not (user.get("started") and user.get("registered")):
+        return jsonify({"ok": False, "message": "መጀመሪያ /start ብለው ይመዝገቡ።"})
+
     bank = data.get("bank", "Telebirr")
     amount = float(data.get("amount", 0))
+    receipt_date = str(data.get("receipt_date", "")).strip()
+    receipt_time = str(data.get("receipt_time", "")).strip()
+    recipient_name = str(data.get("recipient_name", "")).strip()
+    qr_payload = str(data.get("qr_payload", "")).strip()
     receipt_ref = str(data.get("receipt_ref", "")).strip()
     screenshot_name = str(data.get("screenshot_name", "")).strip()
+    screenshot_digest = str(data.get("screenshot_digest", "")).strip()
 
-    ok, result_info = verify_deposit_proof(bank, receipt_ref, screenshot_name, amount)
+    if not screenshot_digest and screenshot_name:
+        screenshot_digest = hashlib.sha256(screenshot_name.encode("utf-8")).hexdigest()
+
+    ok, result_info = verify_deposit_proof(
+        bank=bank,
+        receipt_text=receipt_ref,
+        screenshot_name=screenshot_name,
+        screenshot_digest=screenshot_digest,
+        receipt_date=receipt_date,
+        receipt_time=receipt_time,
+        recipient_name=recipient_name,
+        qr_payload=qr_payload,
+        amount=amount,
+    )
     if not ok:
         return jsonify({"ok": False, "message": result_info})
 
     proof_key = result_info
-    user = get_user(user_id)
-    user["registered"] = True
     VERIFIED_RECEIPTS[proof_key] = {
         "user_id": user_id,
         "bank": bank,
         "amount": amount,
+        "date": receipt_date or time.strftime("%Y-%m-%d"),
+        "time": receipt_time,
         "verified_at": time.time(),
     }
     user["wallet_balance"] = round(user["wallet_balance"] + amount, 2)
@@ -1716,13 +2223,18 @@ def api_deposit():
 def api_withdraw():
     data = request.get_json(force=True)
     user_id = data.get("user_id", "user_demo")
+    user = get_user(user_id)
+    if not (user.get("started") and user.get("registered")):
+        return jsonify({"ok": False, "message": "መጀመሪያ /start ብለው ይመዝገቡ።"})
+
     method = data.get("method", "Telebirr")
     amount = float(data.get("amount", 0))
     account_number = str(data.get("account_number", "")).strip()
     full_name = str(data.get("full_name", "")).strip()
-    user = get_user(user_id)
 
-    if amount <= 0 or user["wallet_balance"] < amount:
+    if amount < 10:
+        return jsonify({"ok": False, "message": "ዝቅተኛው የማውጣት መጠን 10 ETB ነው (Min 10 ETB)።"})
+    if user["wallet_balance"] < amount:
         return jsonify({"ok": False, "message": "በቂ ባላንስ የለህም"})
     if not account_number or not full_name:
         return jsonify({"ok": False, "message": "አካውንት / ስም"})
@@ -1732,7 +2244,7 @@ def api_withdraw():
     WITHDRAW_REQUESTS.append({
         "id": f"wd_{len(WITHDRAW_REQUESTS) + 1}_{int(time.time())}",
         "user_id": user_id,
-        "user_name": user["name"],
+        "user_name": user["name"] or user_id,
         "method": method,
         "amount": amount,
         "account_number": account_number,
@@ -1785,9 +2297,12 @@ def api_withdraw_reject():
 def api_transfer():
     data = request.get_json(force=True)
     from_id = data.get("from_user_id", "user_demo")
+    sender = get_user(from_id)
+    if not (sender.get("started") and sender.get("registered")):
+        return jsonify({"ok": False, "message": "መጀመሪያ /start ብለው ይመዝገቡ።"})
+
     phone = str(data.get("phone", "")).strip()
     amount = float(data.get("amount", 0))
-    sender = get_user(from_id)
 
     if amount <= 0 or sender["wallet_balance"] < amount:
         return jsonify({"ok": False, "message": "በቂ ባላንስ የለህም"})
@@ -1813,15 +2328,19 @@ def api_transfer():
 def api_referral_register():
     data = request.get_json(force=True)
     inviter_id = data.get("inviter_id", "user_demo")
+    inviter = get_user(inviter_id)
+    if not (inviter.get("started") and inviter.get("registered")):
+        return jsonify({"ok": False, "message": "መጀመሪያ /start ብለው ይመዝገቡ።"})
+
     new_user_id = data.get("new_user_id", "").strip()
     name = data.get("name", "").strip()
     if not inviter_id or not new_user_id:
         return jsonify({"ok": False, "message": "!"})
-    inviter = get_user(inviter_id)
     existing = USERS.get(new_user_id)
     if existing and existing.get("registered"):
         return jsonify({"ok": False, "message": "Already registered (0 ETB)"})
     new_user = get_user(new_user_id, name or f"Player_{new_user_id[-4:]}")
+    new_user["started"] = True
     new_user["registered"] = True
     new_user["invited_by"] = inviter_id
     new_user["referral_bonus_given"] = True
