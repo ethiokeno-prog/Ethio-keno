@@ -2,7 +2,9 @@ import hashlib
 import math
 import os
 import random
+import threading
 import time
+import urllib.parse
 from typing import Dict, List, Optional, Tuple
 from flask import Flask, jsonify, render_template_string, request
 
@@ -333,7 +335,6 @@ def sync_all_rooms_to_clock() -> int:
         if room.get("round_index") != round_index:
             reset_room_for_round(room, round_index)
 
-        # Ensure draw sequence for this stake reflects its stake value and chosen cartelas
         cartela_sig = tuple(sorted(int(k) for k in room.get("taken_cartelas", {}).keys()))
         if room.get("draw_sig") != cartela_sig and not room.get("called_numbers"):
             seed_val = int(round(stake_amt * 1000)) + round_index * 100003 + sum(c * 131 for c in cartela_sig) + len(cartela_sig) * 7919
@@ -473,6 +474,7 @@ HTML_TEMPLATE = """
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Bingo Bot</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
   <style>
     :root {
       --bg: #d9e6dc;
@@ -495,30 +497,6 @@ HTML_TEMPLATE = """
       color: var(--ink);
       min-height: 100vh;
     }
-    .shell {
-      max-width: 460px;
-      margin: 0 auto;
-      background: var(--chat-bg);
-      min-height: 100vh;
-      display: flex;
-      flex-direction: column;
-      border-left: 1px solid var(--border);
-      border-right: 1px solid var(--border);
-    }
-
-    /* Telegram Top Header */
-    .top-bar {
-      background: var(--white);
-      border-bottom: 1px solid var(--border);
-      padding: 10px 12px;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      position: sticky;
-      top: 0;
-      z-index: 30;
-    }
-    .brand-title { font-weight: 900; font-size: 16px; color: var(--ink); }
     .top-sel {
       background: var(--soft);
       color: var(--ink);
@@ -528,57 +506,6 @@ HTML_TEMPLATE = """
       font-size: 12px;
       font-weight: 800;
     }
-
-    /* Chat Area */
-    .chat-area {
-      flex: 1;
-      padding: 12px;
-      overflow-y: auto;
-    }
-    .tg-bubble {
-      background: var(--white);
-      border-radius: 12px;
-      padding: 12px;
-      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
-      margin-bottom: 10px;
-      font-size: 13px;
-      line-height: 1.5;
-    }
-    .start-link-btn {
-      display: inline-block;
-      background: var(--blue);
-      color: #ffffff;
-      border: none;
-      border-radius: 8px;
-      padding: 7px 14px;
-      font-size: 13px;
-      font-weight: 800;
-      cursor: pointer;
-    }
-    .contact-sheet {
-      background: var(--white);
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      padding: 12px;
-      margin-top: 8px;
-    }
-    .contact-share-btn {
-      width: 100%;
-      background: var(--blue);
-      color: #ffffff;
-      border: none;
-      border-radius: 10px;
-      padding: 11px 12px;
-      font-size: 13px;
-      font-weight: 900;
-      cursor: pointer;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      gap: 6px;
-    }
-
-    /* 4 Live Stat Cards */
     .stats-grid {
       display: grid;
       grid-template-columns: repeat(4, 1fr);
@@ -605,8 +532,6 @@ HTML_TEMPLATE = """
       font-weight: 900;
       padding: 2px;
     }
-
-    /* Cartela Grid (1-200) */
     .card-box {
       background: var(--white);
       border: 1px solid var(--border);
@@ -630,15 +555,6 @@ HTML_TEMPLATE = """
       border: 1px solid var(--border);
       border-radius: 7px;
       padding: 3px 6px;
-      font-size: 11px;
-      font-weight: 800;
-    }
-    .pill-tag {
-      background: var(--soft);
-      border: 1px solid var(--border);
-      color: var(--ink);
-      border-radius: 7px;
-      padding: 2px 7px;
       font-size: 11px;
       font-weight: 800;
     }
@@ -672,8 +588,6 @@ HTML_TEMPLATE = """
       text-decoration: line-through;
       cursor: not-allowed;
     }
-
-    /* Side-by-side 1..75 Ordered Grid + Compact 5x5 Cartela Board */
     .sec-title {
       font-size: 14px;
       font-weight: 900;
@@ -732,7 +646,6 @@ HTML_TEMPLATE = """
       border-color: #14532d;
       color: #ffffff;
     }
-
     .board-label {
       font-size: 12px;
       font-weight: 900;
@@ -777,8 +690,6 @@ HTML_TEMPLATE = """
       border-color: #92400e;
       color: #ffffff;
     }
-
-    /* Winning Formations Section below the board */
     .formations-box {
       background: var(--white);
       border: 1px solid var(--border);
@@ -818,7 +729,6 @@ HTML_TEMPLATE = """
     .mini-dot.on {
       background: var(--green);
     }
-
     .call-banner {
       display: flex;
       align-items: center;
@@ -849,30 +759,13 @@ HTML_TEMPLATE = """
       border-color: var(--green);
       color: var(--green-dark);
     }
-
-    /* Winner Card */
-    .win-box {
-      margin-top: 10px;
-    }
+    .win-box { margin-top: 10px; }
     .win-card-item {
       background: #ffffff;
       border: 2px solid #16a34a;
       border-radius: 12px;
       padding: 10px;
       margin-bottom: 8px;
-    }
-
-    .play-now-bubble-btn {
-      width: 100%;
-      background: #4e9a51;
-      color: #ffffff;
-      border: none;
-      border-radius: 10px;
-      padding: 10px 12px;
-      font-size: 13px;
-      font-weight: 900;
-      cursor: pointer;
-      margin-top: 8px;
     }
     .back-lobby-bar {
       display: flex;
@@ -884,55 +777,6 @@ HTML_TEMPLATE = """
       padding: 7px 10px;
       margin-bottom: 8px;
     }
-
-    /* Bottom Telegram Menu Keyboard (Shown ONLY after registration, on outer chat view) */
-    .bottom-menu-wrap {
-      background: var(--soft);
-      border-top: 1px solid var(--border);
-      padding: 8px;
-      position: sticky;
-      bottom: 0;
-      z-index: 25;
-    }
-    .menu-two-col {
-      display: grid;
-      grid-template-columns: 1fr 1fr;
-      gap: 6px;
-    }
-    .menu-full-btn {
-      width: 100%;
-      margin-top: 6px;
-      background: var(--white);
-      color: var(--ink);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 9px 10px;
-      font-size: 12px;
-      font-weight: 800;
-      cursor: pointer;
-      text-align: center;
-      box-shadow: 0 1px 1px rgba(15, 23, 42, 0.05);
-    }
-    .m-btn {
-      background: var(--white);
-      color: var(--ink);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 9px 8px;
-      font-size: 12px;
-      font-weight: 800;
-      cursor: pointer;
-      text-align: center;
-      box-shadow: 0 1px 1px rgba(15, 23, 42, 0.05);
-    }
-    .m-btn.play-primary {
-      background: var(--white);
-      color: var(--ink);
-      border-color: var(--border);
-      font-weight: 900;
-    }
-
-    /* Modals */
     .modal-bg {
       position: fixed;
       inset: 0;
@@ -955,16 +799,6 @@ HTML_TEMPLATE = """
       max-height: 88vh;
       overflow-y: auto;
     }
-    .modal-box input, .modal-box select, .modal-box textarea {
-      width: 100%;
-      background: var(--soft);
-      color: var(--ink);
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 8px 10px;
-      margin: 6px 0 10px 0;
-      font-size: 13px;
-    }
     .b-btn {
       background: var(--soft);
       color: var(--ink);
@@ -980,69 +814,15 @@ HTML_TEMPLATE = """
       color: #ffffff;
       border: none;
     }
-    .b-btn.danger {
-      background: var(--red);
-      color: #ffffff;
-      border: none;
-    }
-    .b-btn.gold {
-      background: var(--gold);
-      color: #ffffff;
-      border: none;
-    }
-    .info-card {
-      background: var(--soft);
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 8px 10px;
-      font-size: 12px;
-      line-height: 1.5;
-      margin-bottom: 8px;
-    }
-    .copy-row {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-      background: var(--white);
-      border: 1px solid var(--border);
-      border-radius: 7px;
-      padding: 6px 8px;
-      margin-top: 6px;
-      font-size: 12px;
-    }
-    .choice-row {
-      display: grid;
-      grid-template-columns: 1fr 1fr;
-      gap: 8px;
-      margin: 8px 0 10px 0;
-    }
-    .choice-btn {
-      background: var(--soft);
-      color: var(--ink);
-      border: 1.5px solid var(--border);
-      border-radius: 9px;
-      padding: 9px 6px;
-      font-size: 12px;
-      font-weight: 900;
-      cursor: pointer;
-    }
-    .choice-btn.active {
-      background: var(--green);
-      color: #ffffff;
-      border-color: var(--green-dark);
-    }
     .hidden { display: none !important; }
   </style>
 </head>
 <body>
-
-
-  <!-- Direct Mini App Game View -->
   <div id="gameSection" class="modal-bg open" style="position:relative; inset:auto; background:transparent; padding:8px; display:flex;">
     <div class="modal-box" style="max-width:440px; width:100%; max-height:none; background:var(--chat-bg);">
       <div class="back-lobby-bar">
         <span id="liveBingoTitle" style="font-size:12px; font-weight:900;">🎮 ቀጥታ ቢንጎ</span>
+        <span id="walletBadge" style="font-size:11px; font-weight:900; color:var(--green-dark);">0.00 ETB</span>
         <select id="gameLangSelect" class="top-sel" onchange="onGameLangChange()">
           <option value="am">አማርኛ</option>
           <option value="en">English</option>
@@ -1075,7 +855,6 @@ HTML_TEMPLATE = """
         </div>
       </div>
 
-      <!-- Cartela Grid (1-200) during 45s countdown -->
       <div id="selectPanel" class="card-box">
         <div class="card-hdr">
           <span id="lblCartela">Cartela (1–200)</span>
@@ -1084,7 +863,6 @@ HTML_TEMPLATE = """
         <div id="cartelaGrid" class="cartela-grid"></div>
       </div>
 
-      <!-- After 45s countdown: 1..75 ordered number grid beside 5x5 cartela boards -->
       <div id="activeBoardPanel" class="hidden">
         <div class="call-banner">
           <div>
@@ -1107,12 +885,10 @@ HTML_TEMPLATE = """
         </div>
       </div>
 
-      <!-- Winner Card -->
       <div id="winnerPanel" class="win-box hidden">
         <div id="winnerDetails"></div>
       </div>
 
-      <!-- Winning Formations / Patterns Section below the board -->
       <div class="formations-box">
         <div id="formationsHeading" class="sec-title" style="margin:0;">የማሸነፊያ አወቃቀሮች (Winning Formations)</div>
         <div id="formationsGrid" class="formations-grid"></div>
@@ -1120,7 +896,6 @@ HTML_TEMPLATE = """
     </div>
   </div>
 
-  <!-- Modals -->
   <div id="alertModal" class="modal-bg">
     <div class="modal-box" style="text-align:center;">
       <div id="alertMsg" style="font-size:13px; font-weight:800; line-height:1.5; margin-bottom:12px;"></div>
@@ -1128,175 +903,19 @@ HTML_TEMPLATE = """
     </div>
   </div>
 
-  <!-- Deposit Modal -->
-  <div id="depositModal" class="modal-bg">
-    <div class="modal-box">
-      <div style="font-weight:900; font-size:14px; margin-bottom:6px;" id="depTitle">💳 Deposit (Min 10 ETB)</div>
-      <div class="choice-row">
-        <button type="button" id="choiceTelebirr" class="choice-btn active" onclick="selectDepositBank('Telebirr')">Telebirr</button>
-        <button type="button" id="choiceCBE" class="choice-btn" onclick="selectDepositBank('CBE')">CBE</button>
-      </div>
-      <div id="depositAccountBox" class="info-card"></div>
-      <input type="number" id="depositAmount" value="50" min="10" placeholder="Amount (Min 10 ETB)" />
-      <input type="date" id="depositDate" />
-      <input type="text" id="depositTime" placeholder="Time (e.g. 12:45)" />
-      <input type="text" id="depositRecipient" placeholder="Recipient Name (ተቀባይ ስም)" />
-      <input type="text" id="depositQr" placeholder="QR Scan Data / Payload (QR ኮድ መረጃ)" />
-      <input type="file" id="receiptFile" accept="image/*" />
-      <input type="text" id="receiptRef" placeholder="Receipt Link / Transaction ID" />
-      <div style="display:flex; gap:8px; justify-content:flex-end;">
-        <button class="b-btn" onclick="closeModal('depositModal')">Close</button>
-        <button class="b-btn primary" id="depSubmitBtn" onclick="submitDeposit()">Verify</button>
-      </div>
-    </div>
-  </div>
-
-  <!-- Withdraw Modal -->
-  <div id="withdrawModal" class="modal-bg">
-    <div class="modal-box">
-      <div style="font-weight:900; font-size:14px; margin-bottom:6px;" id="wdTitle">💸 Withdraw (Min 10 ETB)</div>
-      <div id="wdBalanceHint" class="info-card"></div>
-      <div class="choice-row">
-        <button type="button" id="wdChoiceTelebirr" class="choice-btn active" onclick="selectWithdrawBank('Telebirr')">Telebirr</button>
-        <button type="button" id="wdChoiceCBE" class="choice-btn" onclick="selectWithdrawBank('CBE')">CBE</button>
-      </div>
-      <input type="number" id="withdrawAmount" value="20" min="10" placeholder="Amount (Min 10 ETB)" />
-      <input type="text" id="withdrawAccount" placeholder="09... / Account" />
-      <input type="text" id="withdrawFullName" placeholder="Full Name" />
-      <div style="display:flex; gap:8px; justify-content:flex-end; margin-bottom:10px;">
-        <button class="b-btn" onclick="closeModal('withdrawModal')">Close</button>
-        <button class="b-btn gold" id="wdSubmitBtn" onclick="submitWithdraw()">Confirm</button>
-      </div>
-      <div id="withdrawAdminList"></div>
-    </div>
-  </div>
-
-  <div id="balanceModal" class="modal-bg">
-    <div class="modal-box">
-      <div style="font-weight:900; font-size:14px; margin-bottom:8px;">💰 Balance</div>
-      <div id="balanceDetailCard" class="info-card"></div>
-      <div style="display:flex; justify-content:flex-end;">
-        <button class="b-btn primary" onclick="closeModal('balanceModal')">OK</button>
-      </div>
-    </div>
-  </div>
-
-  <div id="transferModal" class="modal-bg">
-    <div class="modal-box">
-      <div style="font-weight:900; font-size:14px; margin-bottom:8px;">⇄ Transfer</div>
-      <input type="text" id="transferPhone" placeholder="ID / 09... / @username" />
-      <input type="number" id="transferAmount" value="10" min="1" placeholder="Amount (ETB)" />
-      <div style="display:flex; gap:8px; justify-content:flex-end;">
-        <button class="b-btn" onclick="closeModal('transferModal')">Close</button>
-        <button class="b-btn primary" onclick="submitTransfer()">Send</button>
-      </div>
-    </div>
-  </div>
-
-  <div id="historyModal" class="modal-bg">
-    <div class="modal-box">
-      <div style="font-weight:900; font-size:14px; margin-bottom:8px;">📜 History</div>
-      <div id="historyList" style="font-size:12px;"></div>
-      <div style="display:flex; justify-content:flex-end; margin-top:10px;">
-        <button class="b-btn" onclick="closeModal('historyModal')">Close</button>
-      </div>
-    </div>
-  </div>
-
-  <div id="referralModal" class="modal-bg">
-    <div class="modal-box">
-      <div style="font-weight:900; font-size:14px; margin-bottom:8px;">👥 Invite (+10 ETB)</div>
-      <div class="info-card">
-        <div>Bot: <strong>@ethio_bingo_play_26_bot</strong></div>
-        <div class="copy-row">
-          <span id="inviteLinkText" style="word-break:break-all;"></span>
-          <button type="button" class="b-btn" style="padding:4px 8px;" onclick="copyInviteLink()">Copy</button>
-        </div>
-      </div>
-      <input type="text" id="newInviteId" placeholder="New User ID" />
-      <input type="text" id="newInviteName" placeholder="Full Name" />
-      <div style="display:flex; gap:8px; justify-content:flex-end;">
-        <button class="b-btn" onclick="closeModal('referralModal')">Close</button>
-        <button class="b-btn primary" onclick="submitReferral()">Register</button>
-      </div>
-    </div>
-  </div>
-
-  <!-- Full Gameplay & Payout Guide Rules Modal (1-200 Cartelas, 45 Seconds) -->
-  <div id="rulesModal" class="modal-bg">
-    <div class="modal-box">
-      <div style="font-weight:900; font-size:14px; margin-bottom:8px;">🆘 Ethio-bingo — Full Gameplay & Payout Guide</div>
-      <div class="info-card">
-        <div><strong>1️⃣ Getting Started (/start)</strong></div>
-        <div>• Open the bot and tap /start.</div>
-        <div>• Pick any of 6 languages (Amharic, English, Afaan Oromoo, Tigrigna, Sidaamu Afoo, Gedeuffa).</div>
-        <div>• Tap Share Contact once to register directly from your Telegram account (+10 ETB once on first registration).</div>
-        <hr style="border:none; border-top:1px solid #cbd5e1; margin:6px 0;" />
-        <div><strong>2️⃣ Fast Deposit (Min 10 ETB)</strong></div>
-        <div>• Tap 💳 Deposit and choose Telebirr or CBE.</div>
-        <div>• Transfer funds, enter the exact amount, and paste the official receipt link (or full SMS containing the link — plain text only is not accepted).</div>
-        <div>• Both Transaction ID and official link are verified live (if the bank server is slow, it routes safely to Pending Admin review).</div>
-        <hr style="border:none; border-top:1px solid #cbd5e1; margin:6px 0;" />
-        <div><strong>3️⃣ Joining a Round & Cartelas (45 Seconds)</strong></div>
-        <div>• Tap 🎮 Play Bingo to launch the live game.</div>
-        <div>• Select your stake (10, 20, 30, 50, or 100 ETB).</div>
-        <div>• Within 45 sec, pick 1 or up to 2 Cartelas (1–200) — typing a number jumps it to the top.</div>
-        <div>• Tap a selected cartela again before the timer ends for an instant 100% refund!</div>
-        <hr style="border:none; border-top:1px solid #cbd5e1; margin:6px 0;" />
-        <div><strong>4️⃣ Live B-I-N-G-O & 6 Winning Patterns</strong></div>
-        <div>• Balls 1–75 are drawn every 2 sec; center ⭐ FREE is pre-marked (play Auto or Manual).</div>
-        <div>• First card to complete any of these 6 patterns wins:</div>
-        <div>1. Horizontal Row • 2. Vertical Column • 3. Diagonal from Top-Right • 4. Four Corners • 5. Center Cross (+) • 6. Diagonal from Top-Left</div>
-        <hr style="border:none; border-top:1px solid #cbd5e1; margin:6px 0;" />
-        <div><strong>5️⃣ Fair Payouts & Commission</strong></div>
-        <div>• Above 10 Cartelas (&gt;10): 80% Winner Prize (Derash) / 20% Service Fee.</div>
-        <div>• 10 or Fewer Cartelas (≤10): Flat fee per cartela: 10 ETB → 2 ETB, 20 ETB → 2 ETB, 30 ETB → 3 ETB, 50 ETB → 4 ETB, 100 ETB → 6 ETB.</div>
-        <div>• Split Win: Multiple simultaneous winners share the prize; if all 75 balls finish with no winner, 100% is refunded.</div>
-        <hr style="border:none; border-top:1px solid #cbd5e1; margin:6px 0;" />
-        <div><strong>8️⃣ Withdraw, Transfer & Referral</strong></div>
-        <div>• 💸 Withdraw: From 10 ETB to Telebirr (09...), CBE Birr (09...), or CBE (100...).</div>
-        <div>• 🔁 Transfer: Send balance to players via Telegram ID, phone, or @username.</div>
-        <div>• 👥 Invite Friends: Earn a +10 ETB bonus when your friend joins via your link!</div>
-        <div style="margin-top:6px;">👤 24/7 Support: <strong>@ethio_keno_play_26</strong></div>
-      </div>
-      <div style="display:flex; justify-content:flex-end;">
-        <button class="b-btn primary" onclick="closeModal('rulesModal')">OK</button>
-      </div>
-    </div>
-  </div>
-
-  <div id="supportModal" class="modal-bg">
-    <div class="modal-box">
-      <div style="font-weight:900; font-size:14px; margin-bottom:8px;">📩 @ethio_keno_play_26</div>
-      <div class="info-card">
-        <div>Support Account: <strong>@ethio_keno_play_26</strong></div>
-        <div style="margin-top:6px;">
-          <a href="https://t.me/ethio_keno_play_26" target="_blank" rel="noopener noreferrer" style="display:inline-block; background:#1d4ed8; color:#fff; text-decoration:none; padding:6px 10px; border-radius:7px; font-weight:800; font-size:12px;">Open Telegram Support (@ethio_keno_play_26)</a>
-        </div>
-      </div>
-      <textarea id="supportInput" rows="3" placeholder="Write to @ethio_keno_play_26..."></textarea>
-      <div style="display:flex; gap:8px; justify-content:flex-end; margin-bottom:10px;">
-        <button class="b-btn" onclick="closeModal('supportModal')">Close</button>
-        <button class="b-btn primary" onclick="submitSupport()">Send</button>
-      </div>
-      <div id="supportList" style="font-size:11px;"></div>
-    </div>
-  </div>
-
   <script>
-    const currentUserId = "user_demo";
+    const tgWebApp = (window.Telegram && window.Telegram.WebApp) ? window.Telegram.WebApp : null;
+    if (tgWebApp) {
+      try { tgWebApp.ready(); tgWebApp.expand(); } catch (e) {}
+    }
+    const tgInitUser = (tgWebApp && tgWebApp.initDataUnsafe && tgWebApp.initDataUnsafe.user) ? tgWebApp.initDataUnsafe.user : null;
+    const urlUid = new URLSearchParams(window.location.search).get("uid");
+    const currentUserId = tgInitUser ? String(tgInitUser.id) : (urlUid || "user_demo");
+
     let currentLang = "am";
-    let selectedDepositBank = "Telebirr";
-    let selectedWithdrawBank = "Telebirr";
     let latestState = null;
     let voiceEnabled = true;
     let lastSpokenCall = "";
-    let gameVisible = false;
-
-    const ACCOUNTS = {
-      Telebirr: { title: "Telebirr", num: "0944123180", owner: "Enyachew" },
-      CBE: { title: "CBE", num: "1000682528641", owner: "Enyachew Amerga" }
-    };
 
     const WINNING_FORMATIONS = [
       { name: "Horizontal Row", cells: new Set(["2,0", "2,1", "2,2", "2,3", "2,4"]) },
@@ -1309,90 +928,30 @@ HTML_TEMPLATE = """
 
     const I18N = {
       am: {
-        title: "ቢንጎ", playStart: "🎮 Play Bingo (Start)",
-        balance: "💰 Balance", deposit: "💳 Deposit", withdraw: "💸 Withdraw",
-        transfer: "⇄ Transfer", history: "📜 History", invite: "👥 Invite",
-        langBtn: "🌐 Language", helpRules: "🆘 Help & Rules",
         players: "ተጫዋቾች", prize: "ሽልማት", bet: "መደብ", timer: "ሰዓት",
         cartela: "ካርቴላ (1–200)", boardTitle: "የካርቴላ ቦርድ",
         currentCall: "የአሁኑ ጥሪ", liveBingo: "🎮 ቀጥታ ቢንጎ",
-        formationsTitle: "የማሸነፊያ አወቃቀሮች (Winning Formations)",
-        welcomeMsg: "ተመዝግበዋል (+10 ETB)። ከታች ካሉት በተኖች ይጠቀሙ ወይም ጨዋታውን ይጀምሩ።"
+        formationsTitle: "የማሸነፊያ አወቃቀሮች (Winning Formations)"
       },
       en: {
-        title: "Bingo", playStart: "🎮 Play Bingo (Start)",
-        balance: "💰 Balance", deposit: "💳 Deposit", withdraw: "💸 Withdraw",
-        transfer: "⇄ Transfer", history: "📜 History", invite: "👥 Invite",
-        langBtn: "🌐 Language", helpRules: "🆘 Help & Rules",
         players: "Players", prize: "Prize", bet: "Stake", timer: "Timer",
         cartela: "Cartela (1–200)", boardTitle: "Cartela Board",
         currentCall: "CURRENT CALL", liveBingo: "🎮 Live Bingo",
-        formationsTitle: "Winning Formations",
-        welcomeMsg: "Registered (+10 ETB). Use the menu buttons below or start the game."
+        formationsTitle: "Winning Formations"
       },
       ti: {
-        title: "ቢንጎ", playStart: "🎮 Play Bingo (Start)",
-        balance: "💰 Balance", deposit: "💳 Deposit", withdraw: "💸 Withdraw",
-        transfer: "⇄ Transfer", history: "📜 History", invite: "👥 Invite",
-        langBtn: "🌐 Language", helpRules: "🆘 Help & Rules",
         players: "ተጻወትቲ", prize: "ሽልማት", bet: "መደብ", timer: "ሰዓት",
         cartela: "ካርቴላ (1–200)", boardTitle: "ቦርድ ካርቴላ",
         currentCall: "ሕጂ ዝተጸውዐ", liveBingo: "🎮 ቀጥታ ቢንጎ",
-        formationsTitle: "ናይ ምዕዋት ቅርጽታት (Winning Formations)",
-        welcomeMsg: "ተመዝጊብኩም (+10 ETB)። ካብ ታሕቲ ዘለዉ መተሓላለፊ ተጠቀሙ ወይ ጸወታ ጀምሩ።"
+        formationsTitle: "ናይ ምዕዋት ቅርጽታት (Winning Formations)"
       },
       om: {
-        title: "Biingoo", playStart: "🎮 Play Bingo (Start)",
-        balance: "💰 Balance", deposit: "💳 Deposit", withdraw: "💸 Withdraw",
-        transfer: "⇄ Transfer", history: "📜 History", invite: "👥 Invite",
-        langBtn: "🌐 Language", helpRules: "🆘 Help & Rules",
         players: "Taphattoota", prize: "Badhaasa", bet: "Qooda", timer: "Yeroo",
         cartela: "Kaartelaa (1–200)", boardTitle: "Gabatee Kaartelaa",
         currentCall: "WAAMICHA AMMAA", liveBingo: "🎮 Biingoo Kallattii",
-        formationsTitle: "Kallattii Injifannoo (Winning Formations)",
-        welcomeMsg: "Galmooftaniittu (+10 ETB). Tapha jalqabuuf ykn menuu gadii fayyadamaa."
+        formationsTitle: "Kallattii Injifannoo (Winning Formations)"
       }
     };
-
-    function isUserUnlocked() {
-      const u = latestState && latestState.users ? latestState.users[currentUserId] : null;
-      return Boolean(u && u.started && u.registered);
-    }
-
-    function tapBotStart() {
-      fetch("/api/bot_start", {
-        method: "POST",
-        headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({ user_id: currentUserId })
-      }).then(r => r.json()).then(() => {
-        pollState();
-      });
-    }
-
-    function registerWithTelegramContact() {
-      const tgUser = (window.Telegram && window.Telegram.WebApp && window.Telegram.WebApp.initDataUnsafe && window.Telegram.WebApp.initDataUnsafe.user) ? window.Telegram.WebApp.initDataUnsafe.user : null;
-      const name = tgUser ? ([tgUser.first_name, tgUser.last_name].filter(Boolean).join(" ") || tgUser.username || "Telegram User") : "Enyachew Amerga";
-      const phone = (tgUser && tgUser.phone_number) ? tgUser.phone_number : "0944123180";
-      fetch("/api/register_contact", {
-        method: "POST",
-        headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({ user_id: currentUserId, name, phone })
-      }).then(r => r.json()).then(res => {
-        if (res.message) showAlert(res.message);
-        pollState();
-      });
-    }
-
-    function openGameView() {
-      if (!isUserUnlocked()) return;
-      gameVisible = true;
-      if (latestState) render(latestState);
-    }
-
-    function backToOuterMenu() {
-      gameVisible = false;
-      if (latestState) render(latestState);
-    }
 
     function renderFormationsGrid() {
       const wrap = document.getElementById("formationsGrid");
@@ -1454,91 +1013,6 @@ HTML_TEMPLATE = """
       }
     }
 
-    function cycleLanguage() {
-      const order = ["am", "en", "ti", "om"];
-      const idx = order.indexOf(currentLang);
-      const next = order[(idx + 1) % order.length];
-      fetch("/api/set_language", {
-        method: "POST",
-        headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({ lang: next })
-      }).then(() => applyLang(next));
-    }
-
-    function updateInviteLinkPreview() {
-      document.getElementById("inviteLinkText").textContent =
-        `https://t.me/ethio_bingo_play_26_bot?start=inv_${currentUserId}`;
-    }
-
-    function copyInviteLink() {
-      const txt = document.getElementById("inviteLinkText").textContent;
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(txt).catch(() => {});
-      }
-      showAlert(txt);
-    }
-
-    function renderDepositAccount() {
-      const a = ACCOUNTS[selectedDepositBank] || ACCOUNTS.Telebirr;
-      document.getElementById("choiceTelebirr").classList.toggle("active", selectedDepositBank === "Telebirr");
-      document.getElementById("choiceCBE").classList.toggle("active", selectedDepositBank === "CBE");
-      document.getElementById("depositAccountBox").innerHTML = `
-        <div><strong>${a.title}</strong> • <strong>${a.num}</strong> • <strong>${a.owner}</strong></div>
-      `;
-    }
-
-    function selectDepositBank(bank) {
-      selectedDepositBank = bank;
-      renderDepositAccount();
-    }
-
-    function selectWithdrawBank(bank) {
-      selectedWithdrawBank = bank;
-      document.getElementById("wdChoiceTelebirr").classList.toggle("active", bank === "Telebirr");
-      document.getElementById("wdChoiceCBE").classList.toggle("active", bank === "CBE");
-      document.getElementById("withdrawAccount").placeholder =
-        bank === "Telebirr" ? "09..." : "CBE Account";
-    }
-
-    function openDepositFlow() {
-      if (!isUserUnlocked()) return;
-      renderDepositAccount();
-      const dateEl = document.getElementById("depositDate");
-      if (dateEl && !dateEl.value) {
-        const now = new Date();
-        dateEl.value = now.toISOString().slice(0, 10);
-      }
-      openModal("depositModal");
-    }
-
-    function openWithdrawFlow() {
-      if (!isUserUnlocked()) return;
-      const u = latestState && latestState.users ? latestState.users[currentUserId] : null;
-      const bal = u ? u.wallet_balance.toFixed(2) : "0.00";
-      document.getElementById("wdBalanceHint").innerHTML = `<strong>${bal} ETB</strong>`;
-      selectWithdrawBank(selectedWithdrawBank);
-      openModal("withdrawModal");
-      pollState();
-    }
-
-    function openBalanceModal() {
-      if (!isUserUnlocked()) return;
-      const u = latestState && latestState.users ? latestState.users[currentUserId] : null;
-      const bal = u ? u.wallet_balance.toFixed(2) : "0.00";
-      const count = (u && u.history) ? u.history.length : 0;
-      document.getElementById("balanceDetailCard").innerHTML =
-        `<div style="font-size:15px;"><strong>${bal} ETB</strong></div>
-         <div style="font-size:11px; color:var(--muted); margin-top:4px;">Transactions: ${count}</div>`;
-      openModal("balanceModal");
-    }
-
-    function copyText(txt) {
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(txt).catch(() => {});
-      }
-      showAlert(txt);
-    }
-
     function applyLang(lang) {
       currentLang = lang || "am";
       const t = I18N[currentLang] || I18N.am;
@@ -1546,11 +1020,8 @@ HTML_TEMPLATE = """
         const el = document.getElementById(id);
         if (el && val !== undefined) el.textContent = val;
       };
-      const lSel = document.getElementById("langSelect");
-      if (lSel) lSel.value = currentLang;
       const gSel = document.getElementById("gameLangSelect");
       if (gSel) gSel.value = currentLang;
-      setText("appTitle", t.title);
       setText("lblPlayers", t.players);
       setText("lblPrize", t.prize);
       setText("lblBet", t.bet);
@@ -1560,26 +1031,7 @@ HTML_TEMPLATE = """
       setText("lblCurrentCall", t.currentCall);
       setText("liveBingoTitle", t.liveBingo);
       setText("formationsHeading", t.formationsTitle);
-      setText("menuPlayStart", t.playStart);
-      setText("menuBalance", t.balance);
-      setText("menuDeposit", t.deposit);
-      setText("menuWithdraw", t.withdraw);
-      setText("menuTransfer", t.transfer);
-      setText("menuHistory", t.history);
-      setText("menuInvite", t.invite);
-      setText("menuLangBtn", t.langBtn);
-      setText("menuHelpRules", t.helpRules);
-      setText("outerWelcomeText", t.welcomeMsg);
       if (latestState) render(latestState);
-    }
-
-    function onLangChange() {
-      const lang = document.getElementById("langSelect").value;
-      fetch("/api/set_language", {
-        method: "POST",
-        headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({ lang })
-      }).then(() => applyLang(lang));
     }
 
     function onGameLangChange() {
@@ -1591,30 +1043,9 @@ HTML_TEMPLATE = """
       }).then(() => applyLang(lang));
     }
 
-    function toggleChatMenuDrawer() {
-      if (!isUserUnlocked()) {
-        tapBotStart();
-        return;
-      }
-      const wrap = document.getElementById("bottomMenuWrap");
-      wrap.classList.toggle("hidden");
-    }
-
     function showAlert(msg) {
       document.getElementById("alertMsg").textContent = msg;
-      openModal("alertModal");
-    }
-    function openModal(id) {
-      
-      // Always close game overlay when opening outer chat menu actions
-      if (id !== "gameSection" && id !== "alertModal") {
-        gameVisible = false;
-        const gSec = document.getElementById("gameSection");
-        if (gSec) gSec.classList.remove("open");
-      }
-      document.getElementById(id).classList.add("open");
-      if (id === "referralModal") updateInviteLinkPreview();
-      if (id === "withdrawModal" || id === "historyModal" || id === "supportModal") pollState();
+      document.getElementById("alertModal").classList.add("open");
     }
     function closeModal(id) { document.getElementById(id).classList.remove("open"); }
 
@@ -1624,7 +1055,10 @@ HTML_TEMPLATE = """
         method: "POST",
         headers: {"Content-Type": "application/json"},
         body: JSON.stringify({ user_id: currentUserId, bet })
-      }).then(() => pollState());
+      }).then(r => r.json()).then(res => {
+        if (res && !res.ok && res.message) showAlert(res.message);
+        pollState();
+      });
     }
 
     function pickCartela(cid) {
@@ -1634,146 +1068,6 @@ HTML_TEMPLATE = """
         body: JSON.stringify({ user_id: currentUserId, cartela_id: cid })
       }).then(r => r.json()).then(res => {
         if (!res.ok) showAlert(res.message);
-        pollState();
-      });
-    }
-
-    async function computeFileDigest(file) {
-      if (!file) return "";
-      const buf = await file.arrayBuffer();
-      if (window.crypto && window.crypto.subtle) {
-        const hashBuf = await window.crypto.subtle.digest("SHA-256", buf);
-        const hashArr = Array.from(new Uint8Array(hashBuf));
-        return hashArr.map(b => b.toString(16).padStart(2, "0")).join("");
-      }
-      return `${file.name}_${file.size}_${file.lastModified}`;
-    }
-
-    async function submitDeposit() {
-      const amount = parseFloat(document.getElementById("depositAmount").value);
-      const receipt_date = document.getElementById("depositDate").value.trim();
-      const receipt_time = document.getElementById("depositTime").value.trim();
-      const recipient_name = document.getElementById("depositRecipient").value.trim();
-      const qr_payload = document.getElementById("depositQr").value.trim();
-      const receipt_ref = document.getElementById("receiptRef").value.trim();
-      const fileInput = document.getElementById("receiptFile");
-      const fileObj = (fileInput && fileInput.files && fileInput.files[0]) ? fileInput.files[0] : null;
-      const screenshot_name = fileObj ? fileObj.name : "";
-      const screenshot_digest = await computeFileDigest(fileObj);
-
-      fetch("/api/deposit", {
-        method: "POST",
-        headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({
-          user_id: currentUserId,
-          bank: selectedDepositBank,
-          amount,
-          receipt_date,
-          receipt_time,
-          recipient_name,
-          qr_payload,
-          receipt_ref,
-          screenshot_name,
-          screenshot_digest
-        })
-      }).then(r => r.json()).then(res => {
-        closeModal("depositModal");
-        showAlert(res.message);
-        if (res.ok) {
-          document.getElementById("receiptRef").value = "";
-          document.getElementById("depositQr").value = "";
-          if (fileInput) fileInput.value = "";
-        }
-        pollState();
-      });
-    }
-
-    function submitWithdraw() {
-      const amount = parseFloat(document.getElementById("withdrawAmount").value);
-      const account_number = document.getElementById("withdrawAccount").value.trim();
-      const full_name = document.getElementById("withdrawFullName").value.trim();
-      fetch("/api/withdraw", {
-        method: "POST",
-        headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({
-          user_id: currentUserId,
-          method: selectedWithdrawBank,
-          amount,
-          account_number,
-          full_name
-        })
-      }).then(r => r.json()).then(res => {
-        closeModal("withdrawModal");
-        showAlert(res.message);
-        if (res.ok) {
-          document.getElementById("withdrawAccount").value = "";
-          document.getElementById("withdrawFullName").value = "";
-        }
-        pollState();
-      });
-    }
-
-    function approveWithdraw(reqId) {
-      fetch("/api/withdraw/approve", {
-        method: "POST",
-        headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({ request_id: reqId })
-      }).then(r => r.json()).then(res => {
-        showAlert(res.message);
-        pollState();
-      });
-    }
-
-    function rejectWithdraw(reqId) {
-      fetch("/api/withdraw/reject", {
-        method: "POST",
-        headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({ request_id: reqId })
-      }).then(r => r.json()).then(res => {
-        showAlert(res.message);
-        pollState();
-      });
-    }
-
-    function submitTransfer() {
-      const phone = document.getElementById("transferPhone").value.trim();
-      const amount = parseFloat(document.getElementById("transferAmount").value);
-      fetch("/api/transfer", {
-        method: "POST",
-        headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({ from_user_id: currentUserId, phone, amount })
-      }).then(r => r.json()).then(res => {
-        closeModal("transferModal");
-        showAlert(res.message);
-        if (res.ok) document.getElementById("transferPhone").value = "";
-        pollState();
-      });
-    }
-
-    function submitReferral() {
-      const new_user_id = document.getElementById("newInviteId").value.trim();
-      const name = document.getElementById("newInviteName").value.trim();
-      if (!new_user_id) { showAlert("ID"); return; }
-      fetch("/api/referral_register", {
-        method: "POST",
-        headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({ inviter_id: currentUserId, new_user_id, name })
-      }).then(r => r.json()).then(res => {
-        closeModal("referralModal");
-        showAlert(res.message);
-        pollState();
-      });
-    }
-
-    function submitSupport() {
-      const message = document.getElementById("supportInput").value.trim();
-      fetch("/api/support/send", {
-        method: "POST",
-        headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({ user_id: currentUserId, message })
-      }).then(r => r.json()).then(res => {
-        showAlert(res.message);
-        if (res.ok) document.getElementById("supportInput").value = "";
         pollState();
       });
     }
@@ -1846,43 +1140,9 @@ HTML_TEMPLATE = """
 
     function render(state) {
       latestState = state;
-      const gSec = document.getElementById("gameSection");
-      if (gSec) gSec.classList.add("open");
-
       const u = state.users ? state.users[currentUserId] : null;
-      const hist = (u && u.history) ? u.history.slice().reverse() : [];
-      document.getElementById("historyList").innerHTML = hist.map(h =>
-        `<div style="padding:5px 0; border-bottom:1px solid #cbd5e1;">
-          <strong>[${h.time}] ${h.title}</strong>: ${h.amount_delta >= 0 ? "+" : ""}${h.amount_delta.toFixed(2)} ETB
-        </div>`
-      ).join("");
-
-      const reqs = state.withdraw_requests || [];
-      document.getElementById("withdrawAdminList").innerHTML = reqs.slice().reverse().map(r => {
-        const copyVal = `${r.account_number} - ${r.full_name} (${r.amount.toFixed(2)} ETB)`;
-        const safeCopy = copyVal.replace(/'/g, "\\'");
-        const statusLabel = r.status === "pending"
-          ? "ፕሮሰስ ላይ ነው / ፔንዲንግ ላይ ነው (Pending)"
-          : "ሰክሰስ (Approved / ብሩ ገብቷል)";
-        return `<div class="info-card">
-          <div><strong>${r.amount.toFixed(2)} ETB</strong> (${r.method}) • <strong>${statusLabel}</strong></div>
-          <div class="copy-row">
-            <span><strong>${r.account_number}</strong> | <strong>${r.full_name}</strong></span>
-            <button type="button" class="b-btn" style="padding:4px 8px;" onclick="copyText('${safeCopy}')">Copy</button>
-          </div>
-          ${r.status === "pending"
-            ? `<div style="display:flex; gap:6px; margin-top:6px;">
-                 <button class="b-btn primary" style="padding:5px 12px;" onclick="approveWithdraw('${r.id}')">Approve</button>
-               </div>`
-            : `<div style="color:var(--green-dark); font-weight:800; margin-top:4px;">✓ Success (${r.amount.toFixed(2)} ETB)</div>`
-          }
-        </div>`;
-      }).join("");
-
-      const sup = state.support_messages || [];
-      document.getElementById("supportList").innerHTML = sup.slice().reverse().map(s =>
-        `<div style="padding:4px 0; border-bottom:1px solid #cbd5e1;"><strong>${s.user_name}:</strong> ${s.message}</div>`
-      ).join("");
+      const wb = document.getElementById("walletBadge");
+      if (wb && u) wb.textContent = `${Number(u.wallet_balance || 0).toFixed(2)} ETB`;
 
       const b = state.bingo;
       const maxC = b.max_cartelas || 200;
@@ -2002,8 +1262,6 @@ HTML_TEMPLATE = """
     }
 
     renderFormationsGrid();
-    renderDepositAccount();
-    updateInviteLinkPreview();
     pollState();
     setInterval(pollState, 600);
   </script>
@@ -2012,12 +1270,21 @@ HTML_TEMPLATE = """
 """
 
 
-
 # ==========================================
 # TELEGRAM BOT API MENU & WEBHOOK / POLLING HANDLER
 # ==========================================
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
-WEBAPP_URL = os.environ.get("WEBAPP_URL", "").strip()
+WEBAPP_URL = (
+    os.environ.get("WEBAPP_URL", "").strip()
+    or os.environ.get("RENDER_EXTERNAL_URL", "").strip()
+    or "https://ethio-keno-exlm.onrender.com"
+).rstrip("/")
+
+
+def _user_webapp_url(tg_uid: str) -> str:
+    base = WEBAPP_URL or "https://ethio-keno-exlm.onrender.com"
+    sep = "&" if "?" in base else "?"
+    return f"{base}{sep}uid={urllib.parse.quote(str(tg_uid))}"
 
 
 def build_tg_reply_keyboard(lang: str = "am", web_app_url: str = "") -> dict:
@@ -2094,7 +1361,7 @@ def build_tg_contact_keyboard() -> dict:
 
 def tg_api_call(method: str, payload: dict):
     if not BOT_TOKEN:
-        return None
+        return {"ok": False, "error": "BOT_TOKEN not set"}
     import urllib.request, json
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/{method}"
     req = urllib.request.Request(
@@ -2104,10 +1371,10 @@ def tg_api_call(method: str, payload: dict):
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=8) as resp:
+        with urllib.request.urlopen(req, timeout=10) as resp:
             return json.loads(resp.read().decode("utf-8"))
-    except Exception:
-        return None
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
 
 
 def handle_telegram_update(update: dict):
@@ -2122,6 +1389,7 @@ def handle_telegram_update(update: dict):
 
     user = get_user(tg_uid, full_name)
     lang = CURRENT_LANG.get("code", "am")
+    user_app_url = _user_webapp_url(tg_uid)
 
     if msg.get("contact"):
         contact = msg.get("contact") or {}
@@ -2132,7 +1400,7 @@ def handle_telegram_update(update: dict):
             tg_api_call("sendMessage", {
                 "chat_id": chat_id,
                 "text": f"ቀደም ብለው ተመዝግበዋል {user['name'] or c_name}። ባላንስ: {user['wallet_balance']:.2f} ETB",
-                "reply_markup": build_tg_reply_keyboard(lang, WEBAPP_URL),
+                "reply_markup": build_tg_reply_keyboard(lang, user_app_url),
             })
             return
         user["registered"] = True
@@ -2148,13 +1416,18 @@ def handle_telegram_update(update: dict):
         tg_api_call("sendMessage", {
             "chat_id": chat_id,
             "text": f"እንኳን ደህና መጡ {c_name}! ተመዝግበዋል!{bonus_msg}\nከታች ባሉት አዝራሮች ይጠቀሙ፦",
-            "reply_markup": build_tg_reply_keyboard(lang, WEBAPP_URL),
+            "reply_markup": build_tg_reply_keyboard(lang, user_app_url),
         })
         return
 
     text = (msg.get("text") or "").strip()
     if text.startswith("/start"):
         user["started"] = True
+        parts = text.split(maxsplit=1)
+        if len(parts) > 1 and parts[1].startswith("inv_") and not user.get("registered"):
+            inviter_id = parts[1][4:].strip()
+            if inviter_id and inviter_id != tg_uid and not user.get("invited_by"):
+                user["invited_by"] = inviter_id
         if not user.get("registered"):
             tg_api_call("sendMessage", {
                 "chat_id": chat_id,
@@ -2165,7 +1438,7 @@ def handle_telegram_update(update: dict):
             tg_api_call("sendMessage", {
                 "chat_id": chat_id,
                 "text": f"እንኳን ደህና መጡ {user['name']}! ባላንስ: {user['wallet_balance']:.2f} ETB",
-                "reply_markup": build_tg_reply_keyboard(lang, WEBAPP_URL),
+                "reply_markup": build_tg_reply_keyboard(lang, user_app_url),
             })
         return
 
@@ -2182,22 +1455,28 @@ def handle_telegram_update(update: dict):
         tg_api_call("sendMessage", {
             "chat_id": chat_id,
             "text": f"💰 Balance: {user['wallet_balance']:.2f} ETB",
-            "reply_markup": build_tg_reply_keyboard(lang, WEBAPP_URL),
+            "reply_markup": build_tg_reply_keyboard(lang, user_app_url),
         })
     elif "deposit" in low or "ዲፖዚት" in low:
-        lines = [f"💳 Deposit (Min 10 ETB):"]
-        for k, v in PAYMENT_ACCOUNTS.items():
+        lines = ["💳 Deposit (Min 10 ETB):"]
+        for _, v in PAYMENT_ACCOUNTS.items():
             lines.append(f"• {v['bank']}: {v['account_number']} ({v['account_name']})")
         tg_api_call("sendMessage", {
             "chat_id": chat_id,
             "text": "\n".join(lines),
-            "reply_markup": build_tg_reply_keyboard(lang, WEBAPP_URL),
+            "reply_markup": build_tg_reply_keyboard(lang, user_app_url),
         })
     elif "withdraw" in low or "ዊዝድሮው" in low:
         tg_api_call("sendMessage", {
             "chat_id": chat_id,
             "text": f"💸 Withdraw (Min 10 ETB): Balance {user['wallet_balance']:.2f} ETB. Support: {ADMIN_USERNAME}",
-            "reply_markup": build_tg_reply_keyboard(lang, WEBAPP_URL),
+            "reply_markup": build_tg_reply_keyboard(lang, user_app_url),
+        })
+    elif "transfer" in low or "ትራንስፈር" in low:
+        tg_api_call("sendMessage", {
+            "chat_id": chat_id,
+            "text": f"⇄ Transfer: Balance {user['wallet_balance']:.2f} ETB. Support: {ADMIN_USERNAME}",
+            "reply_markup": build_tg_reply_keyboard(lang, user_app_url),
         })
     elif "history" in low or "ታሪክ" in low:
         hist = user.get("history") or []
@@ -2208,14 +1487,14 @@ def handle_telegram_update(update: dict):
         tg_api_call("sendMessage", {
             "chat_id": chat_id,
             "text": htxt,
-            "reply_markup": build_tg_reply_keyboard(lang, WEBAPP_URL),
+            "reply_markup": build_tg_reply_keyboard(lang, user_app_url),
         })
     elif "invite" in low or "ጋብዝ" in low:
         link = f"https://t.me/{BOT_USERNAME}?start=inv_{tg_uid}"
         tg_api_call("sendMessage", {
             "chat_id": chat_id,
             "text": f"👥 Invite (+10 ETB):\n{link}",
-            "reply_markup": build_tg_reply_keyboard(lang, WEBAPP_URL),
+            "reply_markup": build_tg_reply_keyboard(lang, user_app_url),
         })
     elif "language" in low or "ቋንቋ" in low:
         order = ["am", "en", "ti", "om"]
@@ -2224,19 +1503,19 @@ def handle_telegram_update(update: dict):
         tg_api_call("sendMessage", {
             "chat_id": chat_id,
             "text": f"🌐 Language: {nxt.upper()}",
-            "reply_markup": build_tg_reply_keyboard(nxt, WEBAPP_URL),
+            "reply_markup": build_tg_reply_keyboard(nxt, user_app_url),
         })
     elif "help" in low or "rules" in low or "ህግ" in low:
         tg_api_call("sendMessage", {
             "chat_id": chat_id,
             "text": f"🆘 Help & Rules:\n• Cartelas 1–200 (45s selection)\n• Min Deposit/Withdraw: 10 ETB\n• Support: {ADMIN_USERNAME}",
-            "reply_markup": build_tg_reply_keyboard(lang, WEBAPP_URL),
+            "reply_markup": build_tg_reply_keyboard(lang, user_app_url),
         })
     else:
         tg_api_call("sendMessage", {
             "chat_id": chat_id,
             "text": "ከታች ካሉት ሜኑዎች ይምረጡ።",
-            "reply_markup": build_tg_reply_keyboard(lang, WEBAPP_URL),
+            "reply_markup": build_tg_reply_keyboard(lang, user_app_url),
         })
 
 
@@ -2244,6 +1523,39 @@ def handle_telegram_update(update: dict):
 def webhook_telegram():
     handle_telegram_update(request.get_json(force=True) or {})
     return jsonify({"ok": True})
+
+
+@app.route("/set_webhook", methods=["GET", "POST"])
+def set_webhook():
+    if not BOT_TOKEN:
+        return jsonify({
+            "ok": False,
+            "error": "BOT_TOKEN environment variable is not set on Render.",
+        }), 400
+    base_url = (WEBAPP_URL or request.url_root.rstrip("/")).replace("http://", "https://")
+    webhook_url = f"{base_url}/webhook/telegram"
+    res = tg_api_call("setWebhook", {
+        "url": webhook_url,
+        "drop_pending_updates": False,
+    })
+    return jsonify({
+        "ok": bool(res and res.get("ok")),
+        "webhook_url": webhook_url,
+        "telegram_response": res,
+    })
+
+
+@app.route("/bot_status", methods=["GET"])
+def bot_status():
+    info = tg_api_call("getWebhookInfo", {}) if BOT_TOKEN else None
+    me = tg_api_call("getMe", {}) if BOT_TOKEN else None
+    return jsonify({
+        "ok": True,
+        "bot_token_set": bool(BOT_TOKEN),
+        "webapp_url": WEBAPP_URL,
+        "bot_info": me,
+        "webhook_info": info,
+    })
 
 
 @app.route("/")
@@ -2608,20 +1920,20 @@ def api_referral_register():
     return jsonify({"ok": True, "message": "+10.00 ETB"})
 
 
+def _auto_register_webhook_on_boot():
+    if not BOT_TOKEN:
+        return
+    base_url = (WEBAPP_URL or "https://ethio-keno-exlm.onrender.com").replace("http://", "https://")
+    tg_api_call("setWebhook", {
+        "url": f"{base_url}/webhook/telegram",
+        "drop_pending_updates": False,
+    })
+
+
+threading.Thread(target=_auto_register_webhook_on_boot, daemon=True).start()
+
+
 if __name__ == "__main__":
-    if BOT_TOKEN:
-        import threading
-        def _poll_tg():
-            offset = None
-            while True:
-                params = {"timeout": 25}
-                if offset is not None:
-                    params["offset"] = offset
-                res = tg_api_call("getUpdates", params)
-                if res and res.get("ok"):
-                    for upd in res.get("result") or []:
-                        offset = upd["update_id"] + 1
-                        handle_telegram_update(upd)
-                time.sleep(0.5)
-        threading.Thread(target=_poll_tg, daemon=True).start()
-    app.run(host="0.0.0.0", port=5000, debug=True)
+    port = int(os.environ.get("PORT", 5000))
+    app.run(host="0.0.0.0", port=port, debug=False)
+i
