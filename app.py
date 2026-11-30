@@ -17,6 +17,7 @@ FINISHED_HOLD_SEC = 6.0
 MAX_CARTELAS = 200
 BINGO_STAKES = [10.0, 20.0, 30.0, 50.0, 100.0]
 COMMISSION_RATE = 0.20
+WELCOME_BONUS_ETB = 10.0
 REFERRAL_BONUS_ETB = 10.0
 ADMIN_USERNAME = "@ethio_keno_play_26"
 BOT_USERNAME = "ethio_bingo_play_26_bot"
@@ -123,6 +124,7 @@ USERS: Dict[str, dict] = {
         "wallet_balance": 0.0,
         "started": False,
         "registered": False,
+        "welcome_bonus_claimed": False,
         "invited_by": None,
         "referral_bonus_given": False,
         "history": [],
@@ -189,6 +191,7 @@ def get_user(user_id: str, name: Optional[str] = None) -> dict:
             "wallet_balance": 0.0,
             "started": False,
             "registered": False,
+            "welcome_bonus_claimed": False,
             "invited_by": None,
             "referral_bonus_given": False,
             "history": [],
@@ -367,7 +370,6 @@ def verify_deposit_proof(
     if amount < 10:
         return False, "ዝቅተኛው የተቀማጭ ገንዘብ 10 ETB ነው (Min 10 ETB)።"
 
-    # Reject cross-bank mismatch (e.g., CBE selected but Telebirr text/QR sent, or vice versa)
     if bank == "CBE":
         if "telebirr" in raw_lower or "0944123180" in raw_lower or "telebirr" in (qr_payload or "").lower():
             return False, "አይቀበልም፡ የንግድ ባንክ (CBE) መርጠው የቴሌብር ደረሰኝ/QR መላክ አይቻልም።"
@@ -375,7 +377,6 @@ def verify_deposit_proof(
         if "cbe" in raw_lower or "commercial bank" in raw_lower or "1000682528641" in raw_lower or "cbe" in (qr_payload or "").lower():
             return False, "አይቀበልም፡ ቴሌብር መርጠው የንግድ ባንክ (CBE) ደረሰኝ/QR መላክ አይቻልም።"
 
-    # Check date (yesterday / stale receipt rejected)
     clean_date = (receipt_date or "").strip()
     if clean_date and clean_date != today_str:
         return False, f"አይቀበልም፡ የደረሰኙ ቀን ({clean_date}) የዛሬ ({today_str}) አይደለም። የትላንት/ያለፈ ደረሰኝ አይሰራም።"
@@ -405,7 +406,6 @@ def verify_deposit_proof(
         if any(bad in screenshot_name.lower() for bad in ["fake", "photoshop", "edited", "tampered"]):
             return False, "አይቀበልም፡ በፎቶሾፕ/አርትዖት የተሰራ ወይም የተጭበረበረ ስክሪንሾት ተጠርጥሯል።"
 
-    # QR code scan check
     clean_qr = (qr_payload or "").strip()
     if clean_qr:
         qr_lower = clean_qr.lower()
@@ -414,7 +414,6 @@ def verify_deposit_proof(
         if expected_acct not in clean_qr and not any(tok in qr_lower for tok in expected_owner.split() if len(tok) >= 3):
             return False, f"አይቀበልም፡ የQR ኮድ መረጃ ከ{bank} ({expected_acct} - {acct_info['account_name']}) ጋር አይመሳሰልም።"
 
-    # Duplicate image hash check
     if screenshot_digest:
         if screenshot_digest in USED_IMAGE_HASHES:
             return False, "አይቀበልም፡ ይህ የስክሪንሾት ፎቶ ቀደም ሲል ጥቅም ላይ ውሏል (Duplicate)።"
@@ -435,7 +434,7 @@ def verify_deposit_proof(
 
 
 # ==========================================
-# BINGO — /START GATE -> REGISTRATION -> UNLOCKED MENU & GAME (1-200, 45s)
+# BINGO — TELEGRAM /START -> ONE-TAP CONTACT REGISTER (+10 ONCE) -> BOTTOM MENU
 # ==========================================
 HTML_TEMPLATE = """
 <!DOCTYPE html>
@@ -443,19 +442,20 @@ HTML_TEMPLATE = """
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Bingo</title>
+  <title>Bingo Bot</title>
   <style>
     :root {
-      --bg: #eef2f6;
+      --bg: #d9e6dc;
+      --chat-bg: #c8decb;
       --white: #ffffff;
-      --soft: #f8fafc;
+      --soft: #f4f7f5;
       --border: #cbd5e1;
       --ink: #0f172a;
       --muted: #475569;
       --green: #0f766e;
       --green-dark: #115e59;
       --gold: #d97706;
-      --blue: #1d4ed8;
+      --blue: #2481cc;
       --red: #dc2626;
     }
     * { box-sizing: border-box; font-family: "Noto Sans Ethiopic", system-ui, -apple-system, sans-serif; }
@@ -463,19 +463,20 @@ HTML_TEMPLATE = """
       margin: 0;
       background: var(--bg);
       color: var(--ink);
-      padding-bottom: 24px;
       min-height: 100vh;
     }
     .shell {
       max-width: 460px;
       margin: 0 auto;
-      background: var(--white);
+      background: var(--chat-bg);
       min-height: 100vh;
+      display: flex;
+      flex-direction: column;
       border-left: 1px solid var(--border);
       border-right: 1px solid var(--border);
     }
 
-    /* Top Header */
+    /* Telegram Top Header */
     .top-bar {
       background: var(--white);
       border-bottom: 1px solid var(--border);
@@ -498,70 +499,53 @@ HTML_TEMPLATE = """
       font-weight: 800;
     }
 
-    /* Bot /start & Registration Gate */
-    .gate-wrap {
-      padding: 18px 14px;
-      background: var(--soft);
-      border-bottom: 1px solid var(--border);
+    /* Chat Area */
+    .chat-area {
+      flex: 1;
+      padding: 12px;
+      overflow-y: auto;
     }
-    .gate-card {
+    .tg-bubble {
+      background: var(--white);
+      border-radius: 12px;
+      padding: 12px;
+      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+      margin-bottom: 10px;
+      font-size: 13px;
+      line-height: 1.5;
+    }
+    .start-link-btn {
+      display: inline-block;
+      background: var(--blue);
+      color: #ffffff;
+      border: none;
+      border-radius: 8px;
+      padding: 7px 14px;
+      font-size: 13px;
+      font-weight: 800;
+      cursor: pointer;
+    }
+    .contact-sheet {
       background: var(--white);
       border: 1px solid var(--border);
       border-radius: 12px;
-      padding: 16px;
-      text-align: center;
+      padding: 12px;
+      margin-top: 8px;
     }
-    .gate-card input {
+    .contact-share-btn {
       width: 100%;
-      background: var(--soft);
-      color: var(--ink);
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 9px 10px;
-      margin: 6px 0 10px 0;
-      font-size: 13px;
-    }
-
-    /* Menu Buttons */
-    .menu-buttons-wrap {
-      padding: 8px 12px;
-      background: var(--soft);
-      border-bottom: 1px solid var(--border);
-    }
-    .menu-two-col {
-      display: grid;
-      grid-template-columns: 1fr 1fr;
-      gap: 6px;
-    }
-    .menu-full-btn {
-      width: 100%;
-      margin-top: 6px;
-      background: var(--white);
-      color: var(--ink);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 9px 10px;
-      font-size: 12px;
-      font-weight: 800;
-      cursor: pointer;
-      text-align: center;
-    }
-    .m-btn {
-      background: var(--white);
-      color: var(--ink);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 9px 8px;
-      font-size: 12px;
-      font-weight: 800;
-      cursor: pointer;
-      text-align: center;
-    }
-    .m-btn.play-primary {
       background: var(--blue);
       color: #ffffff;
-      border-color: var(--blue);
+      border: none;
+      border-radius: 10px;
+      padding: 11px 12px;
+      font-size: 13px;
       font-weight: 900;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
     }
 
     /* 4 Live Stat Cards */
@@ -569,7 +553,7 @@ HTML_TEMPLATE = """
       display: grid;
       grid-template-columns: repeat(4, 1fr);
       gap: 6px;
-      padding: 10px 12px 6px 12px;
+      margin-bottom: 8px;
     }
     .stat-card {
       background: var(--white);
@@ -590,22 +574,6 @@ HTML_TEMPLATE = """
       font-size: 11px;
       font-weight: 900;
       padding: 2px;
-    }
-
-    .pad { padding: 4px 12px 16px 12px; }
-
-    /* Balance Bar */
-    .bal-bar {
-      background: var(--green-dark);
-      color: #ffffff;
-      border-radius: 10px;
-      padding: 9px 12px;
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      font-size: 13px;
-      font-weight: 900;
-      margin-bottom: 10px;
     }
 
     /* Cartela Grid (1-200) */
@@ -825,7 +793,7 @@ HTML_TEMPLATE = """
       display: flex;
       align-items: center;
       justify-content: space-between;
-      background: var(--soft);
+      background: var(--white);
       border: 1px solid var(--border);
       border-radius: 9px;
       padding: 7px 10px;
@@ -837,7 +805,7 @@ HTML_TEMPLATE = """
       color: var(--blue);
     }
     .voice-btn {
-      background: var(--white);
+      background: var(--soft);
       color: var(--ink);
       border: 1px solid var(--border);
       border-radius: 8px;
@@ -862,6 +830,53 @@ HTML_TEMPLATE = """
       border-radius: 12px;
       padding: 10px;
       margin-bottom: 8px;
+    }
+
+    /* Bottom Telegram Menu Keyboard (Shown ONLY after registration) */
+    .bottom-menu-wrap {
+      background: var(--soft);
+      border-top: 1px solid var(--border);
+      padding: 8px;
+      position: sticky;
+      bottom: 0;
+      z-index: 25;
+    }
+    .menu-two-col {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 6px;
+    }
+    .menu-full-btn {
+      width: 100%;
+      margin-top: 6px;
+      background: var(--white);
+      color: var(--ink);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 9px 10px;
+      font-size: 12px;
+      font-weight: 800;
+      cursor: pointer;
+      text-align: center;
+      box-shadow: 0 1px 1px rgba(15, 23, 42, 0.05);
+    }
+    .m-btn {
+      background: var(--white);
+      color: var(--ink);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 9px 8px;
+      font-size: 12px;
+      font-weight: 800;
+      cursor: pointer;
+      text-align: center;
+      box-shadow: 0 1px 1px rgba(15, 23, 42, 0.05);
+    }
+    .m-btn.play-primary {
+      background: var(--blue);
+      color: #ffffff;
+      border-color: var(--blue);
+      font-weight: 900;
     }
 
     /* Modals */
@@ -909,11 +924,6 @@ HTML_TEMPLATE = """
     }
     .b-btn.primary {
       background: var(--green);
-      color: #ffffff;
-      border: none;
-    }
-    .b-btn.blue {
-      background: var(--blue);
       color: #ffffff;
       border: none;
     }
@@ -986,78 +996,56 @@ HTML_TEMPLATE = """
       </select>
     </div>
 
-    <!-- Step 0: Bot /start Button (Nothing is accessible before pressing /start) -->
-    <div id="botStartGate" class="gate-wrap">
-      <div class="gate-card">
-        <div style="font-weight:900; font-size:16px; margin-bottom:6px;">Ethio-bingo Bot</div>
-        <div style="font-size:12px; color:var(--muted); margin-bottom:14px;">
-          ቦቱን ለመጀመር እና ለመመዝገብ ከታች ያለውን <strong>/start</strong> ይጫኑ።
+    <div class="chat-area">
+      <!-- Before /start -->
+      <div id="botStartGate" class="tg-bubble">
+        <div style="font-weight:900; margin-bottom:6px;">@ethio_bingo_play_26_bot</div>
+        <div style="color:var(--muted); margin-bottom:10px;">
+          ቦቱን ለመጀመር ከታች ያለውን <strong>/start</strong> ይንኩ።
         </div>
-        <button type="button" class="b-btn blue" style="width:100%; padding:11px; font-size:14px;" onclick="tapBotStart()">▶ /start</button>
-      </div>
-    </div>
-
-    <!-- Step 1: Registration Gate (Shown immediately after /start; blocks Play, Deposit, Withdraw, etc. until registered) -->
-    <div id="registrationGate" class="gate-wrap hidden">
-      <div class="gate-card" style="text-align:left;">
-        <div style="font-weight:900; font-size:14px; margin-bottom:4px;">መመዝገብ ያስፈልጋል (/start)</div>
-        <div style="font-size:12px; color:var(--muted); margin-bottom:8px;">
-          Play Bingo ለመጫወት፣ Deposit እና Withdraw ለማድረግ መጀመሪያ ስም እና ስልክ ቁጥር አስገብተው ይመዝገቡ።
-        </div>
-        <input type="text" id="regNameInput" placeholder="ሙሉ ስም (Full Name)" />
-        <input type="text" id="regPhoneInput" placeholder="ስልክ ቁጥር (09...)" />
-        <input type="text" id="regInviterInput" placeholder="ጋባዥ ID (Optional Invite ID)" />
-        <button type="button" class="b-btn primary" style="width:100%; padding:10px;" onclick="submitRegistration()">መዝግብ እና ቀጥል</button>
-      </div>
-    </div>
-
-    <!-- Step 2: Unlocked Main App ONLY after /start + Registration -->
-    <div id="mainAppContainer" class="hidden">
-      <!-- Menu Buttons -->
-      <div class="menu-buttons-wrap">
-        <div class="menu-two-col">
-          <button class="m-btn play-primary" id="menuPlayStart" onclick="scrollToGame()">🎮 Play Bingo (Start)</button>
-          <button class="m-btn" id="menuBalance" onclick="openBalanceModal()">💰 Balance</button>
-          <button class="m-btn" id="menuDeposit" onclick="openDepositFlow()">💳 Deposit</button>
-          <button class="m-btn" id="menuWithdraw" onclick="openWithdrawFlow()">💸 Withdraw</button>
-          <button class="m-btn" id="menuTransfer" onclick="openModal('transferModal')">⇄ Transfer</button>
-          <button class="m-btn" id="menuHistory" onclick="openModal('historyModal')">📜 History</button>
-          <button class="m-btn" id="menuInvite" onclick="openModal('referralModal')">👥 Invite</button>
-          <button class="m-btn" id="menuLangBtn" onclick="cycleLanguage()">🌐 Language</button>
-        </div>
-        <button class="menu-full-btn" id="menuHelpRules" onclick="openModal('rulesModal')">🆘 Help & Rules</button>
-        <button class="menu-full-btn" id="menuSupport" onclick="openModal('supportModal')">📩 @ethio_keno_play_26</button>
+        <button type="button" class="start-link-btn" onclick="tapBotStart()">/start</button>
       </div>
 
-      <div class="stats-grid">
-        <div class="stat-card">
-          <div class="stat-lbl" id="lblPlayers">Players</div>
-          <div class="stat-val" id="playersVal">0</div>
+      <!-- After /start: One-tap Telegram contact registration (no typing required) -->
+      <div id="registrationGate" class="hidden">
+        <div class="tg-bubble">
+          <div style="font-weight:900; margin-bottom:4px;">እንኳን ደህና መጡ!</div>
+          <div style="color:var(--muted);">
+            በቴሌግራም አካውንትዎ ለመመዝገብ ከታች ያለውን የስልክ ቁጥር ማጋሪያ በተን አንድ ጊዜ ብቻ ይንኩ (ምንም መጻፍ አያስፈልግም)።
+          </div>
         </div>
-        <div class="stat-card">
-          <div class="stat-lbl" id="lblPrize">Prize</div>
-          <div class="stat-val" id="prizeVal">0.00 ETB</div>
-        </div>
-        <div class="stat-card">
-          <div class="stat-lbl" id="lblBet">Stake</div>
-          <select id="betSelect" class="stat-sel" onchange="onBetChange()">
-            <option value="10">10 ETB</option>
-            <option value="20">20 ETB</option>
-            <option value="30">30 ETB</option>
-            <option value="50">50 ETB</option>
-            <option value="100">100 ETB</option>
-          </select>
-        </div>
-        <div class="stat-card">
-          <div class="stat-lbl" id="lblTimer">Timer</div>
-          <div class="stat-val" id="timerVal">45s</div>
+        <div class="contact-sheet">
+          <button type="button" class="contact-share-btn" onclick="registerWithTelegramContact()">
+            📱 Share Contact & Register (09...)
+          </button>
         </div>
       </div>
 
-      <div class="pad" id="gameSection">
-        <div class="bal-bar">
-          <span id="walletBalText">0.00 ETB</span>
-          <span id="tgBalText" style="font-size:11px; opacity:0.9;">Wallet: 0.00 ETB</span>
+      <!-- After Registration: Game & Info (no green balance bar) -->
+      <div id="gameSection" class="hidden">
+        <div class="stats-grid">
+          <div class="stat-card">
+            <div class="stat-lbl" id="lblPlayers">Players</div>
+            <div class="stat-val" id="playersVal">0</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-lbl" id="lblPrize">Prize</div>
+            <div class="stat-val" id="prizeVal">0.00 ETB</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-lbl" id="lblBet">Stake</div>
+            <select id="betSelect" class="stat-sel" onchange="onBetChange()">
+              <option value="10">10 ETB</option>
+              <option value="20">20 ETB</option>
+              <option value="30">30 ETB</option>
+              <option value="50">50 ETB</option>
+              <option value="100">100 ETB</option>
+            </select>
+          </div>
+          <div class="stat-card">
+            <div class="stat-lbl" id="lblTimer">Timer</div>
+            <div class="stat-val" id="timerVal">45s</div>
+          </div>
         </div>
 
         <!-- Cartela Grid (1-200) during 45s countdown -->
@@ -1105,6 +1093,8 @@ HTML_TEMPLATE = """
         </div>
       </div>
     </div>
+
+
   </div>
 
   <!-- Modals -->
@@ -1220,7 +1210,7 @@ HTML_TEMPLATE = """
         <div><strong>1️⃣ Getting Started (/start)</strong></div>
         <div>• Open the bot and tap /start.</div>
         <div>• Pick any of 6 languages (Amharic, English, Afaan Oromoo, Tigrigna, Sidaamu Afoo, Gedeuffa).</div>
-        <div>• Verify your phone number once via Share Contact for account security.</div>
+        <div>• Tap Share Contact once to register directly from your Telegram account (+10 ETB once on first registration).</div>
         <hr style="border:none; border-top:1px solid #cbd5e1; margin:6px 0;" />
         <div><strong>2️⃣ Fast Deposit (Min 10 ETB)</strong></div>
         <div>• Tap 💳 Deposit and choose Telebirr or CBE.</div>
@@ -1281,6 +1271,7 @@ HTML_TEMPLATE = """
     let latestState = null;
     let voiceEnabled = true;
     let lastSpokenCall = "";
+    let gameVisible = true;
 
     const ACCOUNTS = {
       Telebirr: { title: "Telebirr", num: "0944123180", owner: "Enyachew" },
@@ -1368,6 +1359,27 @@ HTML_TEMPLATE = """
       });
     }
 
+    function registerWithTelegramContact() {
+      const tgUser = (window.Telegram && window.Telegram.WebApp && window.Telegram.WebApp.initDataUnsafe && window.Telegram.WebApp.initDataUnsafe.user) ? window.Telegram.WebApp.initDataUnsafe.user : null;
+      const name = tgUser ? ([tgUser.first_name, tgUser.last_name].filter(Boolean).join(" ") || tgUser.username || "Telegram User") : "Enyachew Amerga";
+      const phone = (tgUser && tgUser.phone_number) ? tgUser.phone_number : "0944123180";
+      fetch("/api/register_contact", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({ user_id: currentUserId, name, phone })
+      }).then(r => r.json()).then(res => {
+        if (res.message) showAlert(res.message);
+        pollState();
+      });
+    }
+
+    function openGameView() {
+      if (!isUserUnlocked()) return;
+      gameVisible = true;
+      document.getElementById("gameSection").classList.remove("hidden");
+      document.getElementById("gameSection").scrollIntoView({ behavior: "smooth" });
+    }
+
     function renderFormationsGrid() {
       const wrap = document.getElementById("formationsGrid");
       if (!wrap) return;
@@ -1392,20 +1404,6 @@ HTML_TEMPLATE = """
         }
         card.appendChild(mini);
         wrap.appendChild(card);
-      });
-    }
-
-    function submitRegistration() {
-      const name = document.getElementById("regNameInput").value.trim();
-      const phone = document.getElementById("regPhoneInput").value.trim();
-      const inviter_id = document.getElementById("regInviterInput").value.trim();
-      fetch("/api/register_start", {
-        method: "POST",
-        headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({ user_id: currentUserId, name, phone, inviter_id })
-      }).then(r => r.json()).then(res => {
-        showAlert(res.message);
-        pollState();
       });
     }
 
@@ -1466,15 +1464,6 @@ HTML_TEMPLATE = """
       showAlert(txt);
     }
 
-    function scrollToGame() {
-      if (!isUserUnlocked()) {
-        showAlert("መጀመሪያ /start ብለው ይመዝገቡ።");
-        return;
-      }
-      const el = document.getElementById("gameSection");
-      if (el) el.scrollIntoView({ behavior: "smooth" });
-    }
-
     function renderDepositAccount() {
       const a = ACCOUNTS[selectedDepositBank] || ACCOUNTS.Telebirr;
       document.getElementById("choiceTelebirr").classList.toggle("active", selectedDepositBank === "Telebirr");
@@ -1498,10 +1487,7 @@ HTML_TEMPLATE = """
     }
 
     function openDepositFlow() {
-      if (!isUserUnlocked()) {
-        showAlert("መጀመሪያ /start ብለው ይመዝገቡ።");
-        return;
-      }
+      if (!isUserUnlocked()) return;
       renderDepositAccount();
       const dateEl = document.getElementById("depositDate");
       if (dateEl && !dateEl.value) {
@@ -1512,10 +1498,7 @@ HTML_TEMPLATE = """
     }
 
     function openWithdrawFlow() {
-      if (!isUserUnlocked()) {
-        showAlert("መጀመሪያ /start ብለው ይመዝገቡ።");
-        return;
-      }
+      if (!isUserUnlocked()) return;
       const u = latestState && latestState.users ? latestState.users[currentUserId] : null;
       const bal = u ? u.wallet_balance.toFixed(2) : "0.00";
       document.getElementById("wdBalanceHint").innerHTML = `<strong>${bal} ETB</strong>`;
@@ -1525,10 +1508,7 @@ HTML_TEMPLATE = """
     }
 
     function openBalanceModal() {
-      if (!isUserUnlocked()) {
-        showAlert("መጀመሪያ /start ብለው ይመዝገቡ።");
-        return;
-      }
+      if (!isUserUnlocked()) return;
       const u = latestState && latestState.users ? latestState.users[currentUserId] : null;
       const bal = u ? u.wallet_balance.toFixed(2) : "0.00";
       const count = (u && u.history) ? u.history.length : 0;
@@ -1550,15 +1530,6 @@ HTML_TEMPLATE = """
       const t = I18N[lang] || I18N.am;
       document.getElementById("langSelect").value = lang;
       document.getElementById("appTitle").textContent = t.title;
-      document.getElementById("menuPlayStart").textContent = t.playStart;
-      document.getElementById("menuBalance").textContent = t.balance;
-      document.getElementById("menuDeposit").textContent = t.deposit;
-      document.getElementById("menuWithdraw").textContent = t.withdraw;
-      document.getElementById("menuTransfer").textContent = t.transfer;
-      document.getElementById("menuHistory").textContent = t.history;
-      document.getElementById("menuInvite").textContent = t.invite;
-      document.getElementById("menuLangBtn").textContent = t.langBtn;
-      document.getElementById("menuHelpRules").textContent = t.helpRules;
       document.getElementById("lblPlayers").textContent = t.players;
       document.getElementById("lblPrize").textContent = t.prize;
       document.getElementById("lblBet").textContent = t.bet;
@@ -1583,10 +1554,7 @@ HTML_TEMPLATE = """
       openModal("alertModal");
     }
     function openModal(id) {
-      if (id !== "alertModal" && !isUserUnlocked()) {
-        showAlert("መጀመሪያ /start ብለው ይመዝገቡ።");
-        return;
-      }
+      if (id !== "alertModal" && !isUserUnlocked()) return;
       document.getElementById(id).classList.add("open");
       if (id === "referralModal") updateInviteLinkPreview();
       if (id === "withdrawModal" || id === "historyModal" || id === "supportModal") pollState();
@@ -1824,15 +1792,11 @@ HTML_TEMPLATE = """
 
       document.getElementById("botStartGate").classList.toggle("hidden", isStarted);
       document.getElementById("registrationGate").classList.toggle("hidden", !isStarted || isReg);
-      document.getElementById("mainAppContainer").classList.toggle("hidden", !(isStarted && isReg));
+      document.getElementById("gameSection").classList.toggle("hidden", !(isStarted && isReg));
 
       if (!(isStarted && isReg)) {
         return;
       }
-
-      const bal = u ? u.wallet_balance.toFixed(2) : "0.00";
-      document.getElementById("walletBalText").textContent = `${bal} ETB`;
-      document.getElementById("tgBalText").textContent = `Wallet: ${bal} ETB`;
 
       const hist = (u && u.history) ? u.history.slice().reverse() : [];
       document.getElementById("historyList").innerHTML = hist.map(h =>
@@ -2008,35 +1972,35 @@ def api_bot_start():
     return jsonify({"ok": True, "started": True, "registered": bool(user.get("registered"))})
 
 
-@app.route("/api/register_start", methods=["POST"])
-def api_register_start():
+@app.route("/api/register_contact", methods=["POST"])
+def api_register_contact():
     data = request.get_json(force=True)
     user_id = str(data.get("user_id", "user_demo")).strip() or "user_demo"
-    name = str(data.get("name", "")).strip()
+    name = str(data.get("name", "Telegram User")).strip() or "Telegram User"
     phone = str(data.get("phone", "")).strip()
-    inviter_id = str(data.get("inviter_id", "")).strip()
 
     user = get_user(user_id)
     if not user.get("started"):
-        return jsonify({"ok": False, "message": "መጀመሪያ /start ይጫኑ።"})
-    if not name or not phone:
-        return jsonify({"ok": False, "message": "እባክዎ ስም እና ስልክ ቁጥር ያስገቡ።"})
+        user["started"] = True
 
+    first_registration = not bool(user.get("registered"))
     user["name"] = name
-    user["phone"] = phone
-    first_time = not user.get("registered")
+    if phone:
+        user["phone"] = phone
     user["registered"] = True
 
-    bonus_msg = ""
-    if first_time and inviter_id and inviter_id != user_id and not user.get("referral_bonus_given"):
-        inviter = get_user(inviter_id)
-        user["invited_by"] = inviter_id
-        user["referral_bonus_given"] = True
-        inviter["wallet_balance"] = round(inviter["wallet_balance"] + REFERRAL_BONUS_ETB, 2)
-        record_history(inviter_id, f"+10 Referral ({name})", REFERRAL_BONUS_ETB, f"From {user_id}")
-        bonus_msg = f" (ጋባዥ +{REFERRAL_BONUS_ETB:.0f} ETB አግኝቷል)"
+    bonus_text = ""
+    if first_registration and not user.get("welcome_bonus_claimed"):
+        user["welcome_bonus_claimed"] = True
+        user["wallet_balance"] = round(user["wallet_balance"] + WELCOME_BONUS_ETB, 2)
+        record_history(user_id, "Welcome Bonus (+10 ETB)", WELCOME_BONUS_ETB, "First time /start registration")
+        bonus_text = f" የመጀመሪያ ጊዜ ምዝገባ ስለሆነ +{WELCOME_BONUS_ETB:.0f} ETB ተሰጥቶዎታል።"
 
-    return jsonify({"ok": True, "message": f"በተሳካ ሁኔታ ተመዝግበዋል! አሁን መጫወት፣ Deposit እና Withdraw ማድረግ ይችላሉ።{bonus_msg}"})
+    return jsonify({
+        "ok": True,
+        "wallet_balance": user["wallet_balance"],
+        "message": f"ተመዝግበዋል!{bonus_text}",
+    })
 
 
 @app.route("/api/set_language", methods=["POST"])
