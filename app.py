@@ -1,4 +1,4 @@
- hashlib
+import hashlib
 import math
 import os
 import random
@@ -16,11 +16,14 @@ app = Flask(__name__)
 SELECT_DURATION_SEC = 45
 DRAW_INTERVAL_SEC = 2.0
 FINISHED_HOLD_SEC = 6.0
+WINNER_DISPLAY_SEC = 5.5
 MAX_CARTELAS = 200
 BINGO_STAKES = [10.0, 20.0, 30.0, 50.0, 100.0]
 COMMISSION_RATE = 0.20
 WELCOME_BONUS_ETB = 10.0
 REFERRAL_BONUS_ETB = 10.0
+MIN_DEPOSIT_ETB = 10.0
+MIN_WITHDRAW_ETB = 100.0
 ADMIN_USERNAME = "@ethio_keno_play_26"
 BOT_USERNAME = "ethio_bingo_play_26_bot"
 
@@ -132,14 +135,15 @@ PAYMENT_ACCOUNTS = {
 USERS: Dict[str, dict] = {
     "user_demo": {
         "user_id": "user_demo",
-        "name": "",
-        "phone": "",
-        "wallet_balance": 0.0,
-        "started": False,
-        "registered": False,
-        "welcome_bonus_claimed": False,
+        "name": "Enyachew Amerga",
+        "phone": "0944123180",
+        "wallet_balance": 100.0,
+        "started": True,
+        "registered": True,
+        "welcome_bonus_claimed": True,
         "invited_by": None,
         "referral_bonus_given": False,
+        "invited_users": [],
         "history": [],
     },
 }
@@ -195,11 +199,12 @@ def get_current_bingo_room() -> dict:
     return BINGO_ROOMS[bet]
 
 
-def get_user(user_id: str, name: Optional[str] = None) -> dict:
+def get_user(user_id: str, name: Optional[str] = None, username: Optional[str] = None) -> dict:
     if user_id not in USERS:
         USERS[user_id] = {
             "user_id": user_id,
             "name": name or "",
+            "username": (username or "").lstrip("@").lower(),
             "phone": "",
             "wallet_balance": 0.0,
             "started": False,
@@ -207,23 +212,40 @@ def get_user(user_id: str, name: Optional[str] = None) -> dict:
             "welcome_bonus_claimed": False,
             "invited_by": None,
             "referral_bonus_given": False,
+            "invited_users": [],
             "history": [],
         }
-    elif name:
-        USERS[user_id]["name"] = name
+    else:
+        if name:
+            USERS[user_id]["name"] = name
+        if username:
+            USERS[user_id]["username"] = username.lstrip("@").lower()
     return USERS[user_id]
 
 
-def find_user_by_phone_or_id(target: str) -> Optional[dict]:
+def find_user_by_phone_or_username(target: str) -> Optional[dict]:
     clean = (target or "").strip()
     if not clean:
         return None
-    if clean in USERS:
-        return USERS[clean]
-    norm = clean.replace(" ", "").replace("-", "")
+    norm = clean.replace(" ", "").replace("-", "").lstrip("+")
+    if norm.startswith("251") and len(norm) >= 12:
+        local_09 = "0" + norm[3:]
+    else:
+        local_09 = norm
+
+    # Check username match
+    uname_target = clean.lstrip("@").lower()
+    if uname_target and not uname_target.isdigit():
+        for u in USERS.values():
+            u_uname = (u.get("username") or "").lstrip("@").lower()
+            if u_uname and u_uname == uname_target:
+                return u
+
+    # Check phone number match
     for u in USERS.values():
-        uphone = (u.get("phone") or "").replace(" ", "").replace("-", "")
-        if uphone and uphone == norm:
+        uphone = (u.get("phone") or "").replace(" ", "").replace("-", "").lstrip("+")
+        u_local = ("0" + uphone[3:]) if (uphone.startswith("251") and len(uphone) >= 12) else uphone
+        if uphone and (uphone == norm or uphone == local_09 or u_local == norm or u_local == local_09):
             return u
     return None
 
@@ -248,11 +270,7 @@ def calculate_room_prize(room: dict) -> Tuple[float, float, int]:
     gross_pool = round(cartela_count * bet, 2)
     if cartela_count == 0:
         return 0.0, 0.0, 0
-    if cartela_count > 10:
-        net_pool = round(gross_pool * (1.0 - COMMISSION_RATE), 2)
-    else:
-        fee_total = round(cartela_count * flat_fee_per_cartela(bet), 2)
-        net_pool = max(0.0, round(gross_pool - fee_total, 2))
+    net_pool = round(gross_pool * (1.0 - COMMISSION_RATE), 2)
     return gross_pool, net_pool, cartela_count
 
 
@@ -278,10 +296,11 @@ def _finalize_winners(room: dict, winning_entries: List[dict]):
 
     if winning_entries and not room["winners_paid"]:
         share = round(net_pool / len(winning_entries), 2)
+        win_call = format_call(room["called_numbers"][-1]) if room["called_numbers"] else "-"
         for entry in winning_entries:
             entry["prize_won"] = share
             entry["bet_amount"] = room["bet_amount"]
-            entry["winning_call"] = format_call(room["called_numbers"][-1]) if room["called_numbers"] else "-"
+            entry["winning_call"] = win_call
             u = get_user(entry["user_id"], entry["user_name"])
             u["wallet_balance"] = round(u["wallet_balance"] + share, 2)
             record_history(
@@ -398,8 +417,8 @@ def verify_deposit_proof(
     has_screenshot = bool(screenshot_name and screenshot_name.strip())
     today_str = time.strftime("%Y-%m-%d")
 
-    if amount < 10:
-        return False, "ዝቅተኛው የተቀማጭ ገንዘብ 10 ETB ነው (Min 10 ETB)።"
+    if amount < MIN_DEPOSIT_ETB:
+        return False, f"ዝቅተኛው የተቀማጭ ገንዘብ {int(MIN_DEPOSIT_ETB)} ETB ነው (Min {int(MIN_DEPOSIT_ETB)} ETB)።"
 
     if bank == "CBE":
         if "telebirr" in raw_lower or "0944123180" in raw_lower or "telebirr" in (qr_payload or "").lower():
@@ -465,7 +484,10 @@ def verify_deposit_proof(
 
 
 # ==========================================
-# BINGO — TELEGRAM /START -> ONE-TAP CONTACT REGISTER (+10 ONCE) -> BOTTOM MENU
+# BINGO MINI-APP UI
+# - Equal compact 5x5 cartela board
+# - Amharic spoken number caller ("ቢ አንድ", "አይ አስራ ስድስት", "ኦ ሰባ ሁለት")
+# - Multi-winner split-win spotlight modal (for 1, 2, 3+ winners, auto-hides after 4.5s)
 # ==========================================
 HTML_TEMPLATE = """
 <!DOCTYPE html>
@@ -473,7 +495,7 @@ HTML_TEMPLATE = """
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Bingo Bot</title>
+  <title>Ethio-bingo Mini App</title>
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
   <style>
     :root {
@@ -589,15 +611,15 @@ HTML_TEMPLATE = """
       cursor: not-allowed;
     }
     .sec-title {
-      font-size: 14px;
+      font-size: 13px;
       font-weight: 900;
-      margin: 8px 0 6px 0;
+      margin: 0 0 6px 0;
       color: var(--ink);
     }
     .live-split {
       display: grid;
-      grid-template-columns: 1.15fr 1fr;
-      gap: 8px;
+      grid-template-columns: 1.12fr 1fr;
+      gap: 6px;
       align-items: start;
       margin-bottom: 10px;
     }
@@ -605,19 +627,19 @@ HTML_TEMPLATE = """
       background: var(--white);
       border: 1px solid var(--border);
       border-radius: 10px;
-      padding: 7px;
+      padding: 6px;
     }
     .master-5col {
       display: grid;
       grid-template-columns: repeat(5, 1fr);
-      gap: 3px;
+      gap: 2px;
     }
     .m-hdr {
       text-align: center;
       font-weight: 900;
-      font-size: 11px;
-      padding: 3px 0;
-      border-radius: 5px;
+      font-size: 10px;
+      padding: 2px 0;
+      border-radius: 4px;
       color: #ffffff;
     }
     .m-hdr.b { background: #2563eb; }
@@ -627,10 +649,10 @@ HTML_TEMPLATE = """
     .m-hdr.o { background: #d97706; }
     .m-cell {
       text-align: center;
-      font-size: 10px;
+      font-size: 9.5px;
       font-weight: 800;
-      padding: 4px 1px;
-      border-radius: 5px;
+      padding: 3px 1px;
+      border-radius: 4px;
       background: var(--soft);
       border: 1px solid #e2e8f0;
       color: var(--ink);
@@ -647,9 +669,9 @@ HTML_TEMPLATE = """
       color: #ffffff;
     }
     .board-label {
-      font-size: 12px;
+      font-size: 11px;
       font-weight: 900;
-      margin-bottom: 5px;
+      margin-bottom: 4px;
       color: var(--ink);
       display: flex;
       justify-content: space-between;
@@ -658,27 +680,53 @@ HTML_TEMPLATE = """
     .board-5x5 {
       display: grid;
       grid-template-columns: repeat(5, 1fr);
-      gap: 3px;
+      gap: 2px;
+      width: 100%;
     }
     .b-hdr {
       text-align: center;
       font-weight: 900;
-      font-size: 10px;
-      padding: 3px 0;
-      background: var(--soft);
-      border-radius: 5px;
+      font-size: 9px;
+      padding: 2px 0;
+      border-radius: 4px;
+      color: #ffffff;
     }
+    .b-hdr.b { background: #2563eb; }
+    .b-hdr.i { background: #dc2626; }
+    .b-hdr.n { background: #475569; }
+    .b-hdr.g { background: #16a34a; }
+    .b-hdr.o { background: #d97706; }
     .b-cell {
       background: var(--soft);
       border: 1px solid var(--border);
-      border-radius: 5px;
+      border-radius: 4px;
       aspect-ratio: 1 / 1;
       display: flex;
       align-items: center;
       justify-content: center;
-      font-size: 11px;
+      font-size: 9.5px;
       font-weight: 800;
       color: var(--ink);
+      line-height: 1;
+      padding: 0;
+      overflow: hidden;
+    }
+    .winner-item-box .b-cell {
+      border-radius: 50%;
+      border: 1.5px solid #cbd5e1;
+      background: #ffffff;
+    }
+    .winner-item-box .b-cell.marked,
+    .winner-item-box .b-cell.free {
+      background: #16a34a;
+      border-color: #14532d;
+      color: #ffffff;
+    }
+    .winner-item-box .b-cell.win-line {
+      background: #f59e0b;
+      border: 2px solid #b45309;
+      color: #ffffff;
+      box-shadow: 0 0 8px rgba(245, 158, 11, 0.85);
     }
     .b-cell.free, .b-cell.marked {
       background: #16a34a;
@@ -686,9 +734,10 @@ HTML_TEMPLATE = """
       color: #ffffff;
     }
     .b-cell.win-line {
-      background: #d97706;
-      border-color: #92400e;
+      background: #f59e0b;
+      border-color: #b45309;
       color: #ffffff;
+      box-shadow: 0 0 6px rgba(245, 158, 11, 0.75);
     }
     .formations-box {
       background: var(--white);
@@ -759,13 +808,119 @@ HTML_TEMPLATE = """
       border-color: var(--green);
       color: var(--green-dark);
     }
-    .win-box { margin-top: 10px; }
-    .win-card-item {
+    /* Multi-Winner Split-Win Spotlight Overlay (4.5s) */
+    .winner-spotlight-overlay {
+      position: fixed;
+      inset: 0;
+      background: rgba(15, 23, 42, 0.88);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 12px;
+      z-index: 95;
+    }
+    .winner-spotlight-overlay.open {
+      display: flex;
+    }
+    .winner-spotlight-card {
       background: #ffffff;
-      border: 2px solid #16a34a;
+      border: 3px solid #eab308;
+      border-radius: 18px;
+      padding: 12px;
+      width: 100%;
+      max-width: 420px;
+      max-height: 92vh;
+      overflow-y: auto;
+      text-align: center;
+      box-shadow: 0 14px 36px rgba(0, 0, 0, 0.45);
+    }
+    .bingo-banner {
+      background: linear-gradient(135deg, #ec4899, #d946ef);
+      color: #ffffff;
+      border-radius: 14px;
+      padding: 10px 8px;
+      margin-bottom: 10px;
+    }
+    .bingo-banner-title {
+      font-size: 24px;
+      font-weight: 900;
+      letter-spacing: 1px;
+      margin-bottom: 3px;
+    }
+    .bingo-banner-names {
+      font-size: 13px;
+      font-weight: 800;
+      line-height: 1.3;
+    }
+    .win-ball-wrap {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      margin: 6px 0 10px 0;
+    }
+    .win-ball-circle {
+      width: 64px;
+      height: 64px;
+      border-radius: 50%;
+      background: radial-gradient(circle at 30% 30%, #fef08a, #facc15 65%, #ca8a04);
+      border: 3px solid #eab308;
+      box-shadow: 0 0 18px rgba(250, 204, 21, 0.85);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 18px;
+      font-weight: 900;
+      color: #1e293b;
+    }
+    .win-ball-pill {
+      margin-top: 6px;
+      background: #fef9c3;
+      border: 1px solid #eab308;
+      color: #854d0e;
+      font-size: 11px;
+      font-weight: 900;
+      padding: 3px 12px;
+      border-radius: 999px;
+    }
+    .winners-cards-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      gap: 8px;
+      margin-top: 6px;
+    }
+    .winner-item-box {
+      background: #f8fafc;
+      border: 1.5px solid #cbd5e1;
       border-radius: 12px;
-      padding: 10px;
-      margin-bottom: 8px;
+      padding: 7px;
+      text-align: center;
+    }
+    .winner-item-hdr {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      font-size: 10.5px;
+      font-weight: 900;
+      color: var(--ink);
+      margin-bottom: 6px;
+      text-align: left;
+      gap: 4px;
+    }
+    .winner-item-won {
+      color: #15803d;
+      text-align: right;
+    }
+    .winner-cartela-foot {
+      margin-top: 5px;
+      font-size: 11px;
+      font-weight: 900;
+      color: #0284c7;
+    }
+    .split-win-note {
+      margin-top: 8px;
+      font-size: 11px;
+      font-weight: 800;
+      color: #64748b;
     }
     .back-lobby-bar {
       display: flex;
@@ -821,13 +976,13 @@ HTML_TEMPLATE = """
   <div id="gameSection" class="modal-bg open" style="position:relative; inset:auto; background:transparent; padding:8px; display:flex;">
     <div class="modal-box" style="max-width:440px; width:100%; max-height:none; background:var(--chat-bg);">
       <div class="back-lobby-bar">
-        <span id="liveBingoTitle" style="font-size:12px; font-weight:900;">🎮 ቀጥታ ቢንጎ</span>
+        <span id="liveBingoTitle" style="font-size:12px; font-weight:900;">🎮 Ethio-Bingo</span>
         <span id="walletBadge" style="font-size:11px; font-weight:900; color:var(--green-dark);">0.00 ETB</span>
         <select id="gameLangSelect" class="top-sel" onchange="onGameLangChange()">
           <option value="am">አማርኛ</option>
-          <option value="en">English</option>
           <option value="ti">ትግርኛ</option>
-          <option value="om">Afaan Oromoo</option>
+          <option value="en">English</option>
+          <option value="om">Oromoo</option>
         </select>
       </div>
       <div class="stats-grid">
@@ -868,8 +1023,13 @@ HTML_TEMPLATE = """
           <div>
             <div style="font-size:10px; font-weight:800; color:var(--muted);" id="lblCurrentCall">CURRENT CALL</div>
             <div class="current-call" id="currentCallText">-</div>
+            <div style="font-size:11px; font-weight:800; color:var(--green-dark);" id="currentCallAmharic">-</div>
           </div>
-          <button type="button" id="voiceToggleBtn" class="voice-btn on" onclick="toggleVoice()">🔊 ON</button>
+          <div style="text-align:center;">
+            <div style="font-size:10px; font-weight:800; color:var(--muted);" id="lblCalledCount">የወጡ ቁጥሮች</div>
+            <div style="font-size:16px; font-weight:900; color:var(--ink);" id="calledCountVal">0</div>
+          </div>
+          <button type="button" id="voiceToggleBtn" class="voice-btn on" onclick="toggleVoice()">🔊 ድምፅ ON</button>
         </div>
 
         <div class="live-split">
@@ -885,15 +1045,13 @@ HTML_TEMPLATE = """
         </div>
       </div>
 
-      <div id="winnerPanel" class="win-box hidden">
-        <div id="winnerDetails"></div>
-      </div>
 
-      <div class="formations-box">
-        <div id="formationsHeading" class="sec-title" style="margin:0;">የማሸነፊያ አወቃቀሮች (Winning Formations)</div>
-        <div id="formationsGrid" class="formations-grid"></div>
-      </div>
     </div>
+  </div>
+
+  <!-- 4.5s Multi-Winner Split-Win Spotlight Overlay -->
+  <div id="winnerSpotlight" class="winner-spotlight-overlay">
+    <div class="winner-spotlight-card" id="winnerSpotlightCard"></div>
   </div>
 
   <div id="alertModal" class="modal-bg">
@@ -916,6 +1074,8 @@ HTML_TEMPLATE = """
     let latestState = null;
     let voiceEnabled = true;
     let lastSpokenCall = "";
+    let shownWinnerRoundKey = "";
+    let winnerHideTimer = null;
 
     const WINNING_FORMATIONS = [
       { name: "Horizontal Row", cells: new Set(["2,0", "2,1", "2,2", "2,3", "2,4"]) },
@@ -930,28 +1090,100 @@ HTML_TEMPLATE = """
       am: {
         players: "ተጫዋቾች", prize: "ሽልማት", bet: "መደብ", timer: "ሰዓት",
         cartela: "ካርቴላ (1–200)", boardTitle: "የካርቴላ ቦርድ",
-        currentCall: "የአሁኑ ጥሪ", liveBingo: "🎮 ቀጥታ ቢንጎ",
-        formationsTitle: "የማሸነፊያ አወቃቀሮች (Winning Formations)"
-      },
-      en: {
-        players: "Players", prize: "Prize", bet: "Stake", timer: "Timer",
-        cartela: "Cartela (1–200)", boardTitle: "Cartela Board",
-        currentCall: "CURRENT CALL", liveBingo: "🎮 Live Bingo",
-        formationsTitle: "Winning Formations"
+        currentCall: "የአሁኑ ጥሪ", liveBingo: "🎮 Ethio-Bingo",
+        formationsTitle: "የማሸነፊያ አወቃቀሮች (Winning Formations)",
+        wonGame: "ጨዋታውን አሸንፈዋል!",
+        winNumLbl: "🏆 የማሸነፊያ ቁጥር (WINNING NUMBER!)",
+        sharedWinners: "የጋራ አሸናፊዎች (Shared Winners / Split Win)"
       },
       ti: {
         players: "ተጻወትቲ", prize: "ሽልማት", bet: "መደብ", timer: "ሰዓት",
         cartela: "ካርቴላ (1–200)", boardTitle: "ቦርድ ካርቴላ",
-        currentCall: "ሕጂ ዝተጸውዐ", liveBingo: "🎮 ቀጥታ ቢንጎ",
-        formationsTitle: "ናይ ምዕዋት ቅርጽታት (Winning Formations)"
+        currentCall: "ሕጂ ዝተጸውዐ", liveBingo: "🎮 Ethio-Bingo",
+        formationsTitle: "ናይ ምዕዋት ቅርጽታት (Winning Formations)",
+        wonGame: "ጸወታ ተዓዊቶም!",
+        winNumLbl: "🏆 ናይ ምዕዋት ቁጽሪ (WINNING NUMBER!)",
+        sharedWinners: "ናይ ሓባር ተዓወትቲ (Split Win)"
+      },
+      en: {
+        players: "Players", prize: "Prize", bet: "Stake", timer: "Timer",
+        cartela: "Cartela (1–200)", boardTitle: "Cartela Board",
+        currentCall: "CURRENT CALL", liveBingo: "🎮 Ethio-Bingo",
+        formationsTitle: "Winning Formations",
+        wonGame: "has won the game!",
+        winNumLbl: "🏆 WINNING NUMBER!",
+        sharedWinners: "Shared Winners (Split Win)"
       },
       om: {
         players: "Taphattoota", prize: "Badhaasa", bet: "Qooda", timer: "Yeroo",
         cartela: "Kaartelaa (1–200)", boardTitle: "Gabatee Kaartelaa",
-        currentCall: "WAAMICHA AMMAA", liveBingo: "🎮 Biingoo Kallattii",
-        formationsTitle: "Kallattii Injifannoo (Winning Formations)"
+        currentCall: "WAAMICHA AMMAA", liveBingo: "🎮 Ethio-Bingo",
+        formationsTitle: "Kallattii Injifannoo (Winning Formations)",
+        wonGame: "tapha mo'ataniiru!",
+        winNumLbl: "🏆 LAKKOOFSAA MO'ICHAA (WINNING NUMBER!)",
+        sharedWinners: "Injifattoota Waliinii (Split Win)"
       }
     };
+
+    // Convert 1-75 into full Amharic spoken words (e.g., B-1 -> "ቢ አንድ", I-16 -> "አይ አስራ ስድስት", O-72 -> "ኦ ሰባ ሁለት")
+    function numberToAmharicWords(n) {
+      const ones = ["", "አንድ", "ሁለት", "ሶስት", "አራት", "አምስት", "ስድስት", "ሰባት", "ስምንት", "ዘጠኝ"];
+      const tens = {
+        10: "አስር",
+        20: "ሃያ",
+        30: "ሰላሳ",
+        40: "አርባ",
+        50: "ሃምሳ",
+        60: "ስልሳ",
+        70: "ሰባ"
+      };
+      if (n < 10) return ones[n] || String(n);
+      if (n === 10) return "አስር";
+      if (n > 10 && n < 20) return `አስራ ${ones[n - 10]}`;
+      const t = Math.floor(n / 10) * 10;
+      const r = n % 10;
+      const tWord = tens[t] || "";
+      return r === 0 ? tWord : `${tWord} ${ones[r]}`;
+    }
+
+    function formatAmharicCallPhrase(callCode) {
+      if (!callCode || !callCode.includes("-")) return callCode;
+      const parts = callCode.split("-");
+      const letterMap = { B: "ቢ", I: "አይ", N: "ኤን", G: "ጂ", O: "ኦ" };
+      const prefix = letterMap[parts[0]] || parts[0];
+      const numVal = parseInt(parts[1], 10);
+      const numWords = isNaN(numVal) ? parts[1] : numberToAmharicWords(numVal);
+      return `${prefix} ${numWords}`;
+    }
+
+    function speakCall(callCode) {
+      const amPhrase = formatAmharicCallPhrase(callCode);
+      const amEl = document.getElementById("currentCallAmharic");
+      if (amEl) amEl.textContent = amPhrase || "-";
+
+      if (!voiceEnabled || !callCode || callCode === "-" || callCode === lastSpokenCall) return;
+      lastSpokenCall = callCode;
+      if (!("speechSynthesis" in window)) return;
+      try {
+        window.speechSynthesis.cancel();
+        const utter = new SpeechSynthesisUtterance(amPhrase);
+        utter.lang = "am-ET";
+        utter.rate = 0.92;
+        window.speechSynthesis.speak(utter);
+      } catch (e) {}
+    }
+
+    function toggleVoice() {
+      voiceEnabled = !voiceEnabled;
+      const btn = document.getElementById("voiceToggleBtn");
+      btn.textContent = voiceEnabled ? "🔊 ድምፅ ON" : "🔇 ድምፅ OFF";
+      btn.classList.toggle("on", voiceEnabled);
+      if (voiceEnabled && lastSpokenCall) {
+        const prev = lastSpokenCall;
+        lastSpokenCall = "";
+        speakCall(prev);
+      }
+    }
 
     function renderFormationsGrid() {
       const wrap = document.getElementById("formationsGrid");
@@ -978,39 +1210,6 @@ HTML_TEMPLATE = """
         card.appendChild(mini);
         wrap.appendChild(card);
       });
-    }
-
-    function formatAmharicCallSpeech(callCode) {
-      if (!callCode || !callCode.includes("-")) return callCode;
-      const parts = callCode.split("-");
-      const letterMap = { B: "ቢ", I: "አይ", N: "ኤን", G: "ጂ", O: "ኦ" };
-      const prefix = letterMap[parts[0]] || parts[0];
-      return `${prefix} ${parts[1]}`;
-    }
-
-    function speakCall(callCode) {
-      if (!voiceEnabled || !callCode || callCode === "-" || callCode === lastSpokenCall) return;
-      lastSpokenCall = callCode;
-      if (!("speechSynthesis" in window)) return;
-      try {
-        window.speechSynthesis.cancel();
-        const utter = new SpeechSynthesisUtterance(formatAmharicCallSpeech(callCode));
-        utter.lang = "am-ET";
-        utter.rate = 0.95;
-        window.speechSynthesis.speak(utter);
-      } catch (e) {}
-    }
-
-    function toggleVoice() {
-      voiceEnabled = !voiceEnabled;
-      const btn = document.getElementById("voiceToggleBtn");
-      btn.textContent = voiceEnabled ? "🔊 ON" : "🔇 OFF";
-      btn.classList.toggle("on", voiceEnabled);
-      if (voiceEnabled && lastSpokenCall) {
-        const prev = lastSpokenCall;
-        lastSpokenCall = "";
-        speakCall(prev);
-      }
     }
 
     function applyLang(lang) {
@@ -1075,10 +1274,17 @@ HTML_TEMPLATE = """
     function build5x5BoardElement(board, calledSet, winCoordsSet) {
       const g = document.createElement("div");
       g.className = "board-5x5";
-      ["B", "I", "N", "G", "O"].forEach(lbl => {
+      const hdrSpecs = [
+        { l: "B", c: "b" },
+        { l: "I", c: "i" },
+        { l: "N", c: "n" },
+        { l: "G", c: "g" },
+        { l: "O", c: "o" }
+      ];
+      hdrSpecs.forEach(item => {
         const h = document.createElement("div");
-        h.className = "b-hdr";
-        h.textContent = lbl;
+        h.className = `b-hdr ${item.c}`;
+        h.textContent = item.l;
         g.appendChild(h);
       });
       for (let r = 0; r < 5; r++) {
@@ -1088,7 +1294,7 @@ HTML_TEMPLATE = """
           cell.className = "b-cell";
           const coordKey = `${r},${c}`;
           if (val === null) {
-            cell.textContent = "FREE";
+            cell.textContent = "★";
             cell.classList.add("free");
           } else {
             cell.textContent = val;
@@ -1138,6 +1344,96 @@ HTML_TEMPLATE = """
       });
     }
 
+    function showMultiWinnerSpotlight(winners, calledSet, betAmount, latestCall) {
+      const overlay = document.getElementById("winnerSpotlight");
+      const card = document.getElementById("winnerSpotlightCard");
+      if (!overlay || !card || !winners || !winners.length) return;
+
+      const t = I18N[currentLang] || I18N.am;
+      card.innerHTML = "";
+
+      // Top BINGO! banner listing all winners (1, 2, 3+ winners)
+      const banner = document.createElement("div");
+      banner.className = "bingo-banner";
+      const bTitle = document.createElement("div");
+      bTitle.className = "bingo-banner-title";
+      bTitle.textContent = "BINGO!";
+      banner.appendChild(bTitle);
+
+      const namesList = winners.map(w => w.user_name);
+      const joinedNames = namesList.length > 1
+        ? `${namesList.slice(0, -1).join(", ")} & ${namesList[namesList.length - 1]}`
+        : namesList[0];
+      const bNames = document.createElement("div");
+      bNames.className = "bingo-banner-names";
+      bNames.textContent = `🎉 ${joinedNames} ${t.wonGame} 🎉`;
+      banner.appendChild(bNames);
+      card.appendChild(banner);
+
+      // Winning Number Ball
+      const winNum = (winners[0] && winners[0].winning_call) || latestCall || "-";
+      const ballWrap = document.createElement("div");
+      ballWrap.className = "win-ball-wrap";
+      const ballCircle = document.createElement("div");
+      ballCircle.className = "win-ball-circle";
+      ballCircle.textContent = winNum;
+      ballWrap.appendChild(ballCircle);
+      const ballPill = document.createElement("div");
+      ballPill.className = "win-ball-pill";
+      ballPill.textContent = t.winNumLbl;
+      ballWrap.appendChild(ballPill);
+      card.appendChild(ballWrap);
+
+      // Side-by-side winner cards (#1, #2, #3...)
+      const cardsGrid = document.createElement("div");
+      cardsGrid.className = "winners-cards-grid";
+
+      winners.forEach((w, idx) => {
+        const item = document.createElement("div");
+        item.className = "winner-item-box";
+
+        const hdr = document.createElement("div");
+        hdr.className = "winner-item-hdr";
+        const leftInfo = document.createElement("div");
+        leftInfo.innerHTML = `#${idx + 1} 👤<br>Name: ${w.user_name}`;
+        const rightInfo = document.createElement("div");
+        rightInfo.className = "winner-item-won";
+        const bVal = Number(w.bet_amount || betAmount || 10).toFixed(0);
+        const wVal = Number(w.prize_won || 0).toFixed(0);
+        rightInfo.innerHTML = `Bet ${bVal} ·<br>Won ${wVal} ETB`;
+        hdr.appendChild(leftInfo);
+        hdr.appendChild(rightInfo);
+        item.appendChild(hdr);
+
+        const winSet = new Set((w.line_coords || []).map(pt => `${pt[0]},${pt[1]}`));
+        if (w.board) {
+          item.appendChild(build5x5BoardElement(w.board, calledSet, winSet));
+        }
+
+        const foot = document.createElement("div");
+        foot.className = "winner-cartela-foot";
+        foot.textContent = `Cartela #: ${w.cartela_id}`;
+        item.appendChild(foot);
+
+        cardsGrid.appendChild(item);
+      });
+
+      card.appendChild(cardsGrid);
+
+      if (winners.length > 1) {
+        const note = document.createElement("div");
+        note.className = "split-win-note";
+        note.textContent = t.sharedWinners;
+        card.appendChild(note);
+      }
+
+      overlay.classList.add("open");
+      if (winnerHideTimer) clearTimeout(winnerHideTimer);
+      winnerHideTimer = setTimeout(() => {
+        overlay.classList.remove("open");
+      }, 5500);
+    }
+
     function render(state) {
       latestState = state;
       const u = state.users ? state.users[currentUserId] : null;
@@ -1153,10 +1449,46 @@ HTML_TEMPLATE = """
 
       const selPanel = document.getElementById("selectPanel");
       const activeBoardPanel = document.getElementById("activeBoardPanel");
+      const calledArr = b.called_numbers || [];
+      const calledSet = new Set(calledArr);
+      const calls = b.called_formatted || [];
+      const latestCall = calls.length ? calls[calls.length - 1] : "-";
+
+      const countEl = document.getElementById("calledCountVal");
+      if (countEl) countEl.textContent = String(calledArr.length);
+
+      const hasWinners = (b.phase === "finished" && b.winners && b.winners.length > 0);
+      if (hasWinners) {
+        const roundKey = `${b.bet_amount}_${b.round_index}_${b.winners.map(w => w.cartela_id).join(",")}`;
+        if (roundKey !== shownWinnerRoundKey) {
+          shownWinnerRoundKey = roundKey;
+          showMultiWinnerSpotlight(b.winners, calledSet, b.bet_amount, latestCall);
+          if (voiceEnabled && ("speechSynthesis" in window)) {
+            try {
+              const winNames = b.winners.map(w => w.user_name).join(" እና ");
+              const winCarts = b.winners.map(w => `ካርቴላ ቁጥር ${numberToAmharicWords(Number(w.cartela_id))}`).join(" እና ");
+              const speakWin = `ቢንጎ! ${winNames} በ${winCarts} አሸንፈዋል!`;
+              window.speechSynthesis.cancel();
+              const uWin = new SpeechSynthesisUtterance(speakWin);
+              uWin.lang = "am-ET";
+              uWin.rate = 0.92;
+              window.speechSynthesis.speak(uWin);
+            } catch (e) {}
+          }
+        }
+      } else if (b.phase === "selecting") {
+        shownWinnerRoundKey = "";
+        const overlay = document.getElementById("winnerSpotlight");
+        if (overlay) overlay.classList.remove("open");
+      }
+
       if (b.phase === "selecting") {
         selPanel.classList.remove("hidden");
         activeBoardPanel.classList.add("hidden");
         lastSpokenCall = "";
+      } else if (hasWinners) {
+        selPanel.classList.add("hidden");
+        activeBoardPanel.classList.add("hidden");
       } else {
         selPanel.classList.add("hidden");
         activeBoardPanel.classList.remove("hidden");
@@ -1172,11 +1504,7 @@ HTML_TEMPLATE = """
         }
       }
 
-      const calledArr = b.called_numbers || [];
-      const calledSet = new Set(calledArr);
       const latestNum = calledArr.length ? calledArr[calledArr.length - 1] : null;
-      const calls = b.called_formatted || [];
-      const latestCall = calls.length ? calls[calls.length - 1] : "-";
       document.getElementById("currentCallText").textContent = latestCall;
       if (b.phase === "drawing" && latestCall !== "-") {
         speakCall(latestCall);
@@ -1225,30 +1553,6 @@ HTML_TEMPLATE = """
         card.appendChild(build5x5BoardElement(board, calledSet, null));
         boardsList.appendChild(card);
       });
-
-      const winPanel = document.getElementById("winnerPanel");
-      const winDetails = document.getElementById("winnerDetails");
-      if (b.phase === "finished" && b.winners && b.winners.length > 0) {
-        winPanel.classList.remove("hidden");
-        winDetails.innerHTML = "";
-        b.winners.forEach(w => {
-          const item = document.createElement("div");
-          item.className = "win-card-item";
-          const winSet = new Set((w.line_coords || []).map(pt => `${pt[0]},${pt[1]}`));
-          item.innerHTML = `
-            <div style="font-weight:900; font-size:13px;">${w.user_name} — Cartela #${w.cartela_id}</div>
-            <div style="font-size:11px; color:var(--muted); margin:2px 0 6px 0;">
-              Bet ${Number(w.bet_amount || b.bet_amount).toFixed(0)} • Won <strong>${Number(w.prize_won).toFixed(2)} ETB</strong>
-            </div>
-          `;
-          if (w.board) {
-            item.appendChild(build5x5BoardElement(w.board, calledSet, winSet));
-          }
-          winDetails.appendChild(item);
-        });
-      } else {
-        winPanel.classList.add("hidden");
-      }
     }
 
     function pollState() {
@@ -1261,7 +1565,6 @@ HTML_TEMPLATE = """
         .catch(() => {});
     }
 
-    renderFormationsGrid();
     pollState();
     setInterval(pollState, 600);
   </script>
@@ -1271,7 +1574,7 @@ HTML_TEMPLATE = """
 
 
 # ==========================================
-# TELEGRAM BOT API MENU & WEBHOOK / POLLING HANDLER
+# CONVERSATIONAL BOT FLOW (EXACT VIP BINGO INLINE + REPLY KEYBOARD UX)
 # ==========================================
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 WEBAPP_URL = (
@@ -1280,6 +1583,14 @@ WEBAPP_URL = (
     or "https://ethio-keno-exlm.onrender.com"
 ).rstrip("/")
 
+USER_BOT_FLOW: Dict[str, dict] = {}
+
+
+def _get_flow(tg_uid: str) -> dict:
+    if tg_uid not in USER_BOT_FLOW:
+        USER_BOT_FLOW[tg_uid] = {"step": None, "data": {}}
+    return USER_BOT_FLOW[tg_uid]
+
 
 def _user_webapp_url(tg_uid: str) -> str:
     base = WEBAPP_URL or "https://ethio-keno-exlm.onrender.com"
@@ -1287,54 +1598,22 @@ def _user_webapp_url(tg_uid: str) -> str:
     return f"{base}{sep}uid={urllib.parse.quote(str(tg_uid))}"
 
 
-def build_tg_reply_keyboard(lang: str = "am", web_app_url: str = "") -> dict:
-    labels = {
-        "am": {
-            "play": "🎮 Play Bingo",
-            "bal": "💰 Balance",
-            "dep": "💳 Deposit",
-            "wd": "💸 Withdraw",
-            "tr": "⇄ Transfer",
-            "hist": "📜 History",
-            "inv": "👥 Invite",
-            "lang": "🌐 Language",
-            "rules": "🆘 Help & Rules",
-        },
-        "en": {
-            "play": "🎮 Play Bingo",
-            "bal": "💰 Balance",
-            "dep": "💳 Deposit",
-            "wd": "💸 Withdraw",
-            "tr": "⇄ Transfer",
-            "hist": "📜 History",
-            "inv": "👥 Invite",
-            "lang": "🌐 Language",
-            "rules": "🆘 Help & Rules",
-        },
-        "ti": {
-            "play": "🎮 Play Bingo",
-            "bal": "💰 Balance",
-            "dep": "💳 Deposit",
-            "wd": "💸 Withdraw",
-            "tr": "⇄ Transfer",
-            "hist": "📜 History",
-            "inv": "👥 Invite",
-            "lang": "🌐 Language",
-            "rules": "🆘 Help & Rules",
-        },
-        "om": {
-            "play": "🎮 Play Bingo",
-            "bal": "💰 Balance",
-            "dep": "💳 Deposit",
-            "wd": "💸 Withdraw",
-            "tr": "⇄ Transfer",
-            "hist": "📜 History",
-            "inv": "👥 Invite",
-            "lang": "🌐 Language",
-            "rules": "🆘 Help & Rules",
-        },
+def _menu_labels(lang: str) -> dict:
+    return {
+        "play": "🎮 Play Bingo (Start)",
+        "bal": "💰 Balance",
+        "dep": "💳 Deposit",
+        "wd": "💸 Withdraw",
+        "tr": "⇄ Transfer",
+        "hist": "📜 History",
+        "inv": "👥 Invite",
+        "lang": "🌐 Language",
+        "rules": "🆘 Help & Rules",
     }
-    L = labels.get(lang, labels["am"])
+
+
+def build_tg_reply_keyboard(lang: str = "am", web_app_url: str = "") -> dict:
+    L = _menu_labels(lang)
     play_btn = {"text": L["play"], "web_app": {"url": web_app_url}} if web_app_url else {"text": L["play"]}
     return {
         "keyboard": [
@@ -1359,6 +1638,93 @@ def build_tg_contact_keyboard() -> dict:
     }
 
 
+def build_deposit_method_inline() -> dict:
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "📱 Telebirr", "callback_data": "dep_bank:Telebirr"},
+                {"text": "🏦 CBE (Bank)", "callback_data": "dep_bank:CBE"},
+            ],
+            [{"text": "❌ Cancel", "callback_data": "cancel_action"}],
+        ]
+    }
+
+
+def build_amount_presets_inline(prefix: str) -> dict:
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "50 ETB", "callback_data": f"{prefix}:50"},
+                {"text": "100 ETB", "callback_data": f"{prefix}:100"},
+                {"text": "200 ETB", "callback_data": f"{prefix}:200"},
+            ],
+            [
+                {"text": "500 ETB", "callback_data": f"{prefix}:500"},
+                {"text": "1,000 ETB", "callback_data": f"{prefix}:1000"},
+                {"text": "✍️ Other Amount", "callback_data": f"{prefix}:other"},
+            ],
+            [{"text": "❌ Cancel", "callback_data": "cancel_action"}],
+        ]
+    }
+
+
+def build_withdraw_method_inline() -> dict:
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "📱 Telebirr", "callback_data": "wd_bank:Telebirr"},
+                {"text": "🏦 CBE", "callback_data": "wd_bank:CBE"},
+            ],
+            [{"text": "❌ Cancel", "callback_data": "cancel_action"}],
+        ]
+    }
+
+
+def build_cancel_inline() -> dict:
+    return {
+        "inline_keyboard": [
+            [{"text": "❌ Cancel", "callback_data": "cancel_action"}],
+        ]
+    }
+
+
+def build_main_menu_inline() -> dict:
+    return {
+        "inline_keyboard": [
+            [{"text": "🏠 Main Menu", "callback_data": "main_menu"}],
+        ]
+    }
+
+
+def build_language_inline(current_code: str = "am") -> dict:
+    def mark(code: str, label: str) -> str:
+        return f"✅ {label}" if current_code == code else label
+
+    return {
+        "inline_keyboard": [
+            [
+                {"text": mark("am", "🇪🇹 አማርኛ"), "callback_data": "set_lang:am"},
+                {"text": mark("en", "🇬🇧 English"), "callback_data": "set_lang:en"},
+            ],
+            [
+                {"text": mark("om", "🇪🇹 Afaan Oromoo"), "callback_data": "set_lang:om"},
+                {"text": mark("ti", "🇪🇹 ትግርኛ"), "callback_data": "set_lang:ti"},
+            ],
+            [{"text": "🏠 Main Menu", "callback_data": "main_menu"}],
+        ]
+    }
+
+
+def build_rules_support_inline() -> dict:
+    admin_handle = ADMIN_USERNAME.lstrip("@")
+    return {
+        "inline_keyboard": [
+            [{"text": f"💬 Support Team ({ADMIN_USERNAME})", "url": f"https://t.me/{admin_handle}"}],
+            [{"text": "🏠 Main Menu", "callback_data": "main_menu"}],
+        ]
+    }
+
+
 def tg_api_call(method: str, payload: dict):
     if not BOT_TOKEN:
         return {"ok": False, "error": "BOT_TOKEN not set"}
@@ -1377,7 +1743,350 @@ def tg_api_call(method: str, payload: dict):
         return {"ok": False, "error": str(exc)}
 
 
+def _format_rules_message() -> str:
+    return (
+        "🆘 *Ethio-Bingo — Full Gameplay & Payout Guide*\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        "1️⃣ *Getting Started (/start)*\n"
+        "• Open the bot and tap /start.\n"
+        "• Pick your language (አማርኛ, English, Afaan Oromoo, ትግርኛ).\n"
+        f"• Verify your phone number once via Share Contact to receive a one-time +{int(WELCOME_BONUS_ETB)} ETB welcome bonus.\n\n"
+        f"2️⃣ *Fast Deposit (Min {int(MIN_DEPOSIT_ETB)} ETB)*\n"
+        "• Tap 💳 Deposit and choose *Telebirr* or *CBE (Bank)*.\n"
+        "• Transfer funds to our official account, select/enter the exact amount, and send the official receipt link (full SMS), QR code, or clear receipt screenshot.\n"
+        "• Our system verifies authenticity, non-duplicate status, and today's date automatically.\n\n"
+        "3️⃣ *Joining a Round & Cartelas (1–200)*\n"
+        "• Tap 🎮 Play Bingo (Start) to launch the live game.\n"
+        "• Select your stake: 10 ETB (45s), 20 ETB (50s), 30 ETB (55s), 50 ETB (60s), or 100 ETB (70s).\n"
+        "• Pick 1 or up to 2 Cartelas (1–200) — tap a selected cartela again before the timer ends for an instant 100% refund.\n\n"
+        "4️⃣ *Live B-I-N-G-O & 6 Winning Patterns*\n"
+        "• Balls 1–75 are drawn every 2 sec; center ⭐ FREE is pre-marked.\n"
+        "• 6 Winning Patterns: Horizontal Row, Vertical Column, Diagonal from Top-Right, Four Corners, Center Cross (+), Diagonal from Top-Left.\n\n"
+        "5️⃣ *Fair Payouts & Commission*\n"
+        "• 80% Winner Prize (Derash) / 20% Service Fee.\n"
+        "• Split Win: Multiple simultaneous winners (2, 3+) share the prize equally! If all 75 balls finish with no winner, 100% is refunded.\n\n"
+        f"6️⃣ *Withdraw (Min {int(MIN_WITHDRAW_ETB)} ETB), Transfer & Invite*\n"
+        "• 💸 Withdraw: To Telebirr or CBE.\n"
+        "• 🔁 Transfer: Send balance to players via phone number or @username.\n"
+        f"• 👥 Invite Friends: Earn a +{int(REFERRAL_BONUS_ETB)} ETB bonus when your friend joins & registers via your link/QR!\n\n"
+        f"👤 *24/7 Support Team:* {ADMIN_USERNAME}"
+    )
+
+
+def _send_deposit_bank_details(chat_id, flow: dict, bank: str):
+    acct = PAYMENT_ACCOUNTS[bank]
+    flow["data"] = {"bank": bank}
+    flow["step"] = "deposit_enter_amount"
+    icon = "🏦" if bank == "CBE" else "📱"
+    tg_api_call("sendMessage", {
+        "chat_id": chat_id,
+        "text": (
+            f"{icon} *{acct['bank']}*\n"
+            f"Transfer to:\n"
+            f"👆 `{acct['account_number']}` (tap to copy)\n"
+            f"👤 Account Name: *{acct['account_name']}*\n\n"
+            f"After sending, select or enter the *exact* amount you transferred (min {int(MIN_DEPOSIT_ETB)} ETB):"
+        ),
+        "parse_mode": "Markdown",
+        "reply_markup": build_amount_presets_inline("dep_amt"),
+    })
+
+
+def _send_deposit_amount_confirmed(chat_id, flow: dict, amt: float):
+    bank = flow["data"].get("bank", "Telebirr")
+    flow["data"]["amount"] = amt
+    flow["step"] = "deposit_await_proof"
+    tg_api_call("sendMessage", {
+        "chat_id": chat_id,
+        "text": (
+            f"✅ *{amt:.2f} ETB — {bank}*\n\n"
+            f"👉 Send the *official receipt link* (full SMS) or a clear *receipt Screenshot / QR Code* below:\n"
+            f"_(Note: Plain text without a receipt link or screenshot is not accepted.)_"
+        ),
+        "parse_mode": "Markdown",
+        "reply_markup": build_cancel_inline(),
+    })
+
+
+def _send_withdraw_bank_selected(chat_id, user: dict, flow: dict, method: str):
+    flow["data"] = {"method": method}
+    flow["step"] = "withdraw_enter_amount"
+    tg_api_call("sendMessage", {
+        "chat_id": chat_id,
+        "text": (
+            f"💸 Select or enter withdrawal amount (min {int(MIN_WITHDRAW_ETB)} ETB)\n"
+            f"💰 Available balance: *{user['wallet_balance']:.2f} ETB*"
+        ),
+        "parse_mode": "Markdown",
+        "reply_markup": build_amount_presets_inline("wd_amt"),
+    })
+
+
+def _send_withdraw_amount_selected(chat_id, user: dict, flow: dict, amt: float):
+    method = flow["data"].get("method", "Telebirr")
+    if amt < MIN_WITHDRAW_ETB:
+        tg_api_call("sendMessage", {
+            "chat_id": chat_id,
+            "text": f"❌ Minimum withdrawal amount is {int(MIN_WITHDRAW_ETB)} ETB! Available: *{user['wallet_balance']:.2f} ETB*",
+            "parse_mode": "Markdown",
+            "reply_markup": build_cancel_inline(),
+        })
+        return
+    if user["wallet_balance"] < amt:
+        flow["step"] = None
+        flow["data"] = {}
+        tg_api_call("sendMessage", {
+            "chat_id": chat_id,
+            "text": f"❌ Insufficient balance! Available: *{user['wallet_balance']:.2f} ETB* (በቂ ባላንስ የለህም)",
+            "parse_mode": "Markdown",
+        })
+        return
+    flow["data"]["amount"] = amt
+    flow["step"] = "withdraw_enter_account"
+    acct_prompt = (
+        f"📱 Enter your *Telebirr* phone number (09...) and full name (e.g., `0944123180 - Full Name`):"
+        if method == "Telebirr"
+        else f"🏦 Enter your *CBE* account number (1000...) and full name (e.g., `1000... - Full Name`):"
+    )
+    tg_api_call("sendMessage", {
+        "chat_id": chat_id,
+        "text": f"✅ Withdrawal: *{amt:.2f} ETB ({method})*\n\n{acct_prompt}",
+        "parse_mode": "Markdown",
+        "reply_markup": build_cancel_inline(),
+    })
+
+
+def _send_invite_card(chat_id, tg_uid: str, user: dict):
+    link = f"https://t.me/{BOT_USERNAME}?start=inv_{tg_uid}"
+    invited_list = user.get("invited_users") or []
+    total_invited = len(invited_list)
+    earned_etb = total_invited * REFERRAL_BONUS_ETB
+    qr_url = f"https://api.qrserver.com/v1/create-qr-code/?size=360x360&data={urllib.parse.quote(link)}"
+    share_text = urllib.parse.quote(
+        f"🎮 Ethio-Bingo! Scan the QR Code or tap the link to join & win!\n"
+        f"🎁 Join via invite & earn +{int(REFERRAL_BONUS_ETB)} ETB bonus!\n{link}"
+    )
+
+    # 1) Send Personal Referral QR Code Photo
+    tg_api_call("sendPhoto", {
+        "chat_id": chat_id,
+        "photo": qr_url,
+        "caption": (
+            f"📸 *Your Personal Referral QR Code*\n"
+            f"When your friend scans this QR code, you earn *+{int(REFERRAL_BONUS_ETB)} ETB*!\n"
+            f"👥 Invited: {total_invited} | 💰 Earned: {earned_etb:.2f} ETB\n"
+            f"{link}"
+        ),
+        "parse_mode": "Markdown",
+    })
+
+    # 2) Send Full Invite & Rules Guide + Inline Action Buttons
+    guide_msg = (
+        f"👥 *Invite Friends & Earn Rewards!*\n"
+        f"🎁 Earn *+{int(REFERRAL_BONUS_ETB)} ETB* for every friend who joins & registers via your link or QR code!\n"
+        f"👥 Total Invited: *{total_invited}* | 💰 Bonus Earned: *{earned_etb:.2f} ETB*\n\n"
+        f"📜 *Full Gameplay & Rules Included for Your Friend:*\n"
+        f"• *1. Start:* /start → 4 languages → Share Contact.\n"
+        f"• *2. Deposit:* Min {int(MIN_DEPOSIT_ETB)} ETB via Telebirr / CBE (official receipt link or screenshot).\n"
+        f"• *3. Play:* Pick 1–2 cartelas (1–200) in 45s–70s (10–100 ETB).\n"
+        f"• *4. 6 Winning Patterns:* Horizontal Row, Vertical Column, Diagonal from Top-Right, Four Corners, Center Cross (+), Diagonal from Top-Left.\n"
+        f"• *5. Payout:* 80% Winner Prize / 20% Service Fee (Split Win supported).\n\n"
+        f"Forward the 4K QR Poster & Personal QR above with this guide!\n"
+        f"Your Link (@{BOT_USERNAME}):\n{link}"
+    )
+    tg_api_call("sendMessage", {
+        "chat_id": chat_id,
+        "text": guide_msg,
+        "parse_mode": "Markdown",
+        "reply_markup": {
+            "inline_keyboard": [
+                [{"text": "📤 Share Full Invite & Rules", "url": f"https://t.me/share/url?url={urllib.parse.quote(link)}&text={share_text}"}],
+                [{"text": "🔗 Open Link", "url": link}],
+                [{"text": "🏠 Main Menu", "callback_data": "main_menu"}],
+            ]
+        },
+    })
+
+
 def handle_telegram_update(update: dict):
+    # 1. Handle Inline Button Callbacks
+    cb = update.get("callback_query")
+    if cb:
+        cb_id = cb.get("id")
+        cb_data = str(cb.get("data") or "")
+        cb_msg = cb.get("message") or {}
+        chat_id = (cb_msg.get("chat") or {}).get("id")
+        from_user = cb.get("from") or {}
+        tg_uid = str(from_user.get("id") or chat_id or "tg_user")
+        tg_username = (from_user.get("username") or "").strip()
+        full_name = " ".join([p for p in [from_user.get("first_name"), from_user.get("last_name")] if p]) or tg_username or "Telegram User"
+
+        user = get_user(tg_uid, full_name, tg_username)
+        lang = CURRENT_LANG.get("code", "am")
+        user_app_url = _user_webapp_url(tg_uid)
+        flow = _get_flow(tg_uid)
+
+        tg_api_call("answerCallbackQuery", {"callback_query_id": cb_id})
+
+        if cb_data == "cancel_action":
+            flow["step"] = None
+            flow["data"] = {}
+            tg_api_call("sendMessage", {
+                "chat_id": chat_id,
+                "text": "🛑 Action cancelled. Returned to main menu.",
+                "reply_markup": build_tg_reply_keyboard(lang, user_app_url),
+            })
+            return
+
+        if cb_data == "main_menu":
+            flow["step"] = None
+            flow["data"] = {}
+            tg_api_call("sendMessage", {
+                "chat_id": chat_id,
+                "text": f"🏠 Main Menu — Balance: *{user['wallet_balance']:.2f} ETB*",
+                "parse_mode": "Markdown",
+                "reply_markup": build_tg_reply_keyboard(lang, user_app_url),
+            })
+            return
+
+        if cb_data.startswith("dep_bank:"):
+            bank = cb_data.split(":", 1)[1]
+            if bank in PAYMENT_ACCOUNTS:
+                _send_deposit_bank_details(chat_id, flow, bank)
+            return
+
+        if cb_data.startswith("dep_amt:"):
+            val = cb_data.split(":", 1)[1]
+            if val == "other":
+                flow["step"] = "deposit_enter_amount"
+                tg_api_call("sendMessage", {
+                    "chat_id": chat_id,
+                    "text": f"✍️ Enter the exact deposit amount in ETB (min {int(MIN_DEPOSIT_ETB)} ETB):",
+                    "reply_markup": build_cancel_inline(),
+                })
+            else:
+                _send_deposit_amount_confirmed(chat_id, flow, float(val))
+            return
+
+        if cb_data.startswith("wd_bank:"):
+            method = cb_data.split(":", 1)[1]
+            if method in ("Telebirr", "CBE"):
+                _send_withdraw_bank_selected(chat_id, user, flow, method)
+            return
+
+        if cb_data.startswith("wd_amt:"):
+            val = cb_data.split(":", 1)[1]
+            if val == "other":
+                flow["step"] = "withdraw_enter_amount"
+                tg_api_call("sendMessage", {
+                    "chat_id": chat_id,
+                    "text": f"✍️ Enter withdrawal amount in ETB (min {int(MIN_WITHDRAW_ETB)} ETB):",
+                    "reply_markup": build_cancel_inline(),
+                })
+            else:
+                _send_withdraw_amount_selected(chat_id, user, flow, float(val))
+            return
+
+        if cb_data.startswith("set_lang:"):
+            chosen = cb_data.split(":", 1)[1]
+            if chosen in ("am", "en", "om", "ti"):
+                CURRENT_LANG["code"] = chosen
+                flow["step"] = None
+                lang_names = {"am": "አማርኛ", "en": "English", "om": "Afaan Oromoo", "ti": "ትግርኛ"}
+                tg_api_call("sendMessage", {
+                    "chat_id": chat_id,
+                    "text": f"🌐 Language updated: *{lang_names[chosen]}*",
+                    "parse_mode": "Markdown",
+                    "reply_markup": build_tg_reply_keyboard(chosen, _user_webapp_url(tg_uid)),
+                })
+            return
+
+        if cb_data.startswith("adm_wd_ok:"):
+            req_id = cb_data.split(":", 1)[1]
+            target_req = next((r for r in WITHDRAW_REQUESTS if r["id"] == req_id), None)
+            if not target_req:
+                tg_api_call("editMessageText", {
+                    "chat_id": chat_id,
+                    "message_id": cb_msg.get("message_id"),
+                    "text": "⚠️ Withdrawal request not found or server restarted.",
+                })
+                return
+            if target_req["status"] != "pending":
+                tg_api_call("editMessageText", {
+                    "chat_id": chat_id,
+                    "message_id": cb_msg.get("message_id"),
+                    "text": f"ℹ️ Request `{req_id}` already {target_req['status'].upper()}.",
+                    "parse_mode": "Markdown",
+                })
+                return
+            target_req["status"] = "approved"
+            record_history(
+                target_req["user_id"],
+                f"WITHDRAW — {target_req['method']} (Complete)",
+                0.0,
+                f"{target_req['amount']:.2f} ETB Complete",
+            )
+            # Update Admin's message
+            tg_api_call("editMessageText", {
+                "chat_id": chat_id,
+                "message_id": cb_msg.get("message_id"),
+                "text": (
+                    f"✅ *COMPLETED & APPROVED*\n"
+                    f"• Amount: `{target_req['amount']:.2f} ETB`\n"
+                    f"• Method: `{target_req['method']}`\n"
+                    f"• Account: `{target_req['account_number']}`\n"
+                    f"• Player: {target_req['user_name']}"
+                ),
+                "parse_mode": "Markdown",
+            })
+            # Notify Customer automatically that the amount has arrived & status is COMPLETE
+            cust_uid = str(target_req["user_id"])
+            tg_api_call("sendMessage", {
+                "chat_id": int(cust_uid) if cust_uid.isdigit() else cust_uid,
+                "text": (
+                    f"✅ *Withdrawal Complete!*\n"
+                    f"• Amount: *{target_req['amount']:.2f} ETB*\n"
+                    f"• Method: *{target_req['method']}*\n"
+                    f"• Account: `{target_req['account_number']}`\n\n"
+                    f"*{target_req['amount']:.2f} ETB* ገብቷል — ሁኔታ: *Complete* ✅"
+                ),
+                "parse_mode": "Markdown",
+            })
+            return
+
+        if cb_data.startswith("adm_wd_no:"):
+            req_id = cb_data.split(":", 1)[1]
+            target_req = next((r for r in WITHDRAW_REQUESTS if r["id"] == req_id), None)
+            if not target_req or target_req["status"] != "pending":
+                return
+            target_req["status"] = "rejected"
+            u = get_user(target_req["user_id"])
+            u["wallet_balance"] = round(u["wallet_balance"] + target_req["amount"], 2)
+            record_history(
+                target_req["user_id"],
+                f"WITHDRAW — {target_req['method']} (Rejected)",
+                target_req["amount"],
+                "Rejected (Refunded)",
+            )
+            tg_api_call("editMessageText", {
+                "chat_id": chat_id,
+                "message_id": cb_msg.get("message_id"),
+                "text": f"❌ *REJECTED & REFUNDED* (`{req_id}`) — {target_req['amount']:.2f} ETB returned to {target_req['user_name']}.",
+                "parse_mode": "Markdown",
+            })
+            cust_uid = str(target_req["user_id"])
+            tg_api_call("sendMessage", {
+                "chat_id": int(cust_uid) if cust_uid.isdigit() else cust_uid,
+                "text": (
+                    f"❌ *Withdrawal Rejected*\n"
+                    f"• Amount: *{target_req['amount']:.2f} ETB* ({target_req['method']})\n"
+                    f"ገንዘብዎ ({target_req['amount']:.2f} ETB) ወደ ባላንስዎ ተመልሷል።"
+                ),
+                "parse_mode": "Markdown",
+            })
+            return
+
+    # 2. Handle Regular Messages, Photos, Contacts
     msg = update.get("message") or update.get("edited_message")
     if not msg:
         return
@@ -1385,11 +2094,13 @@ def handle_telegram_update(update: dict):
     chat_id = chat.get("id")
     from_user = msg.get("from") or {}
     tg_uid = str(from_user.get("id") or chat_id or "tg_user")
-    full_name = " ".join([p for p in [from_user.get("first_name"), from_user.get("last_name")] if p]) or from_user.get("username") or "Telegram User"
+    tg_username = (from_user.get("username") or "").strip()
+    full_name = " ".join([p for p in [from_user.get("first_name"), from_user.get("last_name")] if p]) or tg_username or "Telegram User"
 
-    user = get_user(tg_uid, full_name)
+    user = get_user(tg_uid, full_name, tg_username)
     lang = CURRENT_LANG.get("code", "am")
     user_app_url = _user_webapp_url(tg_uid)
+    flow = _get_flow(tg_uid)
 
     if msg.get("contact"):
         contact = msg.get("contact") or {}
@@ -1413,6 +2124,19 @@ def handle_telegram_update(update: dict):
             user["wallet_balance"] = round(user["wallet_balance"] + WELCOME_BONUS_ETB, 2)
             record_history(tg_uid, "Welcome Bonus (+10 ETB)", WELCOME_BONUS_ETB, "One-time welcome bonus on registration")
             bonus_msg = f"\n🎁 +{WELCOME_BONUS_ETB:.0f} ETB Welcome Bonus!"
+
+        inviter_id = user.get("invited_by")
+        if inviter_id and inviter_id != tg_uid and inviter_id in USERS and not user.get("referral_bonus_given"):
+            inviter = USERS[inviter_id]
+            user["referral_bonus_given"] = True
+            inviter["wallet_balance"] = round(inviter["wallet_balance"] + REFERRAL_BONUS_ETB, 2)
+            inviter.setdefault("invited_users", []).append({"user_id": tg_uid, "name": c_name, "time": time.strftime("%Y-%m-%d %H:%M")})
+            record_history(inviter_id, f"Invite Bonus ({c_name})", REFERRAL_BONUS_ETB, f"Verified friend {tg_uid}")
+            tg_api_call("sendMessage", {
+                "chat_id": int(inviter_id) if inviter_id.isdigit() else inviter_id,
+                "text": f"🎉 ጓደኛዎ {c_name} በኢንቫይት ሊንክዎ ተመዝግቧል! +{REFERRAL_BONUS_ETB:.0f} ETB ቦነስ ተጨምሮልዎታል።",
+            })
+
         tg_api_call("sendMessage", {
             "chat_id": chat_id,
             "text": f"እንኳን ደህና መጡ {c_name}! ተመዝግበዋል!{bonus_msg}\nከታች ባሉት አዝራሮች ይጠቀሙ፦",
@@ -1423,15 +2147,17 @@ def handle_telegram_update(update: dict):
     text = (msg.get("text") or "").strip()
     if text.startswith("/start"):
         user["started"] = True
+        flow["step"] = None
+        flow["data"] = {}
         parts = text.split(maxsplit=1)
-        if len(parts) > 1 and parts[1].startswith("inv_") and not user.get("registered"):
+        if len(parts) > 1 and (parts[1].startswith("inv_") or parts[1].startswith("ref_")) and not user.get("registered"):
             inviter_id = parts[1][4:].strip()
-            if inviter_id and inviter_id != tg_uid and not user.get("invited_by"):
+            if inviter_id and inviter_id != tg_uid and inviter_id in USERS and not user.get("invited_by"):
                 user["invited_by"] = inviter_id
         if not user.get("registered"):
             tg_api_call("sendMessage", {
                 "chat_id": chat_id,
-                "text": "እንኳን ደህና መጡ! ለመመዝገብ ከታች ያለውን 📱 Share Contact ይንኩ።",
+                "text": "እንኳን ደህና መጡ ወደ Ethio-Bingo! ለመመዝገብ ከታች ያለውን 📱 Share Contact ይንኩ።",
                 "reply_markup": build_tg_contact_keyboard(),
             })
         else:
@@ -1450,73 +2176,377 @@ def handle_telegram_update(update: dict):
         })
         return
 
+    if text == "❌ Cancel":
+        flow["step"] = None
+        flow["data"] = {}
+        tg_api_call("sendMessage", {
+            "chat_id": chat_id,
+            "text": "🛑 Action cancelled. Returned to main menu.",
+            "reply_markup": build_tg_reply_keyboard(lang, user_app_url),
+        })
+        return
+
+    # Main menu button commands (always override any pending step so switching menus is seamless)
     low = text.lower()
     if "balance" in low or "ባላንስ" in low:
+        flow["step"] = None
+        flow["data"] = {}
         tg_api_call("sendMessage", {
             "chat_id": chat_id,
-            "text": f"💰 Balance: {user['wallet_balance']:.2f} ETB",
+            "text": f"💰 Available Balance: *{user['wallet_balance']:.2f} ETB*",
+            "parse_mode": "Markdown",
             "reply_markup": build_tg_reply_keyboard(lang, user_app_url),
         })
+        return
     elif "deposit" in low or "ዲፖዚት" in low:
-        lines = ["💳 Deposit (Min 10 ETB):"]
-        for _, v in PAYMENT_ACCOUNTS.items():
-            lines.append(f"• {v['bank']}: {v['account_number']} ({v['account_name']})")
+        flow["step"] = "deposit_choose_bank"
+        flow["data"] = {}
         tg_api_call("sendMessage", {
             "chat_id": chat_id,
-            "text": "\n".join(lines),
-            "reply_markup": build_tg_reply_keyboard(lang, user_app_url),
+            "text": "💳 *Deposit Funds*\nSelect a payment method:",
+            "parse_mode": "Markdown",
+            "reply_markup": build_deposit_method_inline(),
         })
-    elif "withdraw" in low or "ዊዝድሮው" in low:
+        return
+    elif "withdraw" in low or "ዊዝድሮ" in low:
+        flow["step"] = "withdraw_choose_bank"
+        flow["data"] = {}
         tg_api_call("sendMessage", {
             "chat_id": chat_id,
-            "text": f"💸 Withdraw (Min 10 ETB): Balance {user['wallet_balance']:.2f} ETB. Support: {ADMIN_USERNAME}",
-            "reply_markup": build_tg_reply_keyboard(lang, user_app_url),
+            "text": "💸 *Withdraw Funds*\nChoose your payout method:",
+            "parse_mode": "Markdown",
+            "reply_markup": build_withdraw_method_inline(),
         })
+        return
     elif "transfer" in low or "ትራንስፈር" in low:
+        flow["step"] = "transfer_enter_recipient"
+        flow["data"] = {}
         tg_api_call("sendMessage", {
             "chat_id": chat_id,
-            "text": f"⇄ Transfer: Balance {user['wallet_balance']:.2f} ETB. Support: {ADMIN_USERNAME}",
-            "reply_markup": build_tg_reply_keyboard(lang, user_app_url),
+            "text": "🔁 *P2P Transfer*\nEnter recipient phone number or @username:",
+            "parse_mode": "Markdown",
+            "reply_markup": build_cancel_inline(),
         })
+        return
     elif "history" in low or "ታሪክ" in low:
+        flow["step"] = None
+        flow["data"] = {}
         hist = user.get("history") or []
         if not hist:
-            htxt = "📜 History: ባዶ ነው።"
+            htxt = "📜 *Recent 10 Transactions*\nNo transactions yet."
         else:
-            htxt = "📜 History:\n" + "\n".join([f"• {h['title']}: {h['amount_delta']:+.2f} ETB" for h in hist[-8:]])
+            lines = []
+            for h in reversed(hist[-10:]):
+                sign = "+" if h["amount_delta"] >= 0 else ""
+                status_icon = "❌" if "reject" in (h.get("note") or "").lower() else "✅"
+                dt_short = (h.get("time") or "")[:10]
+                lines.append(f"• {h['title'].upper()} — {sign}{h['amount_delta']:.2f} ETB {status_icon} ({dt_short})")
+            htxt = "📜 *Recent 10 Transactions*\n" + "\n".join(lines)
         tg_api_call("sendMessage", {
             "chat_id": chat_id,
             "text": htxt,
-            "reply_markup": build_tg_reply_keyboard(lang, user_app_url),
+            "parse_mode": "Markdown",
+            "reply_markup": build_main_menu_inline(),
         })
+        return
     elif "invite" in low or "ጋብዝ" in low:
-        link = f"https://t.me/{BOT_USERNAME}?start=inv_{tg_uid}"
-        tg_api_call("sendMessage", {
-            "chat_id": chat_id,
-            "text": f"👥 Invite (+10 ETB):\n{link}",
-            "reply_markup": build_tg_reply_keyboard(lang, user_app_url),
-        })
+        flow["step"] = None
+        flow["data"] = {}
+        _send_invite_card(chat_id, tg_uid, user)
+        return
     elif "language" in low or "ቋንቋ" in low:
-        order = ["am", "en", "ti", "om"]
-        nxt = order[(order.index(lang) + 1) % len(order)]
-        CURRENT_LANG["code"] = nxt
+        flow["step"] = "choose_language"
+        flow["data"] = {}
         tg_api_call("sendMessage", {
             "chat_id": chat_id,
-            "text": f"🌐 Language: {nxt.upper()}",
-            "reply_markup": build_tg_reply_keyboard(nxt, user_app_url),
+            "text": "🌐 *Choose Language / ቋንቋ ይምረጡ*\nPlease select your preferred language below:",
+            "parse_mode": "Markdown",
+            "reply_markup": build_language_inline(lang),
         })
+        return
     elif "help" in low or "rules" in low or "ህግ" in low:
+        flow["step"] = None
+        flow["data"] = {}
         tg_api_call("sendMessage", {
             "chat_id": chat_id,
-            "text": f"🆘 Help & Rules:\n• Cartelas 1–200 (45s selection)\n• Min Deposit/Withdraw: 10 ETB\n• Support: {ADMIN_USERNAME}",
-            "reply_markup": build_tg_reply_keyboard(lang, user_app_url),
+            "text": _format_rules_message(),
+            "parse_mode": "Markdown",
+            "reply_markup": build_rules_support_inline(),
         })
-    else:
+        return
+
+    # Handle multi-step conversational inputs
+    step = flow.get("step")
+    if step == "deposit_choose_bank":
+        low_b = text.lower()
+        if "telebirr" in low_b or "ቴሌብር" in low_b:
+            _send_deposit_bank_details(chat_id, flow, "Telebirr")
+        elif "cbe" in low_b or "ንግድ" in low_b or "ባንክ" in low_b:
+            _send_deposit_bank_details(chat_id, flow, "CBE")
+        else:
+            tg_api_call("sendMessage", {
+                "chat_id": chat_id,
+                "text": "Please select *Telebirr* or *CBE (Bank)*:",
+                "parse_mode": "Markdown",
+                "reply_markup": build_deposit_method_inline(),
+            })
+        return
+
+    if step == "deposit_enter_amount":
+        cleaned_num_txt = text.replace(",", "").replace("etb", "").replace("ETB", "").replace("ብር", "").strip()
+        try:
+            amt = float(cleaned_num_txt)
+        except Exception:
+            tg_api_call("sendMessage", {
+                "chat_id": chat_id,
+                "text": f"Please select or enter a valid deposit amount (min {int(MIN_DEPOSIT_ETB)} ETB):",
+                "reply_markup": build_amount_presets_inline("dep_amt"),
+            })
+            return
+        if amt < MIN_DEPOSIT_ETB:
+            tg_api_call("sendMessage", {
+                "chat_id": chat_id,
+                "text": f"❌ Minimum deposit is {int(MIN_DEPOSIT_ETB)} ETB. Please enter {int(MIN_DEPOSIT_ETB)} ETB or more:",
+                "reply_markup": build_cancel_inline(),
+            })
+            return
+        _send_deposit_amount_confirmed(chat_id, flow, amt)
+        return
+
+    if step == "deposit_await_proof":
+        bank = flow["data"].get("bank", "Telebirr")
+        amt = float(flow["data"].get("amount") or MIN_DEPOSIT_ETB)
+        photos = msg.get("photo") or []
+        doc = msg.get("document") or {}
+        screenshot_name = ""
+        screenshot_digest = ""
+        if photos:
+            best_photo = photos[-1]
+            fid = str(best_photo.get("file_id") or "")
+            screenshot_name = f"{fid}.jpg"
+            screenshot_digest = hashlib.sha256(fid.encode("utf-8")).hexdigest()
+        elif doc:
+            fname = str(doc.get("file_name") or "receipt.jpg")
+            fid = str(doc.get("file_id") or fname)
+            screenshot_name = fname
+            screenshot_digest = hashlib.sha256(fid.encode("utf-8")).hexdigest()
+
+        receipt_text = (text or msg.get("caption") or "").strip()
+        time.sleep(1.5)
+        ok, info = verify_deposit_proof(
+            bank=bank,
+            receipt_text=receipt_text,
+            screenshot_name=screenshot_name,
+            screenshot_digest=screenshot_digest,
+            receipt_date=time.strftime("%Y-%m-%d"),
+            receipt_time=time.strftime("%H:%M"),
+            recipient_name="",
+            qr_payload=receipt_text,
+            amount=amt,
+        )
+        flow["step"] = None
+        flow["data"] = {}
+        if not ok:
+            tg_api_call("sendMessage", {
+                "chat_id": chat_id,
+                "text": f"❌ Deposit failed: {info}",
+                "reply_markup": build_tg_reply_keyboard(lang, user_app_url),
+            })
+            return
+
+        VERIFIED_RECEIPTS[info] = {
+            "user_id": tg_uid,
+            "bank": bank,
+            "amount": amt,
+            "date": time.strftime("%Y-%m-%d"),
+            "verified_at": time.time(),
+        }
+        user["wallet_balance"] = round(user["wallet_balance"] + amt, 2)
+        record_history(tg_uid, f"DEPOSIT — {bank}", amt, info)
         tg_api_call("sendMessage", {
             "chat_id": chat_id,
-            "text": "ከታች ካሉት ሜኑዎች ይምረጡ።",
+            "text": f"✅ Receipt Verified! *+{amt:.2f} ETB* added to your balance.\n💰 New Balance: *{user['wallet_balance']:.2f} ETB*",
+            "parse_mode": "Markdown",
             "reply_markup": build_tg_reply_keyboard(lang, user_app_url),
         })
+        return
+
+    if step == "withdraw_choose_bank":
+        low_b = text.lower()
+        if "telebirr" in low_b or "ቴሌብር" in low_b:
+            _send_withdraw_bank_selected(chat_id, user, flow, "Telebirr")
+        elif "cbe" in low_b or "ንግድ" in low_b or "ባንክ" in low_b:
+            _send_withdraw_bank_selected(chat_id, user, flow, "CBE")
+        else:
+            tg_api_call("sendMessage", {
+                "chat_id": chat_id,
+                "text": "Please choose *Telebirr* or *CBE*:",
+                "parse_mode": "Markdown",
+                "reply_markup": build_withdraw_method_inline(),
+            })
+        return
+
+    if step == "withdraw_enter_amount":
+        cleaned_num_txt = text.replace(",", "").replace("etb", "").replace("ETB", "").replace("ብር", "").strip()
+        try:
+            amt = float(cleaned_num_txt)
+        except Exception:
+            tg_api_call("sendMessage", {
+                "chat_id": chat_id,
+                "text": "Please enter a valid withdrawal amount:",
+                "reply_markup": build_cancel_inline(),
+            })
+            return
+        _send_withdraw_amount_selected(chat_id, user, flow, amt)
+        return
+
+    if step == "withdraw_enter_account":
+        raw_acct = text.strip()
+        if not raw_acct:
+            tg_api_call("sendMessage", {
+                "chat_id": chat_id,
+                "text": "Please enter your account number and full name:",
+                "reply_markup": build_cancel_inline(),
+            })
+            return
+        amt = float(flow["data"].get("amount", 0.0))
+        method = flow["data"].get("method", "Telebirr")
+        flow["step"] = None
+        flow["data"] = {}
+
+        if user["wallet_balance"] < amt:
+            tg_api_call("sendMessage", {
+                "chat_id": chat_id,
+                "text": f"❌ Insufficient balance! Available: *{user['wallet_balance']:.2f} ETB* (በቂ ባላንስ የለህም)",
+                "parse_mode": "Markdown",
+                "reply_markup": build_tg_reply_keyboard(lang, user_app_url),
+            })
+            return
+
+        user["wallet_balance"] = round(user["wallet_balance"] - amt, 2)
+        req_id = f"wd_{len(WITHDRAW_REQUESTS) + 1}_{int(time.time())}"
+        record_history(tg_uid, f"WITHDRAW — {method}", -amt, f"Pending ({req_id})")
+        WITHDRAW_REQUESTS.append({
+            "id": req_id,
+            "user_id": tg_uid,
+            "user_name": user["name"] or tg_uid,
+            "method": method,
+            "amount": amt,
+            "account_number": raw_acct,
+            "full_name": user["name"] or tg_uid,
+            "status": "pending",
+        })
+
+        # Customer ONLY sees that it is Pending / In Process (no mention of admin)
+        tg_api_call("sendMessage", {
+            "chat_id": chat_id,
+            "text": (
+                f"⏳ *Withdrawal Pending / In Process*\n"
+                f"• Amount: *{amt:.2f} ETB*\n"
+                f"• Method: *{method}*\n"
+                f"• Account: `{raw_acct}`\n\n"
+                f"ጥያቄዎ ፕሮሰስ (Pending) ላይ ነው፤ ገንዘቡ ሲገባ *Complete* የሚል ማሳወቂያ ይደርስዎታል።"
+            ),
+            "parse_mode": "Markdown",
+            "reply_markup": build_tg_reply_keyboard(lang, user_app_url),
+        })
+        # Bot automatically forwards the request directly to Admin with 1-tap Approve / Reject buttons
+        if ADMIN_USERNAME:
+            uname_display = f"@{user['username']}" if user.get("username") else "N/A"
+            tg_api_call("sendMessage", {
+                "chat_id": ADMIN_USERNAME,
+                "text": (
+                    f"💸 *New Withdrawal Request (`{req_id}`)*\n"
+                    f"• Amount: `{amt:.2f} ETB`\n"
+                    f"• Method: `{method}`\n"
+                    f"• Account / Name: `{raw_acct}`\n"
+                    f"• Player: {user['name'] or tg_uid} ({uname_display})"
+                ),
+                "parse_mode": "Markdown",
+                "reply_markup": {
+                    "inline_keyboard": [
+                        [
+                            {"text": "✅ Approve (Complete)", "callback_data": f"adm_wd_ok:{req_id}"},
+                            {"text": "❌ Reject (Refund)", "callback_data": f"adm_wd_no:{req_id}"},
+                        ]
+                    ]
+                },
+            })
+        return
+
+    if step == "transfer_enter_recipient":
+        target_raw = text.strip()
+        clean_num = target_raw.replace(" ", "").replace("-", "").lstrip("+")
+        is_valid_phone = clean_num.isdigit() and len(clean_num) >= 9
+        is_valid_username = target_raw.startswith("@") and len(target_raw) >= 2 and all(ch.isalnum() or ch == "_" for ch in target_raw[1:])
+        if not (is_valid_phone or is_valid_username):
+            tg_api_call("sendMessage", {
+                "chat_id": chat_id,
+                "text": "❌ Transfer is only allowed via phone number (e.g. `09...`) or `@username`. Please enter a valid recipient:",
+                "parse_mode": "Markdown",
+                "reply_markup": build_cancel_inline(),
+            })
+            return
+        flow["data"] = {"recipient": target_raw}
+        flow["step"] = "transfer_enter_amount"
+        tg_api_call("sendMessage", {
+            "chat_id": chat_id,
+            "text": f"Recipient: `{target_raw}`\n💰 Available: *{user['wallet_balance']:.2f} ETB*\nEnter amount to transfer:",
+            "parse_mode": "Markdown",
+            "reply_markup": build_cancel_inline(),
+        })
+        return
+
+    if step == "transfer_enter_amount":
+        try:
+            amt = float(text.replace(",", "").strip())
+        except Exception:
+            tg_api_call("sendMessage", {
+                "chat_id": chat_id,
+                "text": "Please enter a valid amount in ETB:",
+                "reply_markup": build_cancel_inline(),
+            })
+            return
+        target_raw = flow["data"].get("recipient", "")
+        flow["step"] = None
+        flow["data"] = {}
+        if amt <= 0 or user["wallet_balance"] < amt:
+            tg_api_call("sendMessage", {
+                "chat_id": chat_id,
+                "text": f"❌ Insufficient balance! Available: *{user['wallet_balance']:.2f} ETB* (በቂ ባላንስ የለህም)",
+                "parse_mode": "Markdown",
+                "reply_markup": build_tg_reply_keyboard(lang, user_app_url),
+            })
+            return
+        receiver = find_user_by_phone_or_username(target_raw)
+        if not receiver:
+            clean_p = target_raw.replace(" ", "").replace("-", "")
+            if clean_p.lstrip("+").isdigit():
+                rec_id = f"u_{clean_p[-6:]}"
+                receiver = get_user(rec_id, clean_p)
+                receiver["phone"] = clean_p
+            else:
+                clean_u = target_raw.lstrip("@").lower()
+                rec_id = f"u_{clean_u}"
+                receiver = get_user(rec_id, f"@{clean_u}", clean_u)
+
+        user["wallet_balance"] = round(user["wallet_balance"] - amt, 2)
+        receiver["wallet_balance"] = round(receiver["wallet_balance"] + amt, 2)
+        record_history(tg_uid, f"TRANSFER → {target_raw}", -amt)
+        record_history(receiver["user_id"], f"TRANSFER ← {user['name'] or tg_uid}", amt)
+        tg_api_call("sendMessage", {
+            "chat_id": chat_id,
+            "text": f"✅ Transferred *{amt:.2f} ETB* to `{target_raw}`.\n💰 New Balance: *{user['wallet_balance']:.2f} ETB*",
+            "parse_mode": "Markdown",
+            "reply_markup": build_tg_reply_keyboard(lang, user_app_url),
+        })
+        return
+
+    tg_api_call("sendMessage", {
+        "chat_id": chat_id,
+        "text": "Select an option from the menu below:",
+        "reply_markup": build_tg_reply_keyboard(lang, user_app_url),
+    })
 
 
 @app.route("/webhook/telegram", methods=["POST"])
@@ -1614,7 +2644,7 @@ def api_register_contact():
 def api_set_language():
     data = request.get_json(force=True)
     lang = data.get("lang", "am")
-    if lang in ("am", "en", "ti", "om"):
+    if lang in ("am", "ti", "en", "om"):
         CURRENT_LANG["code"] = lang
     return jsonify({"ok": True, "lang": CURRENT_LANG["code"]})
 
@@ -1643,6 +2673,7 @@ def api_state():
         "bingo": {
             "mode": room["mode"],
             "bet_amount": room["bet_amount"],
+            "round_index": room["round_index"],
             "phase": room["phase"],
             "seconds_left": seconds_left,
             "max_cartelas": MAX_CARTELAS,
@@ -1663,8 +2694,6 @@ def api_support_send():
     data = request.get_json(force=True)
     user_id = data.get("user_id", "user_demo")
     u = get_user(user_id)
-    if not (u.get("started") and u.get("registered")):
-        return jsonify({"ok": False, "message": "መጀመሪያ /start ብለው ይመዝገቡ።"})
     msg = str(data.get("message", "")).strip()
     if not msg:
         return jsonify({"ok": False, "message": "!"})
@@ -1681,10 +2710,6 @@ def api_support_send():
 @app.route("/api/bingo/set_bet", methods=["POST"])
 def api_bingo_set_bet():
     data = request.get_json(force=True)
-    user_id = data.get("user_id", "user_demo")
-    u = get_user(user_id)
-    if not (u.get("started") and u.get("registered")):
-        return jsonify({"ok": False, "message": "መጀመሪያ /start ብለው ይመዝገቡ።"})
     bet = float(data.get("bet", 10.0))
     if bet not in BINGO_ROOMS:
         BINGO_ROOMS[bet] = make_bingo_room(bet, 0)
@@ -1702,8 +2727,6 @@ def api_bingo_pick_cartela():
     cid = int(data.get("cartela_id", 0))
     user = get_user(user_id)
 
-    if not (user.get("started") and user.get("registered")):
-        return jsonify({"ok": False, "message": "መጀመሪያ /start ብለው ይመዝገቡ።"})
     if room["phase"] != "selecting":
         return jsonify({"ok": False, "message": "45s"})
     if cid < 1 or cid > MAX_CARTELAS:
@@ -1742,8 +2765,6 @@ def api_deposit():
     data = request.get_json(force=True)
     user_id = data.get("user_id", "user_demo")
     user = get_user(user_id)
-    if not (user.get("started") and user.get("registered")):
-        return jsonify({"ok": False, "message": "መጀመሪያ /start ብለው ይመዝገቡ።"})
 
     bank = data.get("bank", "Telebirr")
     amount = float(data.get("amount", 0))
@@ -1795,16 +2816,14 @@ def api_withdraw():
     data = request.get_json(force=True)
     user_id = data.get("user_id", "user_demo")
     user = get_user(user_id)
-    if not (user.get("started") and user.get("registered")):
-        return jsonify({"ok": False, "message": "መጀመሪያ /start ብለው ይመዝገቡ።"})
 
     method = data.get("method", "Telebirr")
     amount = float(data.get("amount", 0))
     account_number = str(data.get("account_number", "")).strip()
     full_name = str(data.get("full_name", "")).strip()
 
-    if amount < 10:
-        return jsonify({"ok": False, "message": "ዝቅተኛው የማውጣት መጠን 10 ETB ነው (Min 10 ETB)።"})
+    if amount < MIN_WITHDRAW_ETB:
+        return jsonify({"ok": False, "message": f"ዝቅተኛው የማውጣት መጠን {int(MIN_WITHDRAW_ETB)} ETB ነው (Min {int(MIN_WITHDRAW_ETB)} ETB)።"})
     if user["wallet_balance"] < amount:
         return jsonify({"ok": False, "message": "በቂ ባላንስ የለህም"})
     if not account_number or not full_name:
@@ -1825,7 +2844,7 @@ def api_withdraw():
     return jsonify({
         "ok": True,
         "wallet_balance": user["wallet_balance"],
-        "message": f"ጥያቄዎ ወደ አድሚን ({ADMIN_USERNAME}) ተልኳል። ፕሮሰስ ላይ ነው / ፔንዲንግ ላይ ነው ({amount:.2f} ETB - {method})።",
+        "message": f"ጥያቄዎ ፕሮሰስ (Pending) ላይ ነው፤ ሲጠናቀቅ Complete ብሎ ያሳይዎታል ({amount:.2f} ETB - {method})።",
     })
 
 
@@ -1839,6 +2858,11 @@ def api_withdraw_approve():
                 req["status"] = "approved"
                 record_history(req["user_id"], f"✓ {req['method']}", 0.0, f"{req['amount']:.2f} ETB")
                 record_history(req["user_id"], "ብሩ ገብቶልሃል", req["amount"], "Approved")
+                if BOT_TOKEN:
+                    tg_api_call("sendMessage", {
+                        "chat_id": int(req["user_id"]) if str(req["user_id"]).isdigit() else req["user_id"],
+                        "text": f"✅ ዊዝድሮ ተጠናቋል (Complete)! {req['amount']:.2f} ETB ብሩ ወደ {req['method']} ({req['account_number']}) ገብቶልሃል።",
+                    })
             return jsonify({
                 "ok": True,
                 "message": f"ሰክሰስ! {req['amount']:.2f} ETB ብሩ ገብቶልሃል ({req['method']})።",
@@ -1869,8 +2893,6 @@ def api_transfer():
     data = request.get_json(force=True)
     from_id = data.get("from_user_id", "user_demo")
     sender = get_user(from_id)
-    if not (sender.get("started") and sender.get("registered")):
-        return jsonify({"ok": False, "message": "መጀመሪያ /start ብለው ይመዝገቡ።"})
 
     phone = str(data.get("phone", "")).strip()
     amount = float(data.get("amount", 0))
@@ -1882,7 +2904,7 @@ def api_transfer():
     if not clean_phone:
         return jsonify({"ok": False, "message": "09..."})
 
-    receiver = find_user_by_phone_or_id(clean_phone)
+    receiver = find_user_by_phone_or_username(clean_phone)
     if not receiver:
         rec_id = f"u_{clean_phone[-6:]}"
         receiver = get_user(rec_id, clean_phone)
@@ -1900,8 +2922,6 @@ def api_referral_register():
     data = request.get_json(force=True)
     inviter_id = data.get("inviter_id", "user_demo")
     inviter = get_user(inviter_id)
-    if not (inviter.get("started") and inviter.get("registered")):
-        return jsonify({"ok": False, "message": "መጀመሪያ /start ብለው ይመዝገቡ።"})
 
     new_user_id = data.get("new_user_id", "").strip()
     name = data.get("name", "").strip()
@@ -1915,12 +2935,13 @@ def api_referral_register():
     new_user["registered"] = True
     new_user["invited_by"] = inviter_id
     new_user["referral_bonus_given"] = True
+    inviter.setdefault("invited_users", []).append({"user_id": new_user_id, "name": new_user["name"], "time": time.strftime("%Y-%m-%d %H:%M")})
     inviter["wallet_balance"] = round(inviter["wallet_balance"] + REFERRAL_BONUS_ETB, 2)
     record_history(inviter_id, "+10", REFERRAL_BONUS_ETB, new_user["name"])
     return jsonify({"ok": True, "message": "+10.00 ETB"})
 
 
-def _auto_register_webhook_on_boot():
+def _keep_alive_and_webhook_loop():
     if not BOT_TOKEN:
         return
     base_url = (WEBAPP_URL or "https://ethio-keno-exlm.onrender.com").replace("http://", "https://")
@@ -1928,12 +2949,21 @@ def _auto_register_webhook_on_boot():
         "url": f"{base_url}/webhook/telegram",
         "drop_pending_updates": False,
     })
+    import urllib.request
+    while True:
+        time.sleep(240)
+        try:
+            sync_all_rooms_to_clock()
+            req = urllib.request.Request(f"{base_url}/api/state", method="GET")
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                resp.read()
+        except Exception:
+            pass
 
 
-threading.Thread(target=_auto_register_webhook_on_boot, daemon=True).start()
+threading.Thread(target=_keep_alive_and_webhook_loop, daemon=True).start()
 
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5000))
     app.run(host="0.0.0.0", port=port, debug=False)
-
