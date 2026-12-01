@@ -39,6 +39,26 @@ def _is_admin_user(tg_uid: str = "", username: str = "") -> bool:
             return True
     return False
 
+ADMIN_CHAT_IDS: set = set()
+
+
+def _record_admin_chat_if_match(chat_id, tg_uid: str = "", username: str = ""):
+    if chat_id and _is_admin_user(tg_uid, username):
+        ADMIN_CHAT_IDS.add(chat_id)
+
+
+def _get_admin_targets() -> list:
+    targets = []
+    for cid in list(ADMIN_CHAT_IDS):
+        if cid not in targets:
+            targets.append(cid)
+    raw_admin = (ADMIN_USERNAME or "@ethio_keno_play_26").strip()
+    handle_target = raw_admin if raw_admin.startswith("@") else f"@{raw_admin}"
+    if handle_target not in targets:
+        targets.append(handle_target)
+    return targets
+
+
 GLOBAL_ANCHOR_TIME = time.time()
 
 
@@ -2027,52 +2047,108 @@ def _send_deposit_amount_confirmed(chat_id, flow: dict, amt: float):
     })
 
 
-def _send_withdraw_bank_selected(chat_id, user: dict, flow: dict, method: str):
-    flow["data"] = {"method": method}
-    flow["step"] = "withdraw_enter_amount"
-    tg_api_call("sendMessage", {
-        "chat_id": chat_id,
-        "text": (
-            f"💸 Select or enter withdrawal amount (min {int(MIN_WITHDRAW_ETB)} ETB)\n"
-            f"💰 Available balance: *{user['wallet_balance']:.2f} ETB*"
-        ),
-        "parse_mode": "Markdown",
-        "reply_markup": build_amount_presets_inline("wd_amt"),
-    })
-
-
-def _send_withdraw_amount_selected(chat_id, user: dict, flow: dict, amt: float):
+def _dispatch_withdraw_to_admin_and_user(chat_id, tg_uid: str, user: dict, flow: dict, amt: float, lang: str, user_app_url: str):
     method = flow["data"].get("method", "Telebirr")
+    raw_acct = (flow["data"].get("account") or "").strip()
+    flow["step"] = None
+    flow["data"] = {}
+
     if amt < MIN_WITHDRAW_ETB:
         tg_api_call("sendMessage", {
             "chat_id": chat_id,
-            "text": f"❌ Minimum withdrawal amount is {int(MIN_WITHDRAW_ETB)} ETB! Available: *{user['wallet_balance']:.2f} ETB*",
-            "parse_mode": "Markdown",
+            "text": f"❌ ዝቅተኛው የማውጣት መጠን {int(MIN_WITHDRAW_ETB)} ETB ነው።",
             "reply_markup": build_cancel_inline(),
         })
         return
+
     if user["wallet_balance"] < amt:
-        flow["step"] = None
-        flow["data"] = {}
         tg_api_call("sendMessage", {
             "chat_id": chat_id,
-            "text": f"❌ Insufficient balance! Available: *{user['wallet_balance']:.2f} ETB* (በቂ ባላንስ የለህም)",
-            "parse_mode": "Markdown",
+            "text": "❌ በቂ ባላንስ የለህም",
+            "reply_markup": build_tg_reply_keyboard(lang, user_app_url),
         })
         return
-    flow["data"]["amount"] = amt
+
+    user["wallet_balance"] = round(user["wallet_balance"] - amt, 2)
+    req_id = f"wd_{len(WITHDRAW_REQUESTS) + 1}_{int(time.time())}"
+    record_history(tg_uid, f"WITHDRAW — {method}", -amt, f"Pending ({req_id})")
+    WITHDRAW_REQUESTS.append({
+        "id": req_id,
+        "user_id": tg_uid,
+        "user_name": user["name"] or tg_uid,
+        "method": method,
+        "amount": amt,
+        "account_number": raw_acct,
+        "full_name": user["name"] or tg_uid,
+        "status": "pending",
+    })
+
+    # Short, clean customer notification: Pending
+    tg_api_call("sendMessage", {
+        "chat_id": chat_id,
+        "text": "⏳ Pending",
+        "reply_markup": build_tg_reply_keyboard(lang, user_app_url),
+    })
+
+    # Immediately send to Admin (@ethio_keno_play_26) with Account, Name, Amount, Method, and Approve/Reject buttons
+    admin_payload_text = (
+        f"💸 Withdraw ({method})\n"
+        f"• Amount: {amt:.2f} ETB\n"
+        f"• Account & Name: {raw_acct}\n"
+        f"• User: {user['name'] or tg_uid} (ID: {tg_uid})"
+    )
+    admin_markup = {
+        "inline_keyboard": [
+            [
+                {"text": "✅ Approve", "callback_data": f"adm_wd_ok:{req_id}"},
+                {"text": "❌ Reject", "callback_data": f"adm_wd_no:{req_id}"},
+            ]
+        ]
+    }
+
+    def _send_admin_now():
+        delivered = False
+        for adm_target in _get_admin_targets():
+            res_adm = tg_api_call("sendMessage", {
+                "chat_id": adm_target,
+                "text": admin_payload_text,
+                "reply_markup": admin_markup,
+            })
+            if isinstance(res_adm, dict) and res_adm.get("ok"):
+                delivered = True
+        if not delivered and ADMIN_USERNAME:
+            info_chat = tg_api_call("getChat", {"chat_id": ADMIN_USERNAME})
+            if isinstance(info_chat, dict) and info_chat.get("ok"):
+                resolved_id = (info_chat.get("result") or {}).get("id")
+                if resolved_id:
+                    ADMIN_CHAT_IDS.add(resolved_id)
+                    tg_api_call("sendMessage", {
+                        "chat_id": resolved_id,
+                        "text": admin_payload_text,
+                        "reply_markup": admin_markup,
+                    })
+
+    _send_admin_now()
+
+
+def _send_withdraw_bank_selected(chat_id, user: dict, flow: dict, method: str):
+    flow["data"] = {"method": method}
     flow["step"] = "withdraw_enter_account"
     acct_prompt = (
-        f"📱 Enter your *Telebirr* phone number (09...) and full name (e.g., `0944123180 - Full Name`):"
+        f"📱 የ*ቴሌብር* ስልክ ቁጥር (09...) እና ሙሉ ስም ያስገቡ (ለምሳሌ: `0944123180 - ሙሉ ስም`):"
         if method == "Telebirr"
-        else f"🏦 Enter your *CBE* account number (1000...) and full name (e.g., `1000... - Full Name`):"
+        else f"🏦 የ*ንግድ ባንክ (CBE)* አካውንት ቁጥር (1000...) እና ሙሉ ስም ያስገቡ (ለምሳሌ: `1000... - ሙሉ ስም`):"
     )
     tg_api_call("sendMessage", {
         "chat_id": chat_id,
-        "text": f"✅ Withdrawal: *{amt:.2f} ETB ({method})*\n\n{acct_prompt}",
+        "text": f"✅ የተመረጠው አማራጭ: *{method}*\n\n{acct_prompt}",
         "parse_mode": "Markdown",
         "reply_markup": build_cancel_inline(),
     })
+
+
+def _send_withdraw_amount_selected(chat_id, tg_uid: str, user: dict, flow: dict, amt: float, lang: str, user_app_url: str):
+    _dispatch_withdraw_to_admin_and_user(chat_id, tg_uid, user, flow, amt, lang, user_app_url)
 
 
 def _send_invite_card(chat_id, tg_uid: str, user: dict):
@@ -2164,6 +2240,7 @@ def handle_telegram_update(update: dict):
         tg_username = (from_user.get("username") or "").strip()
         full_name = " ".join([p for p in [from_user.get("first_name"), from_user.get("last_name")] if p]) or tg_username or "Telegram User"
 
+        _record_admin_chat_if_match(chat_id, tg_uid, tg_username)
         user = get_user(tg_uid, full_name, tg_username)
         lang = CURRENT_LANG.get("code", "am")
         user_app_url = _user_webapp_url(tg_uid)
@@ -2228,7 +2305,7 @@ def handle_telegram_update(update: dict):
                     "reply_markup": build_cancel_inline(),
                 })
             else:
-                _send_withdraw_amount_selected(chat_id, user, flow, float(val))
+                _send_withdraw_amount_selected(chat_id, tg_uid, user, flow, float(val), lang, user_app_url)
             return
 
         if cb_data.startswith("set_lang:"):
@@ -2289,18 +2366,11 @@ def handle_telegram_update(update: dict):
                 ),
                 "parse_mode": "Markdown",
             })
-            # Notify Customer automatically that the amount has arrived & status is COMPLETE
+            # Notify Customer automatically: Complete
             cust_uid = str(target_req["user_id"])
             tg_api_call("sendMessage", {
                 "chat_id": int(cust_uid) if cust_uid.isdigit() else cust_uid,
-                "text": (
-                    f"✅ *Withdrawal Complete!*\n"
-                    f"• Amount: *{target_req['amount']:.2f} ETB*\n"
-                    f"• Method: *{target_req['method']}*\n"
-                    f"• Account: `{target_req['account_number']}`\n\n"
-                    f"*{target_req['amount']:.2f} ETB* ገብቷል — ሁኔታ: *Complete* ✅"
-                ),
-                "parse_mode": "Markdown",
+                "text": "✅ Complete",
             })
             return
 
@@ -2353,6 +2423,7 @@ def handle_telegram_update(update: dict):
     tg_username = (from_user.get("username") or "").strip()
     full_name = " ".join([p for p in [from_user.get("first_name"), from_user.get("last_name")] if p]) or tg_username or "Telegram User"
 
+    _record_admin_chat_if_match(chat_id, tg_uid, tg_username)
     user = get_user(tg_uid, full_name, tg_username)
     lang = CURRENT_LANG.get("code", "am")
     user_app_url = _user_webapp_url(tg_uid)
@@ -2684,6 +2755,29 @@ def handle_telegram_update(update: dict):
             })
         return
 
+    if step == "withdraw_enter_account":
+        raw_acct = text.strip()
+        if not raw_acct:
+            tg_api_call("sendMessage", {
+                "chat_id": chat_id,
+                "text": "እባክዎ የአካውንት ቁጥር እና ሙሉ ስም ያስገቡ:",
+                "reply_markup": build_cancel_inline(),
+            })
+            return
+        flow["data"]["account"] = raw_acct
+        flow["step"] = "withdraw_enter_amount"
+        tg_api_call("sendMessage", {
+            "chat_id": chat_id,
+            "text": (
+                f"✅ አካውንት ተመዝግቧል: `{raw_acct}`\n"
+                f"💰 ያለዎት ባላንስ: *{user['wallet_balance']:.2f} ETB*\n\n"
+                f"ማውጣት የሚፈልጉትን ባላንስ (መጠን) ይምረጡ ወይም ይጻፉ (ዝቅተኛ {int(MIN_WITHDRAW_ETB)} ETB):"
+            ),
+            "parse_mode": "Markdown",
+            "reply_markup": build_amount_presets_inline("wd_amt"),
+        })
+        return
+
     if step == "withdraw_enter_amount":
         cleaned_num_txt = text.replace(",", "").replace("etb", "").replace("ETB", "").replace("ብር", "").strip()
         try:
@@ -2691,85 +2785,11 @@ def handle_telegram_update(update: dict):
         except Exception:
             tg_api_call("sendMessage", {
                 "chat_id": chat_id,
-                "text": "Please enter a valid withdrawal amount:",
+                "text": "እባክዎ ትክክለኛ የገንዘብ መጠን ያስገቡ:",
                 "reply_markup": build_cancel_inline(),
             })
             return
-        _send_withdraw_amount_selected(chat_id, user, flow, amt)
-        return
-
-    if step == "withdraw_enter_account":
-        raw_acct = text.strip()
-        if not raw_acct:
-            tg_api_call("sendMessage", {
-                "chat_id": chat_id,
-                "text": "Please enter your account number and full name:",
-                "reply_markup": build_cancel_inline(),
-            })
-            return
-        amt = float(flow["data"].get("amount", 0.0))
-        method = flow["data"].get("method", "Telebirr")
-        flow["step"] = None
-        flow["data"] = {}
-
-        if user["wallet_balance"] < amt:
-            tg_api_call("sendMessage", {
-                "chat_id": chat_id,
-                "text": f"❌ Insufficient balance! Available: *{user['wallet_balance']:.2f} ETB* (በቂ ባላንስ የለህም)",
-                "parse_mode": "Markdown",
-                "reply_markup": build_tg_reply_keyboard(lang, user_app_url),
-            })
-            return
-
-        user["wallet_balance"] = round(user["wallet_balance"] - amt, 2)
-        req_id = f"wd_{len(WITHDRAW_REQUESTS) + 1}_{int(time.time())}"
-        record_history(tg_uid, f"WITHDRAW — {method}", -amt, f"Pending ({req_id})")
-        WITHDRAW_REQUESTS.append({
-            "id": req_id,
-            "user_id": tg_uid,
-            "user_name": user["name"] or tg_uid,
-            "method": method,
-            "amount": amt,
-            "account_number": raw_acct,
-            "full_name": user["name"] or tg_uid,
-            "status": "pending",
-        })
-
-        # Customer ONLY sees that it is Pending / In Process (no mention of admin)
-        tg_api_call("sendMessage", {
-            "chat_id": chat_id,
-            "text": (
-                f"⏳ *Withdrawal Pending / In Process*\n"
-                f"• Amount: *{amt:.2f} ETB*\n"
-                f"• Method: *{method}*\n"
-                f"• Account: `{raw_acct}`\n\n"
-                f"ጥያቄዎ ፕሮሰስ (Pending) ላይ ነው፤ ገንዘቡ ሲገባ *Complete* የሚል ማሳወቂያ ይደርስዎታል።"
-            ),
-            "parse_mode": "Markdown",
-            "reply_markup": build_tg_reply_keyboard(lang, user_app_url),
-        })
-        # Bot automatically forwards the request directly to Admin with 1-tap Approve / Reject buttons
-        if ADMIN_USERNAME:
-            uname_display = f"@{user['username']}" if user.get("username") else "N/A"
-            tg_api_call("sendMessage", {
-                "chat_id": ADMIN_USERNAME,
-                "text": (
-                    f"💸 *New Withdrawal Request (`{req_id}`)*\n"
-                    f"• Amount: `{amt:.2f} ETB`\n"
-                    f"• Method: `{method}`\n"
-                    f"• Account / Name: `{raw_acct}`\n"
-                    f"• Player: {user['name'] or tg_uid} ({uname_display})"
-                ),
-                "parse_mode": "Markdown",
-                "reply_markup": {
-                    "inline_keyboard": [
-                        [
-                            {"text": "✅ Approve (Complete)", "callback_data": f"adm_wd_ok:{req_id}"},
-                            {"text": "❌ Reject (Refund)", "callback_data": f"adm_wd_no:{req_id}"},
-                        ]
-                    ]
-                },
-            })
+        _send_withdraw_amount_selected(chat_id, tg_uid, user, flow, amt, lang, user_app_url)
         return
 
     if step == "transfer_enter_recipient":
