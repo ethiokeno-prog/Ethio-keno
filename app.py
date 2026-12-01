@@ -1766,10 +1766,10 @@ def _clean_tg_handle(raw: str) -> str:
 
 def _get_bot_handle() -> str:
     env_handle = _clean_tg_handle(os.environ.get("BOT_USERNAME", ""))
-    if env_handle:
+    if env_handle and env_handle.upper() != "BOT_USERNAME":
         return env_handle
     code_handle = _clean_tg_handle(BOT_USERNAME)
-    if code_handle:
+    if code_handle and code_handle.upper() != "BOT_USERNAME":
         return code_handle
     return "ethio_keno_play_26_bot"
 
@@ -2066,7 +2066,10 @@ def _send_withdraw_amount_selected(chat_id, user: dict, flow: dict, amt: float):
 def _send_invite_card(chat_id, tg_uid: str, user: dict):
     bot_handle = _get_bot_handle()
     safe_uid = "".join(ch for ch in str(tg_uid) if ch.isalnum() or ch == "_")
-    link = f"https://t.me/{bot_handle}?start=inv_{safe_uid}"
+    clean_bot = _clean_tg_handle(bot_handle)
+    if not clean_bot or clean_bot.upper() == "BOT_USERNAME":
+        clean_bot = "ethio_keno_play_26_bot"
+    link = f"https://t.me/{clean_bot}?start=inv_{safe_uid}"
     invited_list = user.get("invited_users") or []
     total_invited = len(invited_list)
     earned_etb = total_invited * REFERRAL_BONUS_ETB
@@ -2378,6 +2381,7 @@ def handle_telegram_update(update: dict):
             if inviter_id and inviter_id != tg_uid and not user.get("invited_by"):
                 get_user(inviter_id)
                 user["invited_by"] = inviter_id
+                user.setdefault("invite_tracked_notified", False)
         if not user.get("registered"):
             tg_api_call("sendMessage", {
                 "chat_id": chat_id,
