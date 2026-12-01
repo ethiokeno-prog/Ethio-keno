@@ -25,7 +25,7 @@ REFERRAL_BONUS_ETB = 10.0
 MIN_DEPOSIT_ETB = 10.0
 MIN_WITHDRAW_ETB = 100.0
 ADMIN_USERNAME = "@ethio_keno_play_26"
-BOT_USERNAME = "ethio_bingo_play_26_bot"
+BOT_USERNAME = "ethio_keno_play_26_bot"
 
 GLOBAL_ANCHOR_TIME = time.time()
 
@@ -1251,46 +1251,66 @@ HTML_TEMPLATE = """
     }
 
     let activeVoiceAudio = null;
-    function speakAnnouncement(enText, amText) {
-      if (!voiceEnabled) return;
-      ensureAudioUnlocked();
-      const useAmharic = (currentLang === "am" || currentLang === "ti");
-      const phrase = useAmharic ? (amText || enText) : (enText || amText);
-      if (!phrase) return;
-
-      try {
-        if ("speechSynthesis" in window) {
-          const voices = refreshVoices();
-          const targetPrefix = useAmharic ? "am" : "en";
-          const matchedVoice =
-            voices.find(v => (v.lang || "").toLowerCase().startsWith(targetPrefix)) ||
-            voices.find(v => (v.lang || "").toLowerCase().startsWith("en")) ||
-            null;
-          if (window.speechSynthesis.paused) window.speechSynthesis.resume();
-          window.speechSynthesis.cancel();
-          const utter = new SpeechSynthesisUtterance(phrase);
-          if (matchedVoice) utter.voice = matchedVoice;
-          utter.lang = matchedVoice ? matchedVoice.lang : (useAmharic ? "am-ET" : "en-US");
-          utter.rate = 0.96;
-          utter.onend = () => {};
-          window.speechSynthesis.speak(utter);
-          if (matchedVoice && (matchedVoice.lang || "").toLowerCase().startsWith(targetPrefix)) {
-            return;
-          }
-        }
-      } catch (e) {}
-
-      // Fallback to server TTS audio without any beep tone
+    function playServerTts(phrase) {
       try {
         if (activeVoiceAudio) {
-          activeVoiceAudio.pause();
+          try { activeVoiceAudio.pause(); } catch (e) {}
           activeVoiceAudio = null;
         }
         const audio = new Audio(`/api/tts?text=${encodeURIComponent(phrase)}`);
         audio.volume = 1.0;
         activeVoiceAudio = audio;
-        audio.play().catch(() => {});
+        const p = audio.play();
+        if (p && typeof p.catch === "function") {
+          p.catch(() => {});
+        }
       } catch (e) {}
+    }
+
+    function speakAnnouncement(enText, amText) {
+      if (!voiceEnabled) return;
+      ensureAudioUnlocked();
+      const useAmharic = (currentLang !== "en");
+      const phrase = useAmharic ? (amText || enText) : (enText || amText);
+      if (!phrase) return;
+
+      if (useAmharic) {
+        // Always play Amharic TTS audio cleanly so numbers like 15 ("አይ አስራ አምስት") are spoken in Amharic
+        playServerTts(phrase);
+        try {
+          if ("speechSynthesis" in window) {
+            const voices = refreshVoices();
+            const amVoice = voices.find(v => (v.lang || "").toLowerCase().startsWith("am"));
+            if (amVoice) {
+              if (window.speechSynthesis.paused) window.speechSynthesis.resume();
+              window.speechSynthesis.cancel();
+              const utter = new SpeechSynthesisUtterance(phrase);
+              utter.voice = amVoice;
+              utter.lang = amVoice.lang;
+              utter.rate = 0.96;
+              window.speechSynthesis.speak(utter);
+            }
+          }
+        } catch (e) {}
+        return;
+      }
+
+      try {
+        if ("speechSynthesis" in window) {
+          const voices = refreshVoices();
+          const enVoice = voices.find(v => (v.lang || "").toLowerCase().startsWith("en")) || null;
+          if (window.speechSynthesis.paused) window.speechSynthesis.resume();
+          window.speechSynthesis.cancel();
+          const utter = new SpeechSynthesisUtterance(phrase);
+          if (enVoice) utter.voice = enVoice;
+          utter.lang = enVoice ? enVoice.lang : "en-US";
+          utter.rate = 0.96;
+          window.speechSynthesis.speak(utter);
+          if (enVoice) return;
+        }
+      } catch (e) {}
+
+      playServerTts(phrase);
     }
 
     function speakCall(callCode) {
@@ -1364,11 +1384,21 @@ HTML_TEMPLATE = """
 
     function onGameLangChange() {
       const lang = document.getElementById("gameLangSelect").value;
+      ensureAudioUnlocked();
       fetch("/api/set_language", {
         method: "POST",
         headers: {"Content-Type": "application/json"},
         body: JSON.stringify({ lang })
-      }).then(() => applyLang(lang));
+      }).then(() => {
+        applyLang(lang);
+        if (voiceEnabled) {
+          if (lang === "am" || lang === "ti") {
+            speakAnnouncement("Amharic voice enabled", "የአማርኛ ድምፅ ተመርጧል");
+          } else {
+            speakAnnouncement("English voice enabled", "የእንግሊዝኛ ድምፅ ተመርጧል");
+          }
+        }
+      });
     }
 
     function showAlert(msg) {
@@ -1721,6 +1751,28 @@ WEBAPP_URL = (
     or "https://ethio-keno-exlm.onrender.com"
 ).rstrip("/")
 
+RESOLVED_BOT_USERNAME = {"handle": ""}
+
+
+def _clean_tg_handle(raw: str) -> str:
+    s = (raw or "").strip()
+    if "t.me/" in s:
+        s = s.split("t.me/", 1)[1]
+    if "?" in s:
+        s = s.split("?", 1)[0]
+    s = s.strip("/").lstrip("@").strip()
+    return s
+
+
+def _get_bot_handle() -> str:
+    env_handle = _clean_tg_handle(os.environ.get("BOT_USERNAME", ""))
+    if env_handle:
+        return env_handle
+    code_handle = _clean_tg_handle(BOT_USERNAME)
+    if code_handle:
+        return code_handle
+    return "ethio_keno_play_26_bot"
+
 USER_BOT_FLOW: Dict[str, dict] = {}
 
 
@@ -2012,16 +2064,12 @@ def _send_withdraw_amount_selected(chat_id, user: dict, flow: dict, amt: float):
 
 
 def _send_invite_card(chat_id, tg_uid: str, user: dict):
-    bot_handle = (BOT_USERNAME or "ethio_bingo_play_26_bot").strip().lstrip("@")
-    if "?" in bot_handle:
-        bot_handle = bot_handle.split("?", 1)[0]
+    bot_handle = _get_bot_handle()
     safe_uid = "".join(ch for ch in str(tg_uid) if ch.isalnum() or ch == "_")
     link = f"https://t.me/{bot_handle}?start=inv_{safe_uid}"
     invited_list = user.get("invited_users") or []
     total_invited = len(invited_list)
     earned_etb = total_invited * REFERRAL_BONUS_ETB
-    share_text = f"🎮 The game has started! Come let's play together! 🎱✨ {link}"
-    share_url = f"https://t.me/share/url?url={urllib.parse.quote(link, safe='')}&text={urllib.parse.quote(share_text, safe='')}"
 
     guide_msg = (
         f"👥 Invite Friend (ጓደኛ ይጋብዙ)\n"
@@ -2033,9 +2081,10 @@ def _send_invite_card(chat_id, tg_uid: str, user: dict):
     res = tg_api_call("sendMessage", {
         "chat_id": chat_id,
         "text": guide_msg,
+        "disable_web_page_preview": True,
         "reply_markup": {
             "inline_keyboard": [
-                [{"text": "📤 Share Invite Link", "url": share_url}],
+                [{"text": "🔗 Open Bot Invite Link", "url": link}],
                 [{"text": "🏠 Main Menu", "callback_data": "main_menu"}],
             ]
         },
@@ -2099,7 +2148,8 @@ def handle_telegram_update(update: dict):
         user_app_url = _user_webapp_url(tg_uid)
         flow = _get_flow(tg_uid)
 
-        tg_api_call("answerCallbackQuery", {"callback_query_id": cb_id})
+        if cb_id:
+            tg_api_call("answerCallbackQuery", {"callback_query_id": cb_id})
 
         if cb_data == "cancel_action":
             flow["step"] = None
@@ -2299,8 +2349,8 @@ def handle_telegram_update(update: dict):
             bonus_msg = f"\n🎁 +{WELCOME_BONUS_ETB:.0f} ETB Welcome Bonus!"
 
         inviter_id = user.get("invited_by")
-        if inviter_id and inviter_id != tg_uid and inviter_id in USERS and not user.get("referral_bonus_given"):
-            inviter = USERS[inviter_id]
+        if inviter_id and inviter_id != tg_uid and not user.get("referral_bonus_given"):
+            inviter = get_user(inviter_id)
             user["referral_bonus_given"] = True
             inviter["wallet_balance"] = round(inviter["wallet_balance"] + REFERRAL_BONUS_ETB, 2)
             inviter.setdefault("invited_users", []).append({"user_id": tg_uid, "name": c_name, "time": time.strftime("%Y-%m-%d %H:%M")})
@@ -2325,18 +2375,29 @@ def handle_telegram_update(update: dict):
         parts = text.split(maxsplit=1)
         if len(parts) > 1 and (parts[1].startswith("inv_") or parts[1].startswith("ref_")) and not user.get("registered"):
             inviter_id = parts[1][4:].strip()
-            if inviter_id and inviter_id != tg_uid and inviter_id in USERS and not user.get("invited_by"):
+            if inviter_id and inviter_id != tg_uid and not user.get("invited_by"):
+                get_user(inviter_id)
                 user["invited_by"] = inviter_id
         if not user.get("registered"):
             tg_api_call("sendMessage", {
                 "chat_id": chat_id,
-                "text": "እንኳን ደህና መጡ ወደ Ethio-Bingo! ለመመዝገብ ከታች ያለውን 📱 Share Contact ይንኩ።",
+                "text": (
+                    "🎉 እንኳን ደህና መጡ ወደ Ethio-Bingo! (Welcome!)\n"
+                    "━━━━━━━━━━━━━━━━━━━━\n"
+                    f"✨ በፍጥነት ይጫወቱ፣ ያሸንፉ እና ሽልማት ያግኙ!\n"
+                    f"🎁 ሲመዘገቡ አንድ ጊዜ +{int(WELCOME_BONUS_ETB)} ETB ቦነስ ያገኛሉ።\n\n"
+                    "ለመመዝገብ ከታች ያለውን 📱 Share Contact አዝራር ይንኩ፦"
+                ),
                 "reply_markup": build_tg_contact_keyboard(),
             })
         else:
             tg_api_call("sendMessage", {
                 "chat_id": chat_id,
-                "text": f"እንኳን ደህና መጡ {user['name']}! ባላንስ: {user['wallet_balance']:.2f} ETB",
+                "text": (
+                    f"🎉 እንኳን ደህና መጡ {user['name']}! (Welcome!)\n"
+                    f"💰 ባላንስ: {user['wallet_balance']:.2f} ETB\n\n"
+                    "ከታች ባሉት አዝራሮች ይቀጥሉ፦"
+                ),
                 "reply_markup": build_tg_reply_keyboard(lang, user_app_url),
             })
         return
@@ -2500,7 +2561,6 @@ def handle_telegram_update(update: dict):
             screenshot_digest = hashlib.sha256(fid.encode("utf-8")).hexdigest()
 
         receipt_text = (text or msg.get("caption") or "").strip()
-        time.sleep(1.5)
         ok, info = verify_deposit_proof(
             bank=bank,
             receipt_text=receipt_text,
@@ -2724,23 +2784,27 @@ def api_tts():
         return ("", 400)
     text = text[:160]
     q = urllib.parse.quote(text)
-    tts_url = f"https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=am&q={q}"
+    tts_urls = [
+        f"https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=am&q={q}",
+        f"https://translate.googleapis.com/translate_tts?client=gtx&ie=UTF-8&tl=am&q={q}",
+    ]
     import urllib.request
-    req = urllib.request.Request(
-        tts_url,
-        headers={
-            "User-Agent": "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36",
-            "Referer": "https://translate.google.com/",
-        },
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=6) as resp:
-            audio_bytes = resp.read()
-            if audio_bytes and len(audio_bytes) > 200:
-                from flask import Response
-                return Response(audio_bytes, mimetype="audio/mpeg", headers={"Cache-Control": "public, max-age=86400"})
-    except Exception:
-        pass
+    from flask import Response
+    for u in tts_urls:
+        req = urllib.request.Request(
+            u,
+            headers={
+                "User-Agent": "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36",
+                "Referer": "https://translate.google.com/",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=4) as resp:
+                audio_bytes = resp.read()
+                if audio_bytes and len(audio_bytes) > 200:
+                    return Response(audio_bytes, mimetype="audio/mpeg", headers={"Cache-Control": "public, max-age=86400"})
+        except Exception:
+            continue
     return ("TTS unavailable", 503)
 
 
