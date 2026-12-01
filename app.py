@@ -498,11 +498,16 @@ def verify_deposit_proof(
 
     if screenshot_digest:
         if screenshot_digest in USED_IMAGE_HASHES:
-            return False, "አይቀበልም፡ ይህ የስክሪንሾት ፎቶ ቀደም ሲል ጥቅም ላይ ውሏል (Duplicate)።"
+            return False, "አይቀበልም፡ ይህ ስክሪንሾት ቀደም ሲል ጥቅም ላይ ውሏል (Duplicate — ድጋሚ መላክ አይቻልም)።"
 
-    proof_key = clean_alnum if len(clean_alnum) >= 6 else f"IMG_{screenshot_name.strip().upper()}_{int(amount)}"
+    proof_key = clean_alnum if len(clean_alnum) >= 6 else (f"IMG_{screenshot_digest[:16].upper()}" if screenshot_digest else f"IMG_{screenshot_name.strip().upper()}")
     if proof_key in VERIFIED_RECEIPTS:
-        return False, "አይቀበልም፡ ይህ ደረሰኝ/ስክሪንሾት ቀደም ሲል ጥቅም ላይ ውሏል (Duplicate)።"
+        return False, "አይቀበልም፡ ይህ ደረሰኝ/ስክሪንሾት ቀደም ሲል ጥቅም ላይ ውሏል (Duplicate — ድጋሚ መላክ አይቻልም)።"
+    # Also check if any existing verified receipt shares the same normalized reference/code
+    if clean_alnum and len(clean_alnum) >= 6:
+        for existing_key in VERIFIED_RECEIPTS.keys():
+            if clean_alnum == existing_key or clean_alnum in existing_key or existing_key in clean_alnum:
+                return False, "አይቀበልም፡ ይህ የክፍያ ማስረጃ/ደረሰኝ ቀደም ሲል ተመዝግቧል (Duplicate)።"
 
     if screenshot_digest:
         USED_IMAGE_HASHES[screenshot_digest] = {
@@ -1950,7 +1955,7 @@ def build_rules_support_inline() -> dict:
     }
 
 
-def tg_api_call(method: str, payload: dict):
+def tg_api_call(method: str, payload: dict, timeout_sec: float = 3.0):
     if not BOT_TOKEN:
         return {"ok": False, "error": "BOT_TOKEN not set"}
     import urllib.request, json
@@ -1962,7 +1967,7 @@ def tg_api_call(method: str, payload: dict):
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except Exception as exc:
         return {"ok": False, "error": str(exc)}
@@ -2083,10 +2088,17 @@ def _dispatch_withdraw_to_admin_and_user(chat_id, tg_uid: str, user: dict, flow:
         "status": "pending",
     })
 
-    # Short, clean customer notification: Pending
+    # Detailed Pending message to customer with Method, Amount, Account, and User ID
     tg_api_call("sendMessage", {
         "chat_id": chat_id,
-        "text": "⏳ Pending",
+        "text": (
+            f"⏳ *Pending*\n"
+            f"• Method: *{method}*\n"
+            f"• Amount: *{amt:.2f} ETB*\n"
+            f"• Account: `{raw_acct}`\n"
+            f"• User ID: `{tg_uid}`"
+        ),
+        "parse_mode": "Markdown",
         "reply_markup": build_tg_reply_keyboard(lang, user_app_url),
     })
 
@@ -2366,11 +2378,18 @@ def handle_telegram_update(update: dict):
                 ),
                 "parse_mode": "Markdown",
             })
-            # Notify Customer automatically: Complete
+            # Notify Customer automatically: Complete with details
             cust_uid = str(target_req["user_id"])
             tg_api_call("sendMessage", {
                 "chat_id": int(cust_uid) if cust_uid.isdigit() else cust_uid,
-                "text": "✅ Complete",
+                "text": (
+                    f"✅ *Complete*\n"
+                    f"• Method: *{target_req['method']}*\n"
+                    f"• Amount: *{target_req['amount']:.2f} ETB*\n"
+                    f"• Account: `{target_req['account_number']}`\n"
+                    f"• User ID: `{cust_uid}`"
+                ),
+                "parse_mode": "Markdown",
             })
             return
 
@@ -2692,13 +2711,14 @@ def handle_telegram_update(update: dict):
         screenshot_digest = ""
         if photos:
             best_photo = photos[-1]
-            fid = str(best_photo.get("file_id") or "")
-            screenshot_name = f"{fid}.jpg"
-            screenshot_digest = hashlib.sha256(fid.encode("utf-8")).hexdigest()
+            fid = str(best_photo.get("file_id") or best_photo.get("file_unique_id") or "")
+            uid_part = str(best_photo.get("file_unique_id") or fid)
+            screenshot_name = f"photo_{uid_part}.jpg"
+            screenshot_digest = hashlib.sha256(uid_part.encode("utf-8")).hexdigest()
         elif doc:
             fname = str(doc.get("file_name") or "receipt.jpg")
-            fid = str(doc.get("file_id") or fname)
-            screenshot_name = fname
+            fid = str(doc.get("file_unique_id") or doc.get("file_id") or fname)
+            screenshot_name = f"doc_{fid}_{fname}"
             screenshot_digest = hashlib.sha256(fid.encode("utf-8")).hexdigest()
 
         receipt_text = (text or msg.get("caption") or "").strip()
@@ -2900,7 +2920,8 @@ def api_tts():
 
 @app.route("/webhook/telegram", methods=["POST"])
 def webhook_telegram():
-    handle_telegram_update(request.get_json(force=True) or {})
+    payload = request.get_json(force=True) or {}
+    handle_telegram_update(payload)
     return jsonify({"ok": True})
 
 
