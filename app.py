@@ -1179,7 +1179,7 @@ HTML_TEMPLATE = """
       return r === 0 ? tWord : `${tWord} ${ones[r]}`;
     }
 
-    function formatAmharicCallPhrase(callCode) {
+    function _unusedFormatAmharicCallPhrase(callCode) {
       if (!callCode || !callCode.includes("-")) return callCode;
       const parts = callCode.split("-");
       const letterMap = { B: "ቢ", I: "አይ", N: "ኤን", G: "ጂ", O: "ኦ" };
@@ -1205,23 +1205,6 @@ HTML_TEMPLATE = """
     document.addEventListener("pointerdown", ensureAudioUnlocked, { passive: true });
     document.addEventListener("touchstart", ensureAudioUnlocked, { passive: true });
 
-    function playCallTone() {
-      try {
-        if (!audioCtx) return;
-        const osc = audioCtx.createOscillator();
-        const gain = audioCtx.createGain();
-        osc.type = "sine";
-        osc.frequency.setValueAtTime(660, audioCtx.currentTime);
-        osc.frequency.exponentialRampToValueAtTime(880, audioCtx.currentTime + 0.12);
-        gain.gain.setValueAtTime(0.08, audioCtx.currentTime);
-        gain.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + 0.16);
-        osc.connect(gain);
-        gain.connect(audioCtx.destination);
-        osc.start();
-        osc.stop(audioCtx.currentTime + 0.17);
-      } catch (e) {}
-    }
-
     let cachedVoices = [];
     function refreshVoices() {
       if (!("speechSynthesis" in window)) return [];
@@ -1237,58 +1220,86 @@ HTML_TEMPLATE = """
       } catch (e) {}
     }
 
-    function pickBestVoice() {
-      const voices = cachedVoices.length ? cachedVoices : refreshVoices();
-      if (!voices || !voices.length) return null;
-      return (
-        voices.find(v => (v.lang || "").toLowerCase().startsWith("am")) ||
-        voices.find(v => (v.name || "").toLowerCase().includes("amharic")) ||
-        voices.find(v => (v.name || "").toLowerCase().includes("ethiop")) ||
-        null
-      );
+    function numberToAmharicSpoken(n) {
+      const ones = ["", "አንድ", "ሁለት", "ሶስት", "አራት", "አምስት", "ስድስት", "ሰባት", "ስምንት", "ዘጠኝ"];
+      const tens = {
+        10: "አስር",
+        20: "ሃያ",
+        30: "ሰላሳ",
+        40: "አርባ",
+        50: "ሃምሳ",
+        60: "ስልሳ",
+        70: "ሰባ"
+      };
+      if (n < 10) return ones[n] || String(n);
+      if (n === 10) return "አስር";
+      if (n > 10 && n < 20) return `አስራ ${ones[n - 10]}`;
+      const t = Math.floor(n / 10) * 10;
+      const r = n % 10;
+      const tWord = tens[t] || "";
+      return r === 0 ? tWord : `${tWord} ${ones[r]}`;
     }
 
-    let activeAmAudio = null;
-    function fallbackSpeechAmharic(amPhrase) {
-      if (!("speechSynthesis" in window)) return;
+    function formatAmharicCall(callCode) {
+      if (!callCode || !callCode.includes("-")) return callCode;
+      const parts = callCode.split("-");
+      const letterMap = { B: "ቢ", I: "አይ", N: "ኤን", G: "ጂ", O: "ኦ" };
+      const prefix = letterMap[parts[0]] || parts[0];
+      const numVal = parseInt(parts[1], 10);
+      const numSpoken = isNaN(numVal) ? parts[1] : numberToAmharicSpoken(numVal);
+      return `${prefix} ${numSpoken}`;
+    }
+
+    let activeVoiceAudio = null;
+    function speakAnnouncement(enText, amText) {
+      if (!voiceEnabled) return;
+      ensureAudioUnlocked();
+      const useAmharic = (currentLang === "am" || currentLang === "ti");
+      const phrase = useAmharic ? (amText || enText) : (enText || amText);
+      if (!phrase) return;
+
       try {
-        const voices = refreshVoices();
-        const amVoice = voices.find(v => (v.lang || "").toLowerCase().startsWith("am")) || voices.find(v => (v.name || "").toLowerCase().includes("amharic"));
-        if (!amVoice) return;
-        if (window.speechSynthesis.paused) window.speechSynthesis.resume();
-        window.speechSynthesis.cancel();
-        const utter = new SpeechSynthesisUtterance(amPhrase);
-        utter.voice = amVoice;
-        utter.lang = amVoice.lang || "am-ET";
-        utter.rate = 0.9;
-        window.speechSynthesis.speak(utter);
+        if ("speechSynthesis" in window) {
+          const voices = refreshVoices();
+          const targetPrefix = useAmharic ? "am" : "en";
+          const matchedVoice =
+            voices.find(v => (v.lang || "").toLowerCase().startsWith(targetPrefix)) ||
+            voices.find(v => (v.lang || "").toLowerCase().startsWith("en")) ||
+            null;
+          if (window.speechSynthesis.paused) window.speechSynthesis.resume();
+          window.speechSynthesis.cancel();
+          const utter = new SpeechSynthesisUtterance(phrase);
+          if (matchedVoice) utter.voice = matchedVoice;
+          utter.lang = matchedVoice ? matchedVoice.lang : (useAmharic ? "am-ET" : "en-US");
+          utter.rate = 0.96;
+          utter.onend = () => {};
+          window.speechSynthesis.speak(utter);
+          if (matchedVoice && (matchedVoice.lang || "").toLowerCase().startsWith(targetPrefix)) {
+            return;
+          }
+        }
+      } catch (e) {}
+
+      // Fallback to server TTS audio without any beep tone
+      try {
+        if (activeVoiceAudio) {
+          activeVoiceAudio.pause();
+          activeVoiceAudio = null;
+        }
+        const audio = new Audio(`/api/tts?text=${encodeURIComponent(phrase)}`);
+        audio.volume = 1.0;
+        activeVoiceAudio = audio;
+        audio.play().catch(() => {});
       } catch (e) {}
     }
 
     function speakCall(callCode) {
       if (!voiceEnabled || !callCode || callCode === "-" || callCode === lastSpokenCall) return;
       lastSpokenCall = callCode;
-      ensureAudioUnlocked();
-      playCallTone();
-      const amPhrase = formatAmharicCallPhrase(callCode);
-      try {
-        if (activeAmAudio) {
-          activeAmAudio.pause();
-          activeAmAudio = null;
-        }
-        const audio = new Audio(`/api/tts?text=${encodeURIComponent(amPhrase)}`);
-        audio.volume = 1.0;
-        activeAmAudio = audio;
-        audio.onerror = () => {
-          fallbackSpeechAmharic(amPhrase);
-        };
-        const p = audio.play();
-        if (p && typeof p.catch === "function") {
-          p.catch(() => fallbackSpeechAmharic(amPhrase));
-        }
-      } catch (e) {
-        fallbackSpeechAmharic(amPhrase);
-      }
+      const parts = callCode.split("-");
+      const enPhrase = parts.length === 2 ? `${parts[0]} ${parts[1]}` : callCode;
+      const amPhrase = formatAmharicCall(callCode);
+      speakAnnouncement(enPhrase, amPhrase);
     }
 
     function toggleVoice() {
@@ -1549,8 +1560,15 @@ HTML_TEMPLATE = """
       if (winnerHideTimer) clearTimeout(winnerHideTimer);
       winnerHideTimer = setTimeout(() => {
         overlay.classList.remove("open");
+        document.getElementById("activeBoardPanel")?.classList.add("hidden");
+        document.getElementById("selectPanel")?.classList.remove("hidden");
         if (latestState && latestState.bingo && latestState.bingo.phase === "finished") {
-          document.getElementById("selectPanel")?.classList.remove("hidden");
+          const betNow = parseFloat(document.getElementById("betSelect")?.value || latestState.bingo.bet_amount || 10);
+          fetch("/api/bingo/set_bet", {
+            method: "POST",
+            headers: {"Content-Type": "application/json"},
+            body: JSON.stringify({ user_id: currentUserId, bet: betNow })
+          }).then(() => pollState()).catch(() => {});
         }
       }, 7000);
     }
@@ -1584,16 +1602,16 @@ HTML_TEMPLATE = """
         if (roundKey !== shownWinnerRoundKey) {
           shownWinnerRoundKey = roundKey;
           showMultiWinnerSpotlight(b.winners, calledSet, b.bet_amount, latestCall);
-          if (voiceEnabled && ("speechSynthesis" in window)) {
-            try {
-              const winNames = b.winners.map(w => w.user_name).join(" እና ");
-              const winCarts = b.winners.map(w => `ካርቴላ ቁጥር ${numberToAmharicWords(Number(w.cartela_id))}`).join(" እና ");
-              const speakWin = `ቢንጎ! ${winNames} በ${winCarts} አሸንፈዋል!`;
-              try {
-                const wAudio = new Audio(`/api/tts?text=${encodeURIComponent(speakWin)}`);
-                wAudio.play().catch(() => fallbackSpeechAmharic(speakWin));
-              } catch (e) {}
-            } catch (e) {}
+          if (voiceEnabled) {
+            const winNamesEn = b.winners.map(w => w.user_name).join(" and ");
+            const winCartsEn = b.winners.map(w => `Cartela ${w.cartela_id}`).join(" and ");
+            const speakWinEn = `Bingo! ${winNamesEn} won with ${winCartsEn}!`;
+
+            const winNamesAm = b.winners.map(w => w.user_name).join(" እና ");
+            const winCartsAm = b.winners.map(w => `ካርቴላ ቁጥር ${numberToAmharicSpoken(Number(w.cartela_id))}`).join(" እና ");
+            const speakWinAm = `ቢንጎ! ${winNamesAm} በ${winCartsAm} አሸንፈዋል!`;
+
+            speakAnnouncement(speakWinEn, speakWinAm);
           }
         }
       } else if (b.phase === "selecting") {
@@ -1994,12 +2012,16 @@ def _send_withdraw_amount_selected(chat_id, user: dict, flow: dict, amt: float):
 
 
 def _send_invite_card(chat_id, tg_uid: str, user: dict):
-    bot_handle = (BOT_USERNAME or "ethio_bingo_play_26_bot").lstrip("@")
-    link = f"https://t.me/{bot_handle}?start=inv_{tg_uid}"
+    bot_handle = (BOT_USERNAME or "ethio_bingo_play_26_bot").strip().lstrip("@")
+    if "?" in bot_handle:
+        bot_handle = bot_handle.split("?", 1)[0]
+    safe_uid = "".join(ch for ch in str(tg_uid) if ch.isalnum() or ch == "_")
+    link = f"https://t.me/{bot_handle}?start=inv_{safe_uid}"
     invited_list = user.get("invited_users") or []
     total_invited = len(invited_list)
     earned_etb = total_invited * REFERRAL_BONUS_ETB
-    share_url = f"https://t.me/share/url?url={urllib.parse.quote(link)}"
+    share_text = f"🎮 The game has started! Come let's play together! 🎱✨ {link}"
+    share_url = f"https://t.me/share/url?url={urllib.parse.quote(link, safe='')}&text={urllib.parse.quote(share_text, safe='')}"
 
     guide_msg = (
         f"👥 Invite Friend (ጓደኛ ይጋብዙ)\n"
@@ -2887,6 +2909,9 @@ def api_bingo_set_bet():
     if bet not in BINGO_ROOMS:
         BINGO_ROOMS[bet] = make_bingo_room(bet, 0)
     BINGO_ACTIVE_BET["bet"] = bet
+    room = BINGO_ROOMS[bet]
+    if room.get("phase") == "finished":
+        reset_room_for_round(room, int(room.get("round_index", 0)) + 1)
     sync_all_rooms_to_clock()
     return jsonify({"ok": True})
 
@@ -3114,19 +3139,48 @@ def api_referral_register():
     return jsonify({"ok": True, "message": "+10.00 ETB"})
 
 
-def _keep_alive_and_webhook_loop():
+LAST_ANNOUNCE_ROUND = {"round": -1, "last_ts": 0.0}
+
+def _broadcast_game_started_nudge():
     if not BOT_TOKEN:
         return
+    now_ts = time.time()
+    room = get_current_bingo_room()
+    rnd = int(room.get("round_index", 0))
+    if rnd == LAST_ANNOUNCE_ROUND["round"] and (now_ts - LAST_ANNOUNCE_ROUND["last_ts"]) < 120:
+        return
+    LAST_ANNOUNCE_ROUND["round"] = rnd
+    LAST_ANNOUNCE_ROUND["last_ts"] = now_ts
+
+    nudge_text = (
+        "🎮 The game has started!\n\n"
+        "Come let's play together! 🎱✨\n"
+        "አዲስ ዙር ተጀምሯል! በጋራ እንጫወት! ካርቴላዎን ይምረጡ!"
+    )
+    for uid, u in list(USERS.items()):
+        if not str(uid).isdigit():
+            continue
+        if not u.get("started"):
+            continue
+        tg_api_call("sendMessage", {
+            "chat_id": int(uid),
+            "text": nudge_text,
+            "reply_markup": build_tg_reply_keyboard(CURRENT_LANG.get("code", "am"), _user_webapp_url(str(uid))),
+        })
+
+def _keep_alive_and_webhook_loop():
     base_url = (WEBAPP_URL or "https://ethio-keno-exlm.onrender.com").replace("http://", "https://")
-    tg_api_call("setWebhook", {
-        "url": f"{base_url}/webhook/telegram",
-        "drop_pending_updates": False,
-    })
+    if BOT_TOKEN:
+        tg_api_call("setWebhook", {
+            "url": f"{base_url}/webhook/telegram",
+            "drop_pending_updates": False,
+        })
     import urllib.request
     while True:
-        time.sleep(240)
+        time.sleep(60)
         try:
             sync_all_rooms_to_clock()
+            _broadcast_game_started_nudge()
             req = urllib.request.Request(f"{base_url}/api/state", method="GET")
             with urllib.request.urlopen(req, timeout=8) as resp:
                 resp.read()
