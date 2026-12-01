@@ -15,8 +15,8 @@ app = Flask(__name__)
 # ==========================================
 SELECT_DURATION_SEC = 45
 DRAW_INTERVAL_SEC = 2.0
-FINISHED_HOLD_SEC = 6.0
-WINNER_DISPLAY_SEC = 5.5
+FINISHED_HOLD_SEC = 4.5
+WINNER_DISPLAY_SEC = 4.5
 MAX_CARTELAS = 200
 BINGO_STAKES = [10.0, 20.0, 30.0, 50.0, 100.0]
 COMMISSION_RATE = 0.20
@@ -584,7 +584,7 @@ HTML_TEMPLATE = """
       display: grid;
       grid-template-columns: repeat(5, 1fr);
       gap: 6px;
-      max-height: 280px;
+      max-height: 620px;
       overflow-y: auto;
       padding-right: 2px;
     }
@@ -722,11 +722,29 @@ HTML_TEMPLATE = """
       border-color: #14532d;
       color: #ffffff;
     }
+    .winner-item-box {
+      background: #ecfdf5;
+      border: 2.5px solid #15803d;
+      border-radius: 12px;
+      padding: 7px;
+      text-align: center;
+    }
     .winner-item-box .b-cell.win-line {
-      background: #f59e0b;
-      border: 2px solid #b45309;
+      background: #15803d;
+      border: 2px solid #052e16;
       color: #ffffff;
-      box-shadow: 0 0 8px rgba(245, 158, 11, 0.85);
+      font-weight: 900;
+      box-shadow: 0 0 10px rgba(21, 128, 61, 0.9);
+    }
+    .winner-cartela-foot {
+      margin-top: 6px;
+      font-size: 12px;
+      font-weight: 900;
+      color: #ffffff;
+      background: #15803d;
+      padding: 4px 8px;
+      border-radius: 999px;
+      display: inline-block;
     }
     .b-cell.free, .b-cell.marked {
       background: #16a34a;
@@ -734,10 +752,11 @@ HTML_TEMPLATE = """
       color: #ffffff;
     }
     .b-cell.win-line {
-      background: #f59e0b;
-      border-color: #b45309;
+      background: #15803d;
+      border-color: #052e16;
       color: #ffffff;
-      box-shadow: 0 0 6px rgba(245, 158, 11, 0.75);
+      font-weight: 900;
+      box-shadow: 0 0 8px rgba(21, 128, 61, 0.85);
     }
     .formations-box {
       background: var(--white);
@@ -980,6 +999,7 @@ HTML_TEMPLATE = """
         <span id="walletBadge" style="font-size:11px; font-weight:900; color:var(--green-dark);">0.00 ETB</span>
         <select id="gameLangSelect" class="top-sel" onchange="onGameLangChange()">
           <option value="am">አማርኛ</option>
+          <option value="sid">Sidaama (ሲዳምኛ)</option>
           <option value="ti">ትግርኛ</option>
           <option value="en">English</option>
           <option value="om">Oromoo</option>
@@ -1010,7 +1030,7 @@ HTML_TEMPLATE = """
         </div>
       </div>
 
-      <div id="selectPanel" class="card-box">
+      <div id="selectPanel" class="card-box" style="margin-top:12px;">
         <div class="card-hdr">
           <span id="lblCartela">Cartela (1–200)</span>
           <input type="text" id="jumpCartelaInput" class="jump-input" placeholder="🔍 Search #" oninput="renderCartelaGrid()" />
@@ -1023,7 +1043,6 @@ HTML_TEMPLATE = """
           <div>
             <div style="font-size:10px; font-weight:800; color:var(--muted);" id="lblCurrentCall">CURRENT CALL</div>
             <div class="current-call" id="currentCallText">-</div>
-            <div style="font-size:11px; font-weight:800; color:var(--green-dark);" id="currentCallAmharic">-</div>
           </div>
           <div style="text-align:center;">
             <div style="font-size:10px; font-weight:800; color:var(--muted);" id="lblCalledCount">የወጡ ቁጥሮች</div>
@@ -1122,6 +1141,15 @@ HTML_TEMPLATE = """
         wonGame: "tapha mo'ataniiru!",
         winNumLbl: "🏆 LAKKOOFSAA MO'ICHAA (WINNING NUMBER!)",
         sharedWinners: "Injifattoota Waliinii (Split Win)"
+      },
+      sid: {
+        players: "Taphattoota", prize: "Badhaasa", bet: "Qooda", timer: "Yanna",
+        cartela: "Kaartela (1–200)", boardTitle: "Kaartela Board",
+        currentCall: "XA'MINO", liveBingo: "🎮 Ethio-Bingo",
+        formationsTitle: "Kallattii Injifannoo",
+        wonGame: "qooxeessite!",
+        winNumLbl: "🏆 KIROO KIIRO!",
+        sharedWinners: "Waliin Injifattoota (Split Win)"
       }
     };
 
@@ -1152,24 +1180,96 @@ HTML_TEMPLATE = """
       const letterMap = { B: "ቢ", I: "አይ", N: "ኤን", G: "ጂ", O: "ኦ" };
       const prefix = letterMap[parts[0]] || parts[0];
       const numVal = parseInt(parts[1], 10);
-      const numWords = isNaN(numVal) ? parts[1] : numberToAmharicWords(numVal);
-      return `${prefix} ${numWords}`;
+      const numStr = isNaN(numVal) ? parts[1] : String(numVal);
+      return `${prefix} ${numStr}`;
+    }
+
+    let audioCtx = null;
+    function ensureAudioUnlocked() {
+      try {
+        const Ctx = window.AudioContext || window.webkitAudioContext;
+        if (Ctx) {
+          if (!audioCtx) audioCtx = new Ctx();
+          if (audioCtx.state === "suspended") audioCtx.resume();
+        }
+        if ("speechSynthesis" in window && window.speechSynthesis.paused) {
+          window.speechSynthesis.resume();
+        }
+      } catch (e) {}
+    }
+    document.addEventListener("pointerdown", ensureAudioUnlocked, { passive: true });
+    document.addEventListener("touchstart", ensureAudioUnlocked, { passive: true });
+
+    function playCallTone() {
+      try {
+        if (!audioCtx) return;
+        const osc = audioCtx.createOscillator();
+        const gain = audioCtx.createGain();
+        osc.type = "sine";
+        osc.frequency.setValueAtTime(660, audioCtx.currentTime);
+        osc.frequency.exponentialRampToValueAtTime(880, audioCtx.currentTime + 0.12);
+        gain.gain.setValueAtTime(0.08, audioCtx.currentTime);
+        gain.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + 0.16);
+        osc.connect(gain);
+        gain.connect(audioCtx.destination);
+        osc.start();
+        osc.stop(audioCtx.currentTime + 0.17);
+      } catch (e) {}
+    }
+
+    let cachedVoices = [];
+    function refreshVoices() {
+      if (!("speechSynthesis" in window)) return [];
+      try {
+        cachedVoices = window.speechSynthesis.getVoices() || [];
+      } catch (e) {}
+      return cachedVoices;
+    }
+    if ("speechSynthesis" in window) {
+      refreshVoices();
+      try {
+        window.speechSynthesis.onvoiceschanged = () => { refreshVoices(); };
+      } catch (e) {}
+    }
+
+    function pickBestVoice() {
+      const voices = cachedVoices.length ? cachedVoices : refreshVoices();
+      if (!voices || !voices.length) return null;
+      return (
+        voices.find(v => (v.lang || "").toLowerCase().startsWith("am")) ||
+        voices.find(v => (v.name || "").toLowerCase().includes("amharic")) ||
+        voices.find(v => (v.lang || "").toLowerCase().startsWith("en")) ||
+        voices[0]
+      );
     }
 
     function speakCall(callCode) {
-      const amPhrase = formatAmharicCallPhrase(callCode);
-      const amEl = document.getElementById("currentCallAmharic");
-      if (amEl) amEl.textContent = amPhrase || "-";
-
       if (!voiceEnabled || !callCode || callCode === "-" || callCode === lastSpokenCall) return;
       lastSpokenCall = callCode;
+      ensureAudioUnlocked();
+      playCallTone();
+      const amPhrase = formatAmharicCallPhrase(callCode);
       if (!("speechSynthesis" in window)) return;
       try {
+        if (window.speechSynthesis.paused) window.speechSynthesis.resume();
         window.speechSynthesis.cancel();
         const utter = new SpeechSynthesisUtterance(amPhrase);
-        utter.lang = "am-ET";
+        const chosenVoice = pickBestVoice();
+        if (chosenVoice) {
+          utter.voice = chosenVoice;
+          utter.lang = (chosenVoice.lang && chosenVoice.lang.toLowerCase().startsWith("am")) ? chosenVoice.lang : "am-ET";
+        } else {
+          utter.lang = "am-ET";
+        }
         utter.rate = 0.92;
-        window.speechSynthesis.speak(utter);
+        utter.pitch = 1.0;
+        utter.volume = 1.0;
+        setTimeout(() => {
+          try {
+            if (window.speechSynthesis.paused) window.speechSynthesis.resume();
+            window.speechSynthesis.speak(utter);
+          } catch (e) {}
+        }, 30);
       } catch (e) {}
     }
 
@@ -1431,7 +1531,10 @@ HTML_TEMPLATE = """
       if (winnerHideTimer) clearTimeout(winnerHideTimer);
       winnerHideTimer = setTimeout(() => {
         overlay.classList.remove("open");
-      }, 5500);
+        if (latestState && latestState.bingo && latestState.bingo.phase === "finished") {
+          document.getElementById("selectPanel")?.classList.remove("hidden");
+        }
+      }, 4500);
     }
 
     function render(state) {
@@ -1710,6 +1813,9 @@ def build_language_inline(current_code: str = "am") -> dict:
                 {"text": mark("om", "🇪🇹 Afaan Oromoo"), "callback_data": "set_lang:om"},
                 {"text": mark("ti", "🇪🇹 ትግርኛ"), "callback_data": "set_lang:ti"},
             ],
+            [
+                {"text": mark("sid", "🇪🇹 Sidaama (ሲዳምኛ)"), "callback_data": "set_lang:sid"},
+            ],
             [{"text": "🏠 Main Menu", "callback_data": "main_menu"}],
         ]
     }
@@ -1745,31 +1851,45 @@ def tg_api_call(method: str, payload: dict):
 
 def _format_rules_message() -> str:
     return (
-        "🆘 *Ethio-Bingo — Full Gameplay & Payout Guide*\n"
+        "🆘 *Ethio-bingo — Full Gameplay & Payout Guide*\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
         "1️⃣ *Getting Started (/start)*\n"
         "• Open the bot and tap /start.\n"
         "• Pick your language (አማርኛ, English, Afaan Oromoo, ትግርኛ).\n"
-        f"• Verify your phone number once via Share Contact to receive a one-time +{int(WELCOME_BONUS_ETB)} ETB welcome bonus.\n\n"
+        f"• Verify your phone number once via Share Contact for account security (one-time +{int(WELCOME_BONUS_ETB)} ETB welcome bonus).\n\n"
         f"2️⃣ *Fast Deposit (Min {int(MIN_DEPOSIT_ETB)} ETB)*\n"
-        "• Tap 💳 Deposit and choose *Telebirr* or *CBE (Bank)*.\n"
-        "• Transfer funds to our official account, select/enter the exact amount, and send the official receipt link (full SMS), QR code, or clear receipt screenshot.\n"
-        "• Our system verifies authenticity, non-duplicate status, and today's date automatically.\n\n"
+        "• Tap 💳 Deposit and choose *Telebirr* or *CBE*.\n"
+        "• Transfer funds, enter the exact amount, and paste the official receipt link (or full SMS containing the link — plain text only is not accepted).\n"
+        "• Both Transaction ID and official link are verified live (if the bank server is slow, it routes safely to Pending Admin review).\n\n"
         "3️⃣ *Joining a Round & Cartelas (1–200)*\n"
-        "• Tap 🎮 Play Bingo (Start) to launch the live game.\n"
-        "• Select your stake: 10 ETB (45s), 20 ETB (50s), 30 ETB (55s), 50 ETB (60s), or 100 ETB (70s).\n"
-        "• Pick 1 or up to 2 Cartelas (1–200) — tap a selected cartela again before the timer ends for an instant 100% refund.\n\n"
+        "• Tap 🎮 Play Bingo to launch the live game.\n"
+        "• Select your stake (10, 20, 30, 50, or 100 ETB).\n"
+        "• Pick 1 or up to 2 Cartelas (1–200) — typing a number jumps it to the top.\n"
+        "• Tap a selected cartela again before the timer ends for an instant 100% refund!\n\n"
         "4️⃣ *Live B-I-N-G-O & 6 Winning Patterns*\n"
-        "• Balls 1–75 are drawn every 2 sec; center ⭐ FREE is pre-marked.\n"
-        "• 6 Winning Patterns: Horizontal Row, Vertical Column, Diagonal from Top-Right, Four Corners, Center Cross (+), Diagonal from Top-Left.\n\n"
+        "• Balls 1–75 are drawn every 2 sec; center ⭐ FREE is pre-marked (play Auto or Manual).\n"
+        "• First card to complete any of these 6 patterns wins:\n"
+        "  1. Horizontal Row\n"
+        "  2. Vertical Column\n"
+        "  3. Diagonal from Top-Right\n"
+        "  4. Four Corners\n"
+        "  5. Center Cross (+)\n"
+        "  6. Diagonal from Top-Left\n\n"
         "5️⃣ *Fair Payouts & Commission*\n"
-        "• 80% Winner Prize (Derash) / 20% Service Fee.\n"
-        "• Split Win: Multiple simultaneous winners (2, 3+) share the prize equally! If all 75 balls finish with no winner, 100% is refunded.\n\n"
-        f"6️⃣ *Withdraw (Min {int(MIN_WITHDRAW_ETB)} ETB), Transfer & Invite*\n"
-        "• 💸 Withdraw: To Telebirr or CBE.\n"
-        "• 🔁 Transfer: Send balance to players via phone number or @username.\n"
-        f"• 👥 Invite Friends: Earn a +{int(REFERRAL_BONUS_ETB)} ETB bonus when your friend joins & registers via your link/QR!\n\n"
-        f"👤 *24/7 Support Team:* {ADMIN_USERNAME}"
+        "• Above 10 Cartelas (>10): 80% Winner Prize (Derash) / 20% Service Fee.\n"
+        "• 10 or Fewer Cartelas (≤10): Instead of 20%, a small flat fee per cartela is deducted (the rest goes to the Winner):\n"
+        "  - 10 ETB game → 2 ETB / cartela\n"
+        "  - 20 ETB game → 2 ETB / cartela\n"
+        "  - 30 ETB game → 3 ETB / cartela\n"
+        "  - 50 ETB game → 4 ETB / cartela\n"
+        "  - 100 ETB game → 6 ETB / cartela\n"
+        "• Fair Stake-Cap Protection: For example, if you bet 50 ETB and the winner bet 20 ETB, only 20 ETB goes to the pot and 30 ETB is instantly refunded to your wallet!\n"
+        "• Split Win: Multiple simultaneous winners share the prize; if all 75 balls finish with no winner, 100% is refunded.\n\n"
+        f"6️⃣ *Withdraw, Transfer & Referral*\n"
+        f"• 💸 Withdraw: From {int(MIN_WITHDRAW_ETB)} ETB to Telebirr (09...) or CBE (1000...).\n"
+        "• 🔁 Transfer: Send balance to players via Telegram ID, phone, or @username.\n"
+        f"• 👥 Invite Friends: Earn a +{int(REFERRAL_BONUS_ETB)} ETB bonus when your friend joins via your link!\n\n"
+        f"👤 *24/7 Support:* {ADMIN_USERNAME}"
     )
 
 
@@ -1989,10 +2109,10 @@ def handle_telegram_update(update: dict):
 
         if cb_data.startswith("set_lang:"):
             chosen = cb_data.split(":", 1)[1]
-            if chosen in ("am", "en", "om", "ti"):
+            if chosen in ("am", "sid", "en", "om", "ti"):
                 CURRENT_LANG["code"] = chosen
                 flow["step"] = None
-                lang_names = {"am": "አማርኛ", "en": "English", "om": "Afaan Oromoo", "ti": "ትግርኛ"}
+                lang_names = {"am": "አማርኛ", "sid": "Sidaama (ሲዳምኛ)", "en": "English", "om": "Afaan Oromoo", "ti": "ትግርኛ"}
                 tg_api_call("sendMessage", {
                     "chat_id": chat_id,
                     "text": f"🌐 Language updated: *{lang_names[chosen]}*",
@@ -2249,12 +2369,12 @@ def handle_telegram_update(update: dict):
             "reply_markup": build_main_menu_inline(),
         })
         return
-    elif "invite" in low or "ጋብዝ" in low:
+    elif any(k in low for k in ("invite", "ጋብዝ", "👥", "/invite")):
         flow["step"] = None
         flow["data"] = {}
         _send_invite_card(chat_id, tg_uid, user)
         return
-    elif "language" in low or "ቋንቋ" in low:
+    elif any(k in low for k in ("language", "ቋንቋ", "🌐", "/language")):
         flow["step"] = "choose_language"
         flow["data"] = {}
         tg_api_call("sendMessage", {
@@ -2264,7 +2384,7 @@ def handle_telegram_update(update: dict):
             "reply_markup": build_language_inline(lang),
         })
         return
-    elif "help" in low or "rules" in low or "ህግ" in low:
+    elif any(k in low for k in ("help", "rules", "ህግ", "🆘", "/help", "/rules")):
         flow["step"] = None
         flow["data"] = {}
         tg_api_call("sendMessage", {
@@ -2644,7 +2764,7 @@ def api_register_contact():
 def api_set_language():
     data = request.get_json(force=True)
     lang = data.get("lang", "am")
-    if lang in ("am", "ti", "en", "om"):
+    if lang in ("am", "sid", "ti", "en", "om"):
         CURRENT_LANG["code"] = lang
     return jsonify({"ok": True, "lang": CURRENT_LANG["code"]})
 
