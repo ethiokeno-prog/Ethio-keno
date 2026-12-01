@@ -15,8 +15,8 @@ app = Flask(__name__)
 # ==========================================
 SELECT_DURATION_SEC = 45
 DRAW_INTERVAL_SEC = 2.0
-FINISHED_HOLD_SEC = 4.5
-WINNER_DISPLAY_SEC = 4.5
+FINISHED_HOLD_SEC = 7.0
+WINNER_DISPLAY_SEC = 7.0
 MAX_CARTELAS = 200
 BINGO_STAKES = [10.0, 20.0, 30.0, 50.0, 100.0]
 COMMISSION_RATE = 0.20
@@ -488,6 +488,11 @@ def verify_deposit_proof(
 # - Equal compact 5x5 cartela board
 # - Amharic spoken number caller ("ቢ አንድ", "አይ አስራ ስድስት", "ኦ ሰባ ሁለት")
 # - Multi-winner split-win spotlight modal (for 1, 2, 3+ winners, auto-hides after 4.5s)
+# ==========================================
+
+
+# ==========================================
+# MINI-APP HTML / CSS / JS TEMPLATE
 # ==========================================
 HTML_TEMPLATE = """
 <!DOCTYPE html>
@@ -1180,8 +1185,8 @@ HTML_TEMPLATE = """
       const letterMap = { B: "ቢ", I: "አይ", N: "ኤን", G: "ጂ", O: "ኦ" };
       const prefix = letterMap[parts[0]] || parts[0];
       const numVal = parseInt(parts[1], 10);
-      const numStr = isNaN(numVal) ? parts[1] : String(numVal);
-      return `${prefix} ${numStr}`;
+      const numWords = isNaN(numVal) ? parts[1] : numberToAmharicWords(numVal);
+      return `${prefix} ${numWords}`;
     }
 
     let audioCtx = null;
@@ -1238,9 +1243,26 @@ HTML_TEMPLATE = """
       return (
         voices.find(v => (v.lang || "").toLowerCase().startsWith("am")) ||
         voices.find(v => (v.name || "").toLowerCase().includes("amharic")) ||
-        voices.find(v => (v.lang || "").toLowerCase().startsWith("en")) ||
-        voices[0]
+        voices.find(v => (v.name || "").toLowerCase().includes("ethiop")) ||
+        null
       );
+    }
+
+    let activeAmAudio = null;
+    function fallbackSpeechAmharic(amPhrase) {
+      if (!("speechSynthesis" in window)) return;
+      try {
+        const voices = refreshVoices();
+        const amVoice = voices.find(v => (v.lang || "").toLowerCase().startsWith("am")) || voices.find(v => (v.name || "").toLowerCase().includes("amharic"));
+        if (!amVoice) return;
+        if (window.speechSynthesis.paused) window.speechSynthesis.resume();
+        window.speechSynthesis.cancel();
+        const utter = new SpeechSynthesisUtterance(amPhrase);
+        utter.voice = amVoice;
+        utter.lang = amVoice.lang || "am-ET";
+        utter.rate = 0.9;
+        window.speechSynthesis.speak(utter);
+      } catch (e) {}
     }
 
     function speakCall(callCode) {
@@ -1249,28 +1271,24 @@ HTML_TEMPLATE = """
       ensureAudioUnlocked();
       playCallTone();
       const amPhrase = formatAmharicCallPhrase(callCode);
-      if (!("speechSynthesis" in window)) return;
       try {
-        if (window.speechSynthesis.paused) window.speechSynthesis.resume();
-        window.speechSynthesis.cancel();
-        const utter = new SpeechSynthesisUtterance(amPhrase);
-        const chosenVoice = pickBestVoice();
-        if (chosenVoice) {
-          utter.voice = chosenVoice;
-          utter.lang = (chosenVoice.lang && chosenVoice.lang.toLowerCase().startsWith("am")) ? chosenVoice.lang : "am-ET";
-        } else {
-          utter.lang = "am-ET";
+        if (activeAmAudio) {
+          activeAmAudio.pause();
+          activeAmAudio = null;
         }
-        utter.rate = 0.92;
-        utter.pitch = 1.0;
-        utter.volume = 1.0;
-        setTimeout(() => {
-          try {
-            if (window.speechSynthesis.paused) window.speechSynthesis.resume();
-            window.speechSynthesis.speak(utter);
-          } catch (e) {}
-        }, 30);
-      } catch (e) {}
+        const audio = new Audio(`/api/tts?text=${encodeURIComponent(amPhrase)}`);
+        audio.volume = 1.0;
+        activeAmAudio = audio;
+        audio.onerror = () => {
+          fallbackSpeechAmharic(amPhrase);
+        };
+        const p = audio.play();
+        if (p && typeof p.catch === "function") {
+          p.catch(() => fallbackSpeechAmharic(amPhrase));
+        }
+      } catch (e) {
+        fallbackSpeechAmharic(amPhrase);
+      }
     }
 
     function toggleVoice() {
@@ -1534,7 +1552,7 @@ HTML_TEMPLATE = """
         if (latestState && latestState.bingo && latestState.bingo.phase === "finished") {
           document.getElementById("selectPanel")?.classList.remove("hidden");
         }
-      }, 4500);
+      }, 7000);
     }
 
     function render(state) {
@@ -1571,11 +1589,10 @@ HTML_TEMPLATE = """
               const winNames = b.winners.map(w => w.user_name).join(" እና ");
               const winCarts = b.winners.map(w => `ካርቴላ ቁጥር ${numberToAmharicWords(Number(w.cartela_id))}`).join(" እና ");
               const speakWin = `ቢንጎ! ${winNames} በ${winCarts} አሸንፈዋል!`;
-              window.speechSynthesis.cancel();
-              const uWin = new SpeechSynthesisUtterance(speakWin);
-              uWin.lang = "am-ET";
-              uWin.rate = 0.92;
-              window.speechSynthesis.speak(uWin);
+              try {
+                const wAudio = new Audio(`/api/tts?text=${encodeURIComponent(speakWin)}`);
+                wAudio.play().catch(() => fallbackSpeechAmharic(speakWin));
+              } catch (e) {}
             } catch (e) {}
           }
         }
@@ -1711,7 +1728,7 @@ def _menu_labels(lang: str) -> dict:
         "hist": "📜 History",
         "inv": "👥 Invite",
         "lang": "🌐 Language",
-        "rules": "🆘 Help & Rules",
+        "rules": "🛡️ Supporter Team & Rule",
     }
 
 
@@ -1977,55 +1994,69 @@ def _send_withdraw_amount_selected(chat_id, user: dict, flow: dict, amt: float):
 
 
 def _send_invite_card(chat_id, tg_uid: str, user: dict):
-    link = f"https://t.me/{BOT_USERNAME}?start=inv_{tg_uid}"
+    bot_handle = (BOT_USERNAME or "ethio_bingo_play_26_bot").lstrip("@")
+    link = f"https://t.me/{bot_handle}?start=inv_{tg_uid}"
     invited_list = user.get("invited_users") or []
     total_invited = len(invited_list)
     earned_etb = total_invited * REFERRAL_BONUS_ETB
-    qr_url = f"https://api.qrserver.com/v1/create-qr-code/?size=360x360&data={urllib.parse.quote(link)}"
-    share_text = urllib.parse.quote(
-        f"🎮 Ethio-Bingo! Scan the QR Code or tap the link to join & win!\n"
-        f"🎁 Join via invite & earn +{int(REFERRAL_BONUS_ETB)} ETB bonus!\n{link}"
-    )
+    share_url = f"https://t.me/share/url?url={urllib.parse.quote(link)}"
 
-    # 1) Send Personal Referral QR Code Photo
-    tg_api_call("sendPhoto", {
-        "chat_id": chat_id,
-        "photo": qr_url,
-        "caption": (
-            f"📸 *Your Personal Referral QR Code*\n"
-            f"When your friend scans this QR code, you earn *+{int(REFERRAL_BONUS_ETB)} ETB*!\n"
-            f"👥 Invited: {total_invited} | 💰 Earned: {earned_etb:.2f} ETB\n"
-            f"{link}"
-        ),
-        "parse_mode": "Markdown",
-    })
-
-    # 2) Send Full Invite & Rules Guide + Inline Action Buttons
     guide_msg = (
-        f"👥 *Invite Friends & Earn Rewards!*\n"
-        f"🎁 Earn *+{int(REFERRAL_BONUS_ETB)} ETB* for every friend who joins & registers via your link or QR code!\n"
-        f"👥 Total Invited: *{total_invited}* | 💰 Bonus Earned: *{earned_etb:.2f} ETB*\n\n"
-        f"📜 *Full Gameplay & Rules Included for Your Friend:*\n"
-        f"• *1. Start:* /start → 4 languages → Share Contact.\n"
-        f"• *2. Deposit:* Min {int(MIN_DEPOSIT_ETB)} ETB via Telebirr / CBE (official receipt link or screenshot).\n"
-        f"• *3. Play:* Pick 1–2 cartelas (1–200) in 45s–70s (10–100 ETB).\n"
-        f"• *4. 6 Winning Patterns:* Horizontal Row, Vertical Column, Diagonal from Top-Right, Four Corners, Center Cross (+), Diagonal from Top-Left.\n"
-        f"• *5. Payout:* 80% Winner Prize / 20% Service Fee (Split Win supported).\n\n"
-        f"Forward the 4K QR Poster & Personal QR above with this guide!\n"
-        f"Your Link (@{BOT_USERNAME}):\n{link}"
+        f"👥 Invite Friend (ጓደኛ ይጋብዙ)\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"🎁 ጓደኛዎ በሊንክዎ ገብቶ ሲመዘገብ +{int(REFERRAL_BONUS_ETB)} ETB ቦነስ ያገኛሉ!\n"
+        f"👥 የተጋበዙ: {total_invited} | 💰 የተገኘ ቦነስ: {earned_etb:.2f} ETB\n\n"
+        f"🔗 የእርስዎ ኢንቫይት ሊንክ:\n{link}"
     )
-    tg_api_call("sendMessage", {
+    res = tg_api_call("sendMessage", {
         "chat_id": chat_id,
         "text": guide_msg,
-        "parse_mode": "Markdown",
         "reply_markup": {
             "inline_keyboard": [
-                [{"text": "📤 Share Full Invite & Rules", "url": f"https://t.me/share/url?url={urllib.parse.quote(link)}&text={share_text}"}],
-                [{"text": "🔗 Open Link", "url": link}],
+                [{"text": "📤 Share Invite Link", "url": share_url}],
                 [{"text": "🏠 Main Menu", "callback_data": "main_menu"}],
             ]
         },
     })
+    if not (isinstance(res, dict) and res.get("ok")):
+        tg_api_call("sendMessage", {
+            "chat_id": chat_id,
+            "text": guide_msg,
+        })
+
+
+def _send_supporter_team_and_rule(chat_id):
+    raw_admin = (ADMIN_USERNAME or "@ethio_keno_play_26").strip()
+    supporter_handle = raw_admin if raw_admin.startswith("@") else f"@{raw_admin}"
+    clean_handle = supporter_handle.lstrip("@")
+    supporter_msg = (
+        f"🛡️ Supporter Team & Rule\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"👤 Supporter Team Account: {supporter_handle}\n"
+        f"📩 የድጋፍ ቡድን (Supporter Team) ለማነጋገር {supporter_handle} ይጠቀሙ።\n\n"
+        f"📜 የጨዋታ ህጎች (Rules):\n"
+        f"1️⃣ መመዝገብ: በ /start ገብተው ስልክ ቁጥር ያረጋግጡ (አንድ ጊዜ +{int(WELCOME_BONUS_ETB)} ETB ቦነስ)።\n"
+        f"2️⃣ ዲፖዚት: ዝቅተኛ {int(MIN_DEPOSIT_ETB)} ETB በቴሌብር ወይም በንግድ ባንክ (CBE) ያስገቡ።\n"
+        f"3️⃣ ካርቴላ: በመረጡት መደብ (10, 20, 30, 50, ወይም 100 ETB) ከ1–200 እስከ 2 ካርቴላ መምረጥ ይችላሉ።\n"
+        f"4️⃣ ማሸነፊያ ቅርጾች (6 አይነት): አግድም መስመር፣ ቋሚ መስመር፣ ሰያፍ (ሁለቱም)፣ አራቱ ማዕዘኖች፣ መሃል መስቀል (+)።\n"
+        f"5️⃣ ሽልማት: ከ10 በላይ ካርቴላ 80% ለአሸናፊ / 20% አገልግሎት ክፍያ፤ ከ10 እና በታች ከሆነ አነስተኛ የካርቴላ ክፍያ ተቀንሶ ቀሪው ለአሸናፊ ይሰጣል።\n"
+        f"6️⃣ ዊዝድሮ: ከ{int(MIN_WITHDRAW_ETB)} ETB ጀምሮ።"
+    )
+    res = tg_api_call("sendMessage", {
+        "chat_id": chat_id,
+        "text": supporter_msg,
+        "reply_markup": {
+            "inline_keyboard": [
+                [{"text": f"💬 Contact {supporter_handle}", "url": f"https://t.me/{clean_handle}"}],
+                [{"text": "🏠 Main Menu", "callback_data": "main_menu"}],
+            ]
+        },
+    })
+    if not (isinstance(res, dict) and res.get("ok")):
+        tg_api_call("sendMessage", {
+            "chat_id": chat_id,
+            "text": supporter_msg,
+        })
 
 
 def handle_telegram_update(update: dict):
@@ -2384,15 +2415,10 @@ def handle_telegram_update(update: dict):
             "reply_markup": build_language_inline(lang),
         })
         return
-    elif any(k in low for k in ("help", "rules", "ህግ", "🆘", "/help", "/rules")):
+    elif any(k in low for k in ("help", "rules", "rule", "supporter", "ህግ", "🆘", "🛡️", "/help", "/rules")):
         flow["step"] = None
         flow["data"] = {}
-        tg_api_call("sendMessage", {
-            "chat_id": chat_id,
-            "text": _format_rules_message(),
-            "parse_mode": "Markdown",
-            "reply_markup": build_rules_support_inline(),
-        })
+        _send_supporter_team_and_rule(chat_id)
         return
 
     # Handle multi-step conversational inputs
@@ -2667,6 +2693,33 @@ def handle_telegram_update(update: dict):
         "text": "Select an option from the menu below:",
         "reply_markup": build_tg_reply_keyboard(lang, user_app_url),
     })
+
+
+@app.route("/api/tts")
+def api_tts():
+    text = (request.args.get("text") or "").strip()
+    if not text:
+        return ("", 400)
+    text = text[:160]
+    q = urllib.parse.quote(text)
+    tts_url = f"https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=am&q={q}"
+    import urllib.request
+    req = urllib.request.Request(
+        tts_url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36",
+            "Referer": "https://translate.google.com/",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            audio_bytes = resp.read()
+            if audio_bytes and len(audio_bytes) > 200:
+                from flask import Response
+                return Response(audio_bytes, mimetype="audio/mpeg", headers={"Cache-Control": "public, max-age=86400"})
+    except Exception:
+        pass
+    return ("TTS unavailable", 503)
 
 
 @app.route("/webhook/telegram", methods=["POST"])
