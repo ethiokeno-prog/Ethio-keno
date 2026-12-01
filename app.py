@@ -27,6 +27,18 @@ MIN_WITHDRAW_ETB = 100.0
 ADMIN_USERNAME = "@ethio_keno_play_26"
 BOT_USERNAME = "ethio_keno_play_26_bot"
 
+
+def _is_admin_user(tg_uid: str = "", username: str = "") -> bool:
+    clean_admin = (ADMIN_USERNAME or "@ethio_keno_play_26").strip().lstrip("@").lower()
+    clean_u = (username or "").strip().lstrip("@").lower()
+    if clean_u and clean_u == clean_admin:
+        return True
+    if tg_uid:
+        u_obj = USERS.get(str(tg_uid))
+        if u_obj and (u_obj.get("username") or "").strip().lstrip("@").lower() == clean_admin:
+            return True
+    return False
+
 GLOBAL_ANCHOR_TIME = time.time()
 
 
@@ -2074,6 +2086,11 @@ def _send_invite_card(chat_id, tg_uid: str, user: dict):
     total_invited = len(invited_list)
     earned_etb = total_invited * REFERRAL_BONUS_ETB
 
+    share_text = urllib.parse.quote(
+        f"🎮 ወደ Ethio-Bingo ይግቡ! በዚህ ሊንክ ተመዝግበው ይጫወቱ እና ቦነስ ያግኙ 👇\n{link}"
+    )
+    share_url = f"https://t.me/share/url?url={urllib.parse.quote(link)}&text={share_text}"
+
     guide_msg = (
         f"👥 Invite Friend (ጓደኛ ይጋብዙ)\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
@@ -2087,6 +2104,7 @@ def _send_invite_card(chat_id, tg_uid: str, user: dict):
         "disable_web_page_preview": True,
         "reply_markup": {
             "inline_keyboard": [
+                [{"text": "📤 Share to Friend / Group", "url": share_url}],
                 [{"text": "🔗 Open Bot Invite Link", "url": link}],
                 [{"text": "🏠 Main Menu", "callback_data": "main_menu"}],
             ]
@@ -2228,6 +2246,12 @@ def handle_telegram_update(update: dict):
             return
 
         if cb_data.startswith("adm_wd_ok:"):
+            if not _is_admin_user(tg_uid, tg_username):
+                tg_api_call("sendMessage", {
+                    "chat_id": chat_id,
+                    "text": f"⛔ ይህንን ማጽደቅ የሚችለው {ADMIN_USERNAME} ብቻ ነው።",
+                })
+                return
             req_id = cb_data.split(":", 1)[1]
             target_req = next((r for r in WITHDRAW_REQUESTS if r["id"] == req_id), None)
             if not target_req:
@@ -2281,6 +2305,12 @@ def handle_telegram_update(update: dict):
             return
 
         if cb_data.startswith("adm_wd_no:"):
+            if not _is_admin_user(tg_uid, tg_username):
+                tg_api_call("sendMessage", {
+                    "chat_id": chat_id,
+                    "text": f"⛔ ይህንን ማስተዳደር የሚችለው {ADMIN_USERNAME} ብቻ ነው።",
+                })
+                return
             req_id = cb_data.split(":", 1)[1]
             target_req = next((r for r in WITHDRAW_REQUESTS if r["id"] == req_id), None)
             if not target_req or target_req["status"] != "pending":
@@ -2500,6 +2530,42 @@ def handle_telegram_update(update: dict):
             "text": "🌐 *Choose Language / ቋንቋ ይምረጡ*\nPlease select your preferred language below:",
             "parse_mode": "Markdown",
             "reply_markup": build_language_inline(lang),
+        })
+        return
+    elif text.startswith("/post ") or low.startswith("post:") or text.startswith("ፖስት:"):
+        if not _is_admin_user(tg_uid, tg_username):
+            tg_api_call("sendMessage", {
+                "chat_id": chat_id,
+                "text": f"⛔ ፖስት ማድረግ የሚችለው የአድሚኑ አካውንት ({ADMIN_USERNAME}) ብቻ ነው።",
+                "reply_markup": build_tg_reply_keyboard(lang, user_app_url),
+            })
+            return
+        post_body = text.split(":", 1)[1].strip() if ":" in text else text.split(maxsplit=1)[1].strip()
+        if not post_body:
+            tg_api_call("sendMessage", {
+                "chat_id": chat_id,
+                "text": f"⚠️ እባክዎ የሚላከውን ፖስት ጽሁፍ ያስገቡ (ለምሳሌ: `/post ...`)።",
+                "parse_mode": "Markdown",
+                "reply_markup": build_tg_reply_keyboard(lang, user_app_url),
+            })
+            return
+        sent_count = 0
+        for uid, u in list(USERS.items()):
+            if not str(uid).isdigit():
+                continue
+            if not u.get("started"):
+                continue
+            res_p = tg_api_call("sendMessage", {
+                "chat_id": int(uid),
+                "text": post_body,
+                "reply_markup": build_tg_reply_keyboard(lang, _user_webapp_url(str(uid))),
+            })
+            if isinstance(res_p, dict) and res_p.get("ok"):
+                sent_count += 1
+        tg_api_call("sendMessage", {
+            "chat_id": chat_id,
+            "text": f"✅ ፖስቱ በ {ADMIN_USERNAME} ተልኳል ({sent_count} ተጠቃሚዎች ደርሷቸዋል)።",
+            "reply_markup": build_tg_reply_keyboard(lang, user_app_url),
         })
         return
     elif any(k in low for k in ("help", "rules", "rule", "supporter", "ህግ", "🆘", "🛡️", "/help", "/rules")):
@@ -3208,23 +3274,18 @@ def api_referral_register():
 
 
 LAST_ANNOUNCE_ROUND = {"round": -1, "last_ts": 0.0}
+AUTO_NUDGE_INTERVAL_SEC = 1800.0  # Every 30 minutes automatically
+
 
 def _broadcast_game_started_nudge():
     if not BOT_TOKEN:
         return
     now_ts = time.time()
-    room = get_current_bingo_room()
-    rnd = int(room.get("round_index", 0))
-    if rnd == LAST_ANNOUNCE_ROUND["round"] and (now_ts - LAST_ANNOUNCE_ROUND["last_ts"]) < 120:
+    if (now_ts - LAST_ANNOUNCE_ROUND["last_ts"]) < AUTO_NUDGE_INTERVAL_SEC:
         return
-    LAST_ANNOUNCE_ROUND["round"] = rnd
     LAST_ANNOUNCE_ROUND["last_ts"] = now_ts
 
-    nudge_text = (
-        "🎮 The game has started!\n\n"
-        "Come let's play together! 🎱✨\n"
-        "አዲስ ዙር ተጀምሯል! በጋራ እንጫወት! ካርቴላዎን ይምረጡ!"
-    )
+    nudge_text = "🎮 The game has started!\n\nCome let's play together! 🎱✨"
     for uid, u in list(USERS.items()):
         if not str(uid).isdigit():
             continue
