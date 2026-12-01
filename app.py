@@ -580,7 +580,6 @@ def _download_telegram_file_bytes(file_id: str, timeout_sec: float = 6.0) -> byt
 
 
 def _compute_perceptual_hash(img_bytes: bytes) -> str:
-    """Computes a 64-bit difference hash (dHash) so re-compressed or forwarded screenshots are caught."""
     if not img_bytes:
         return ""
     try:
@@ -611,7 +610,6 @@ def _scan_qr_from_image_bytes(img_bytes: bytes) -> str:
         gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
         h, w = gray.shape[:2]
 
-        # Build multiple crops & enhanced variants (QR is often in top-right or bottom of CBE/Telebirr receipts)
         candidates = [
             img,
             gray,
@@ -620,7 +618,6 @@ def _scan_qr_from_image_bytes(img_bytes: bytes) -> str:
         ]
         if max(h, w) < 1800:
             candidates.append(cv2.resize(img, (w * 2, h * 2), interpolation=cv2.INTER_CUBIC))
-        # Crop top-right quadrant and bottom half where QR codes sit
         candidates.append(img[0:int(h * 0.55), int(w * 0.4):w])
         candidates.append(img[int(h * 0.45):h, 0:w])
 
@@ -658,19 +655,16 @@ def _inspect_screenshot_authenticity(img_bytes: bytes) -> Tuple[bool, str]:
 
 
 def _extract_transaction_id(raw_text: str, bank: str) -> str:
-    """Extracts official CBE FT number (e.g. FT26335XXXXX) or Telebirr Receipt ID."""
     txt = (raw_text or "").strip()
     if not txt:
         return ""
-    # CBE FT reference: FT followed by 8-16 alphanumeric chars
-    ft_matches = re.findall(r"FT[A-Z0-9]{8,18}", txt.upper())
+    ft_matches = re.findall(r"\bFT[A-Z0-9]{8,18}\b", txt.upper())
     if ft_matches:
         return ft_matches[0]
-    # Telebirr transaction ID in URL or SMS (e.g., /receipt/BXXXXXXXXX or Ref: BXXXXXXXXX)
     url_id = re.search(r"(?:receipt|id|trx|txnid|ref)[=/:\s]+([A-Z0-9]{8,20})", txt, re.IGNORECASE)
     if url_id:
         return url_id.group(1).upper()
-    tb_matches = re.findall(r"[A-Z0-9]{10,16}", txt.upper())
+    tb_matches = re.findall(r"\b[A-Z0-9]{10,16}\b", txt.upper())
     for tok in tb_matches:
         if any(c.isalpha() for c in tok) and any(c.isdigit() for c in tok):
             if not tok.startswith("1000") and not tok.startswith("09"):
@@ -679,8 +673,10 @@ def _extract_transaction_id(raw_text: str, bank: str) -> str:
 
 
 def _extract_receipt_url(raw_text: str) -> str:
-    m = re.search(r"https?://[^\s<>"']+", raw_text or "")
-    return m.group(0).strip() if m else ""
+    m = re.search(r"https?://\S+", raw_text or "")
+    if not m:
+        return ""
+    return m.group(0).strip().rstrip(".,;\"'<>")
 
 
 def _fetch_and_verify_bank_receipt_live(
@@ -689,13 +685,6 @@ def _fetch_and_verify_bank_receipt_live(
     tx_id: str,
     expected_amount: float,
 ) -> Tuple[str, str]:
-    """
-    Fetches the official CBE or Telebirr receipt page when a URL or FT/Ref is present.
-    Returns:
-      ("VERIFIED", extracted_tx_id) -> 100% matched bank, date=today, amount, and recipient
-      ("REJECTED", reason)          -> Definite fraud, wrong bank, old date, wrong amount, or wrong account
-      ("PENDING", reason)           -> Bank portal unreachable/slow or QR unreadable -> route to Admin Pending
-    """
     acct_info = PAYMENT_ACCOUNTS[bank]
     expected_acct = acct_info["account_number"]
     expected_owner_tokens = [t.lower() for t in acct_info["account_name"].split() if len(t) >= 3]
@@ -706,7 +695,6 @@ def _fetch_and_verify_bank_receipt_live(
 
     target_url = receipt_url
     if not target_url and bank == "CBE" and tx_id.startswith("FT"):
-        # CBE official public receipt endpoint
         target_url = f"https://apps.cbe.com.et:100/?id={urllib.parse.quote(tx_id)}"
     elif not target_url and bank == "Telebirr" and tx_id:
         target_url = f"https://transactioninfo.ethiotelecom.et/receipt/{urllib.parse.quote(tx_id)}"
@@ -741,19 +729,16 @@ def _fetch_and_verify_bank_receipt_live(
     if len(clean_page) < 40 or "not found" in page_low or "invalid" in page_low or "no record" in page_low:
         return "REJECTED", "በባንኩ ሲስተም ላይ ይህ የክፍያ ደረሰኝ አልተገኘም (Invalid Receipt)።"
 
-    # 1. Verify Recipient Account / Name
     acct_ok = (expected_acct in clean_page) or (
         expected_acct[-4:] in clean_page and any(tok in page_low for tok in expected_owner_tokens)
     )
     if not acct_ok:
         return "REJECTED", f"ገንዘቡ የተላከው ወደ {acct_info['account_name']} ({expected_acct}) አይደለም።"
 
-    # 2. Verify Date is TODAY
     date_ok = any(d in page_low for d in (today_iso, today_slash, today_alt, today_mon))
     if not date_ok:
         return "REJECTED", f"የደረሰኙ ቀን የዛሬ ({today_iso}) አይደለም። የቆየ ደረሰኝ አይሰራም።"
 
-    # 3. Verify Exact Amount
     amt_candidates = [
         f"{expected_amount:.2f}",
         f"{expected_amount:,.2f}",
@@ -765,7 +750,6 @@ def _fetch_and_verify_bank_receipt_live(
     if not amt_ok:
         return "REJECTED", f"በደረሰኙ ላይ ያለው የብር መጠን ከ{expected_amount:.2f} ETB ጋር አይመሳሰልም።"
 
-    # Extract canonical FT/Transaction ID from page if not already found
     page_tx = _extract_transaction_id(clean_page, bank) or tx_id
     if not page_tx:
         return "PENDING", "የTransaction ID ቁጥር ሙሉ በሙሉ ስላልተነበበ ወደ አድሚን ማጣሪያ ተልኳል።"
@@ -781,15 +765,6 @@ def verify_deposit_strict(
     screenshot_name: str,
     amount: float,
 ) -> Tuple[str, str, dict]:
-    """
-    Zero-trust deposit verification.
-    Never credits balance unless ALL checks pass:
-      1. Rate limit check
-      2. Bank provider match (CBE vs Telebirr)
-      3. Duplicate check against persistent SQLite DB (FT/Ref ID + SHA256 + Perceptual Image Hash)
-      4. Live verification of Receipt Link / QR Code (Date == Today, Amount == Exact, Recipient == Owner)
-    Otherwise returns ("PENDING", reason, meta) or ("REJECTED", reason, meta).
-    """
     now = time.time()
     attempts = [t for t in USER_DEPOSIT_ATTEMPTS.get(user_id, []) if (now - t) < 300]
     if len(attempts) >= 5:
@@ -810,7 +785,6 @@ def verify_deposit_strict(
     if not raw_text and not has_image:
         return "REJECTED", "የክፍያ ስክሪንሾት ወይም የባንክ ደረሰኝ ሊንክ (SMS) መላክ ግዴታ ነው።", {}
 
-    # 1. Provider Mismatch Check on Text
     if bank == "CBE":
         if any(k in raw_lower for k in ("telebirr", "ethiotelecom", "0944123180")):
             return "REJECTED", "የንግድ ባንክ (CBE) መርጠው የቴሌብር ደረሰኝ መላክ አይቻልም።", {}
@@ -825,7 +799,6 @@ def verify_deposit_strict(
     phash_hex = ""
     decoded_qr = ""
 
-    # 2. Image Forensics, Perceptual Duplicate Check & QR Extraction
     if has_image:
         img_ok, img_reason = _inspect_screenshot_authenticity(raw_img_bytes)
         if not img_ok:
@@ -850,12 +823,10 @@ def verify_deposit_strict(
     receipt_url = _extract_receipt_url(combined_text)
     tx_id = _extract_transaction_id(combined_text, bank)
 
-    # 3. Check Duplicate Transaction / FT Number in Persistent Database
     if tx_id:
         if _db_is_receipt_used(tx_id) or tx_id in VERIFIED_RECEIPTS:
             return "REJECTED", f"ይህ የክፍያ ቁጥር ({tx_id}) ቀደም ሲል ጥቅም ላይ ውሏል (Duplicate — ድጋሚ መጠቀም አይቻልም)።", {}
 
-    # 4. Live Bank Server Verification via QR URL / Receipt Link / FT Number
     meta = {
         "tx_id": tx_id,
         "qr_data": decoded_qr,
@@ -874,14 +845,11 @@ def verify_deposit_strict(
                 return "REJECTED", f"ይህ የክፍያ ቁጥር ({final_tx}) ቀደም ሲል ተመዝግቧል (Duplicate)።", meta
             meta["tx_id"] = final_tx
             return "VERIFIED", final_tx, meta
-        # status == "PENDING" (bank portal slow/unreachable) -> DO NOT auto-credit!
         return "PENDING", info, meta
 
-    # 5. If user sent only text without an official receipt URL or FT ID -> Reject
     if not has_image and not receipt_url and not tx_id:
         return "REJECTED", "ባዶ ወይም ያልተሟላ ጽሁፍ ብቻ አይቀበልም፤ የባንክ ደረሰኝ ሊንክ (SMS) ወይም ግልጽ ስክሪንሾት ይላኩ።", meta
 
-    # 6. Screenshot had no readable QR code (e.g. cropped/blurry QR) -> NEVER auto-credit; hold as PENDING for Admin!
     return "PENDING", "ስክሪንሾቱ ላይ ያለው QR ኮድ በራስ-ሰር ስላልተነበበ ወደ አድሚን ማጣሪያ (Pending) ተልኳል።", meta
 
 
@@ -1525,15 +1493,10 @@ def _send_deposit_bank_details(chat_id, flow: dict, bank: str):
     tg_api_call("sendMessage", {
         "chat_id": chat_id,
         "text": (
-            f"{icon} *{acct['bank']}*
-"
-            f"Transfer to:
-"
-            f"👆 `{acct['account_number']}` (tap to copy)
-"
-            f"👤 Account Name: *{acct['account_name']}*
-
-"
+            f"{icon} *{acct['bank']}*\n"
+            f"Transfer to:\n"
+            f"👆 `{acct['account_number']}` (tap to copy)\n"
+            f"👤 Account Name: *{acct['account_name']}*\n\n"
             f"After sending, select or enter the *exact* amount you transferred (min {int(MIN_DEPOSIT_ETB)} ETB):"
         ),
         "parse_mode": "Markdown",
@@ -1548,11 +1511,8 @@ def _send_deposit_amount_confirmed(chat_id, flow: dict, amt: float):
     tg_api_call("sendMessage", {
         "chat_id": chat_id,
         "text": (
-            f"✅ *{amt:.2f} ETB — {bank}*
-
-"
-            f"👉 Send the *official receipt link* (full SMS) or a clear *receipt Screenshot with QR Code* below:
-"
+            f"✅ *{amt:.2f} ETB — {bank}*\n\n"
+            f"👉 Send the *official receipt link* (full SMS) or a clear *receipt Screenshot with QR Code* below:\n"
             f"_(Security Policy: Duplicate receipts, wrong bank receipts, old dates, or unverified proofs are automatically blocked or held for Admin review.)_"
         ),
         "parse_mode": "Markdown",
@@ -1599,14 +1559,10 @@ def _dispatch_withdraw_to_admin_and_user(chat_id, tg_uid: str, user: dict, flow:
     tg_api_call("sendMessage", {
         "chat_id": chat_id,
         "text": (
-            f"⏳ *Pending*
-"
-            f"• Method: *{method}*
-"
-            f"• Amount: *{amt:.2f} ETB*
-"
-            f"• Account: `{raw_acct}`
-"
+            f"⏳ *Pending*\n"
+            f"• Method: *{method}*\n"
+            f"• Amount: *{amt:.2f} ETB*\n"
+            f"• Account: `{raw_acct}`\n"
             f"• User ID: `{tg_uid}`"
         ),
         "parse_mode": "Markdown",
@@ -1614,12 +1570,9 @@ def _dispatch_withdraw_to_admin_and_user(chat_id, tg_uid: str, user: dict, flow:
     })
 
     admin_payload_text = (
-        f"💸 Withdraw ({method})
-"
-        f"• Amount: {amt:.2f} ETB
-"
-        f"• Account & Name: {raw_acct}
-"
+        f"💸 Withdraw ({method})\n"
+        f"• Amount: {amt:.2f} ETB\n"
+        f"• Account & Name: {raw_acct}\n"
         f"• User: {user['name'] or tg_uid} (ID: {tg_uid})"
     )
     admin_markup = {
@@ -1643,9 +1596,7 @@ def _send_withdraw_bank_selected(chat_id, user: dict, flow: dict, method: str):
     )
     tg_api_call("sendMessage", {
         "chat_id": chat_id,
-        "text": f"✅ የተመረጠው አማራጭ: *{method}*
-
-{acct_prompt}",
+        "text": f"✅ የተመረጠው አማራጭ: *{method}*\n\n{acct_prompt}",
         "parse_mode": "Markdown",
         "reply_markup": build_cancel_inline(),
     })
@@ -1667,23 +1618,16 @@ def _send_invite_card(chat_id, tg_uid: str, user: dict):
     earned_etb = total_invited * REFERRAL_BONUS_ETB
 
     share_text = urllib.parse.quote(
-        f"🎮 ወደ Ethio-Bingo ይግቡ! በዚህ ሊንክ ተመዝግበው ይጫወቱ እና ቦነስ ያግኙ 👇
-{link}"
+        f"🎮 ወደ Ethio-Bingo ይግቡ! በዚህ ሊንክ ተመዝግበው ይጫወቱ እና ቦነስ ያግኙ 👇\n{link}"
     )
     share_url = f"https://t.me/share/url?url={urllib.parse.quote(link)}&text={share_text}"
 
     guide_msg = (
-        f"👥 Invite Friend (ጓደኛ ይጋብዙ)
-"
-        f"━━━━━━━━━━━━━━━━━━━━
-"
-        f"🎁 ጓደኛዎ በሊንክዎ ገብቶ ሲመዘገብ +{int(REFERRAL_BONUS_ETB)} ETB ቦነስ ያገኛሉ!
-"
-        f"👥 የተጋበዙ: {total_invited} | 💰 የተገኘ ቦነስ: {earned_etb:.2f} ETB
-
-"
-        f"🔗 የእርስዎ ኢንቫይት ሊንክ:
-{link}"
+        f"👥 Invite Friend (ጓደኛ ይጋብዙ)\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"🎁 ጓደኛዎ በሊንክዎ ገብቶ ሲመዘገብ +{int(REFERRAL_BONUS_ETB)} ETB ቦነስ ያገኛሉ!\n"
+        f"👥 የተጋበዙ: {total_invited} | 💰 የተገኘ ቦነስ: {earned_etb:.2f} ETB\n\n"
+        f"🔗 የእርስዎ ኢንቫይት ሊንክ:\n{link}"
     )
     res = tg_api_call("sendMessage", {
         "chat_id": chat_id,
@@ -1706,27 +1650,16 @@ def _send_supporter_team_and_rule(chat_id):
     supporter_handle = raw_admin if raw_admin.startswith("@") else f"@{raw_admin}"
     clean_handle = supporter_handle.lstrip("@")
     supporter_msg = (
-        f"🛡️ Supporter Team & Rule
-"
-        f"━━━━━━━━━━━━━━━━━━━━
-"
-        f"👤 Supporter Team Account: {supporter_handle}
-"
-        f"📩 የድጋፍ ቡድን (Supporter Team) ለማነጋገር {supporter_handle} ይጠቀሙ።
-
-"
-        f"📜 የጨዋታ ህጎች (Rules):
-"
-        f"1️⃣ መመዝገብ: በ /start ገብተው ስልክ ቁጥር ያረጋግጡ (አንድ ጊዜ +{int(WELCOME_BONUS_ETB)} ETB ቦነስ)።
-"
-        f"2️⃣ ዲፖዚት: ዝቅተኛ {int(MIN_DEPOSIT_ETB)} ETB በቴሌብር ወይም በንግድ ባንክ (CBE) ያስገቡ (አንድ ደረሰኝ/ስክሪንሾት አንድ ጊዜ ብቻ ይሰራል)።
-"
-        f"3️⃣ ካርቴላ: በመረጡት መደብ (10, 20, 30, 50, ወይም 100 ETB) ከ1–200 እስከ 2 ካርቴላ መምረጥ ይችላሉ።
-"
-        f"4️⃣ ማሸነፊያ ቅርጾች (6 አይነት): አግድም መስመር፣ ቋሚ መስመር፣ ሰያፍ (ሁለቱም)፣ አራቱ ማዕዘኖች፣ መሃል መስቀል (+)።
-"
-        f"5️⃣ ሽልማት: ከ10 በላይ ካርቴላ 80% ለአሸናፊ / 20% አገልግሎት ክፍያ፤ ከ10 እና በታች ከሆነ አነስተኛ የካርቴላ ክፍያ ተቀንሶ ቀሪው ለአሸናፊ ይሰጣል።
-"
+        f"🛡️ Supporter Team & Rule\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"👤 Supporter Team Account: {supporter_handle}\n"
+        f"📩 የድጋፍ ቡድን (Supporter Team) ለማነጋገር {supporter_handle} ይጠቀሙ።\n\n"
+        f"📜 የጨዋታ ህጎች (Rules):\n"
+        f"1️⃣ መመዝገብ: በ /start ገብተው ስልክ ቁጥር ያረጋግጡ (አንድ ጊዜ +{int(WELCOME_BONUS_ETB)} ETB ቦነስ)።\n"
+        f"2️⃣ ዲፖዚት: ዝቅተኛ {int(MIN_DEPOSIT_ETB)} ETB በቴሌብር ወይም በንግድ ባንክ (CBE) ያስገቡ (አንድ ደረሰኝ/ስክሪንሾት አንድ ጊዜ ብቻ ይሰራል)።\n"
+        f"3️⃣ ካርቴላ: በመረጡት መደብ (10, 20, 30, 50, ወይም 100 ETB) ከ1–200 እስከ 2 ካርቴላ መምረጥ ይችላሉ።\n"
+        f"4️⃣ ማሸነፊያ ቅርጾች (6 አይነት): አግድም መስመር፣ ቋሚ መስመር፣ ሰያፍ (ሁለቱም)፣ አራቱ ማዕዘኖች፣ መሃል መስቀል (+)።\n"
+        f"5️⃣ ሽልማት: ከ10 በላይ ካርቴላ 80% ለአሸናፊ / 20% አገልግሎት ክፍያ፤ ከ10 እና በታች ከሆነ አነስተኛ የካርቴላ ክፍያ ተቀንሶ ቀሪው ለአሸናፊ ይሰጣል።\n"
         f"6️⃣ ዊዝድሮ: ከ{int(MIN_WITHDRAW_ETB)} ETB ጀምሮ።"
     )
     res = tg_api_call("sendMessage", {
@@ -1814,7 +1747,7 @@ def handle_telegram_update(update: dict):
                 tg_api_call("sendMessage", {"chat_id": chat_id, "text": "⚠️ Deposit request not found."})
                 return
             if target_dep["status"] != "pending":
-                tg_api_call("sendMessage", {"chat_id": chat_id, "text": f"ℹ️ Deposit `{dep_id}` already {target_dep['status'].upper()}."}, )
+                tg_api_call("sendMessage", {"chat_id": chat_id, "text": f"ℹ️ Deposit `{dep_id}` already {target_dep['status'].upper()}."})
                 return
 
             proof_key = target_dep.get("tx_id") or f"ADM_{dep_id.upper()}"
@@ -1856,12 +1789,9 @@ def handle_telegram_update(update: dict):
             tg_api_call("sendMessage", {
                 "chat_id": int(cust_uid) if cust_uid.isdigit() else cust_uid,
                 "text": (
-                    f"✅ *ዲፖዚት ተረጋግጧል (Approved)*
-"
-                    f"• ዘዴ: *{target_dep['bank']}*
-"
-                    f"• መጠን: *+{target_dep['amount']:.2f} ETB*
-"
+                    f"✅ *ዲፖዚት ተረጋግጧል (Approved)*\n"
+                    f"• ዘዴ: *{target_dep['bank']}*\n"
+                    f"• መጠን: *+{target_dep['amount']:.2f} ETB*\n"
                     f"• አዲስ ባላንስ: *{cust_u['wallet_balance']:.2f} ETB*"
                 ),
                 "parse_mode": "Markdown",
@@ -1882,8 +1812,7 @@ def handle_telegram_update(update: dict):
             tg_api_call("sendMessage", {
                 "chat_id": int(cust_uid) if cust_uid.isdigit() else cust_uid,
                 "text": (
-                    f"❌ *ዲፖዚት ተቀባይነት አላገኘም (Rejected)*
-"
+                    f"❌ *ዲፖዚት ተቀባይነት አላገኘም (Rejected)*\n"
                     f"የላኩት የ{target_dep['bank']} ({target_dep['amount']:.2f} ETB) የክፍያ ማስረጃ ትክክለኛ ስላልሆነ ወይም ቀድሞ ስለተጠቀመበት ውድቅ ተደርጓል።"
                 ),
                 "parse_mode": "Markdown",
@@ -1950,14 +1879,10 @@ def handle_telegram_update(update: dict):
                 "chat_id": chat_id,
                 "message_id": cb_msg.get("message_id"),
                 "text": (
-                    f"✅ *COMPLETED & APPROVED*
-"
-                    f"• Amount: `{target_req['amount']:.2f} ETB`
-"
-                    f"• Method: `{target_req['method']}`
-"
-                    f"• Account: `{target_req['account_number']}`
-"
+                    f"✅ *COMPLETED & APPROVED*\n"
+                    f"• Amount: `{target_req['amount']:.2f} ETB`\n"
+                    f"• Method: `{target_req['method']}`\n"
+                    f"• Account: `{target_req['account_number']}`\n"
                     f"• Player: {target_req['user_name']}"
                 ),
                 "parse_mode": "Markdown",
@@ -1966,14 +1891,10 @@ def handle_telegram_update(update: dict):
             tg_api_call("sendMessage", {
                 "chat_id": int(cust_uid) if cust_uid.isdigit() else cust_uid,
                 "text": (
-                    f"✅ *Complete*
-"
-                    f"• Method: *{target_req['method']}*
-"
-                    f"• Amount: *{target_req['amount']:.2f} ETB*
-"
-                    f"• Account: `{target_req['account_number']}`
-"
+                    f"✅ *Complete*\n"
+                    f"• Method: *{target_req['method']}*\n"
+                    f"• Amount: *{target_req['amount']:.2f} ETB*\n"
+                    f"• Account: `{target_req['account_number']}`\n"
                     f"• User ID: `{cust_uid}`"
                 ),
                 "parse_mode": "Markdown",
@@ -2002,10 +1923,8 @@ def handle_telegram_update(update: dict):
             tg_api_call("sendMessage", {
                 "chat_id": int(cust_uid) if cust_uid.isdigit() else cust_uid,
                 "text": (
-                    f"❌ *Withdrawal Rejected*
-"
-                    f"• Amount: *{target_req['amount']:.2f} ETB* ({target_req['method']})
-"
+                    f"❌ *Withdrawal Rejected*\n"
+                    f"• Amount: *{target_req['amount']:.2f} ETB* ({target_req['method']})\n"
                     f"ገንዘብዎ ({target_req['amount']:.2f} ETB) ወደ ባላንስዎ ተመልሷል።"
                 ),
                 "parse_mode": "Markdown",
@@ -2049,8 +1968,7 @@ def handle_telegram_update(update: dict):
             user["welcome_bonus_claimed"] = True
             user["wallet_balance"] = round(user["wallet_balance"] + WELCOME_BONUS_ETB, 2)
             record_history(tg_uid, "Welcome Bonus (+10 ETB)", WELCOME_BONUS_ETB, "One-time welcome bonus on registration")
-            bonus_msg = f"
-🎁 +{WELCOME_BONUS_ETB:.0f} ETB Welcome Bonus!"
+            bonus_msg = f"\n🎁 +{WELCOME_BONUS_ETB:.0f} ETB Welcome Bonus!"
 
         inviter_id = user.get("invited_by")
         if inviter_id and inviter_id != tg_uid and not user.get("referral_bonus_given"):
@@ -2066,8 +1984,7 @@ def handle_telegram_update(update: dict):
 
         tg_api_call("sendMessage", {
             "chat_id": chat_id,
-            "text": f"እንኳን ደህና መጡ {c_name}! ተመዝግበዋል!{bonus_msg}
-ከታች ባሉት አዝራሮች ይጠቀሙ፦",
+            "text": f"እንኳን ደህና መጡ {c_name}! ተመዝግበዋል!{bonus_msg}\nከታች ባሉት አዝራሮች ይጠቀሙ፦",
             "reply_markup": build_tg_reply_keyboard(lang, user_app_url),
         })
         return
@@ -2087,15 +2004,10 @@ def handle_telegram_update(update: dict):
             tg_api_call("sendMessage", {
                 "chat_id": chat_id,
                 "text": (
-                    "🎉 እንኳን ደህና መጡ ወደ Ethio-Bingo! (Welcome!)
-"
-                    "━━━━━━━━━━━━━━━━━━━━
-"
-                    f"✨ በፍጥነት ይጫወቱ፣ ያሸንፉ እና ሽልማት ያግኙ!
-"
-                    f"🎁 ሲመዘገቡ አንድ ጊዜ +{int(WELCOME_BONUS_ETB)} ETB ቦነስ ያገኛሉ።
-
-"
+                    "🎉 እንኳን ደህና መጡ ወደ Ethio-Bingo! (Welcome!)\n"
+                    "━━━━━━━━━━━━━━━━━━━━\n"
+                    f"✨ በፍጥነት ይጫወቱ፣ ያሸንፉ እና ሽልማት ያግኙ!\n"
+                    f"🎁 ሲመዘገቡ አንድ ጊዜ +{int(WELCOME_BONUS_ETB)} ETB ቦነስ ያገኛሉ።\n\n"
                     "ለመመዝገብ ከታች ያለውን 📱 Share Contact አዝራር ይንኩ፦"
                 ),
                 "reply_markup": build_tg_contact_keyboard(),
@@ -2104,11 +2016,8 @@ def handle_telegram_update(update: dict):
             tg_api_call("sendMessage", {
                 "chat_id": chat_id,
                 "text": (
-                    f"🎉 እንኳን ደህና መጡ {user['name']}! (Welcome!)
-"
-                    f"💰 ባላንስ: {user['wallet_balance']:.2f} ETB
-
-"
+                    f"🎉 እንኳን ደህና መጡ {user['name']}! (Welcome!)\n"
+                    f"💰 ባላንስ: {user['wallet_balance']:.2f} ETB\n\n"
                     "ከታች ባሉት አዝራሮች ይቀጥሉ፦"
                 ),
                 "reply_markup": build_tg_reply_keyboard(lang, user_app_url),
@@ -2149,8 +2058,7 @@ def handle_telegram_update(update: dict):
         flow["data"] = {}
         tg_api_call("sendMessage", {
             "chat_id": chat_id,
-            "text": "💳 *Deposit Funds*
-Select a payment method:",
+            "text": "💳 *Deposit Funds*\nSelect a payment method:",
             "parse_mode": "Markdown",
             "reply_markup": build_deposit_method_inline(),
         })
@@ -2160,8 +2068,7 @@ Select a payment method:",
         flow["data"] = {}
         tg_api_call("sendMessage", {
             "chat_id": chat_id,
-            "text": "💸 *Withdraw Funds*
-Choose your payout method:",
+            "text": "💸 *Withdraw Funds*\nChoose your payout method:",
             "parse_mode": "Markdown",
             "reply_markup": build_withdraw_method_inline(),
         })
@@ -2171,8 +2078,7 @@ Choose your payout method:",
         flow["data"] = {}
         tg_api_call("sendMessage", {
             "chat_id": chat_id,
-            "text": "🔁 *P2P Transfer*
-Enter recipient phone number or @username:",
+            "text": "🔁 *P2P Transfer*\nEnter recipient phone number or @username:",
             "parse_mode": "Markdown",
             "reply_markup": build_cancel_inline(),
         })
@@ -2182,8 +2088,7 @@ Enter recipient phone number or @username:",
         flow["data"] = {}
         hist = user.get("history") or []
         if not hist:
-            htxt = "📜 *Recent 10 Transactions*
-No transactions yet."
+            htxt = "📜 *Recent 10 Transactions*\nNo transactions yet."
         else:
             lines = []
             for h in reversed(hist[-10:]):
@@ -2191,9 +2096,7 @@ No transactions yet."
                 status_icon = "❌" if "reject" in (h.get("note") or "").lower() else "✅"
                 dt_short = (h.get("time") or "")[:10]
                 lines.append(f"• {h['title'].upper()} — {sign}{h['amount_delta']:.2f} ETB {status_icon} ({dt_short})")
-            htxt = "📜 *Recent 10 Transactions*
-" + "
-".join(lines)
+            htxt = "📜 *Recent 10 Transactions*\n" + "\n".join(lines)
         tg_api_call("sendMessage", {
             "chat_id": chat_id,
             "text": htxt,
@@ -2211,8 +2114,7 @@ No transactions yet."
         flow["data"] = {}
         tg_api_call("sendMessage", {
             "chat_id": chat_id,
-            "text": "🌐 *Choose Language / ቋንቋ ይምረጡ*
-Please select your preferred language below:",
+            "text": "🌐 *Choose Language / ቋንቋ ይምረጡ*\nPlease select your preferred language below:",
             "parse_mode": "Markdown",
             "reply_markup": build_language_inline(lang),
         })
@@ -2321,8 +2223,7 @@ Please select your preferred language below:",
         tg_api_call("sendMessage", {
             "chat_id": chat_id,
             "text": (
-                f"🔍 የክፍያ ማስረጃ በጥብቅ እየተጣራ ነው ({bank} — {amt:.2f} ETB)...
-"
+                f"🔍 የክፍያ ማስረጃ በጥብቅ እየተጣራ ነው ({bank} — {amt:.2f} ETB)...\n"
                 f"• የባንክ ደረሰኝ / QR ኮድ / ቀን / መጠን / Duplicate እየተረጋገጠ ነው።"
             ),
             "reply_markup": build_tg_reply_keyboard(lang, user_app_url),
@@ -2365,26 +2266,19 @@ Please select your preferred language below:",
             tg_api_call("sendMessage", {
                 "chat_id": chat_id,
                 "text": (
-                    f"⏳ *Pending Verification*
-"
-                    f"• ዘዴ: *{bank}* | መጠን: *{amt:.2f} ETB*
-"
-                    f"• ሁኔታ: {info}
-"
+                    f"⏳ *Pending Verification*\n"
+                    f"• ዘዴ: *{bank}* | መጠን: *{amt:.2f} ETB*\n"
+                    f"• ሁኔታ: {info}\n"
                     f"አድሚን እንዳረጋገጠ ባላንስዎ ላይ ይጨመራል።"
                 ),
                 "parse_mode": "Markdown",
                 "reply_markup": build_tg_reply_keyboard(lang, user_app_url),
             })
             adm_caption = (
-                f"💳 Deposit Pending Review ({bank})
-"
-                f"• Amount: {amt:.2f} ETB
-"
-                f"• Player: {user['name'] or tg_uid} (ID: {tg_uid})
-"
-                f"• TX/QR: {meta.get('tx_id') or meta.get('qr_data') or 'N/A'}
-"
+                f"💳 Deposit Pending Review ({bank})\n"
+                f"• Amount: {amt:.2f} ETB\n"
+                f"• Player: {user['name'] or tg_uid} (ID: {tg_uid})\n"
+                f"• TX/QR: {meta.get('tx_id') or meta.get('qr_data') or 'N/A'}\n"
                 f"• Text: {receipt_text or 'Screenshot Only'}"
             )
             adm_buttons = {
@@ -2396,7 +2290,6 @@ Please select your preferred language below:",
             _notify_admins_message(adm_caption, adm_buttons, photo_file_id=tg_photo_fid)
             return
 
-        # status == "VERIFIED" -> All checks (Bank, Date==Today, Amount, Recipient, Non-Duplicate) passed!
         proof_key = info
         VERIFIED_RECEIPTS[proof_key] = {
             "user_id": tg_uid,
@@ -2423,16 +2316,11 @@ Please select your preferred language below:",
         tg_api_call("sendMessage", {
             "chat_id": chat_id,
             "text": (
-                f"✅ *ዲፖዚት ተረጋግጧል*
-"
-                f"• የባንክ ደረሰኝ / QR / ቀን / መጠን ተረጋግጧል ✅
-"
-                f"• Ref: `{proof_key}`
-"
-                f"• ዘዴ: *{bank}*
-"
-                f"• መጠን: *+{amt:.2f} ETB*
-"
+                f"✅ *ዲፖዚት ተረጋግጧል*\n"
+                f"• የባንክ ደረሰኝ / QR / ቀን / መጠን ተረጋግጧል ✅\n"
+                f"• Ref: `{proof_key}`\n"
+                f"• ዘዴ: *{bank}*\n"
+                f"• መጠን: *+{amt:.2f} ETB*\n"
                 f"• አዲስ ባላንስ: *{user['wallet_balance']:.2f} ETB*"
             ),
             "parse_mode": "Markdown",
@@ -2469,11 +2357,8 @@ Please select your preferred language below:",
         tg_api_call("sendMessage", {
             "chat_id": chat_id,
             "text": (
-                f"✅ አካውንት ተመዝግቧል: `{raw_acct}`
-"
-                f"💰 ያለዎት ባላንስ: *{user['wallet_balance']:.2f} ETB*
-
-"
+                f"✅ አካውንት ተመዝግቧል: `{raw_acct}`\n"
+                f"💰 ያለዎት ባላንስ: *{user['wallet_balance']:.2f} ETB*\n\n"
                 f"ማውጣት የሚፈልጉትን ባላንስ (መጠን) ይምረጡ ወይም ይጻፉ (ዝቅተኛ {int(MIN_WITHDRAW_ETB)} ETB):"
             ),
             "parse_mode": "Markdown",
@@ -2512,9 +2397,7 @@ Please select your preferred language below:",
         flow["step"] = "transfer_enter_amount"
         tg_api_call("sendMessage", {
             "chat_id": chat_id,
-            "text": f"Recipient: `{target_raw}`
-💰 Available: *{user['wallet_balance']:.2f} ETB*
-Enter amount to transfer:",
+            "text": f"Recipient: `{target_raw}`\n💰 Available: *{user['wallet_balance']:.2f} ETB*\nEnter amount to transfer:",
             "parse_mode": "Markdown",
             "reply_markup": build_cancel_inline(),
         })
@@ -2559,8 +2442,7 @@ Enter amount to transfer:",
         record_history(receiver["user_id"], f"TRANSFER ← {user['name'] or tg_uid}", amt)
         tg_api_call("sendMessage", {
             "chat_id": chat_id,
-            "text": f"✅ Transferred *{amt:.2f} ETB* to `{target_raw}`.
-💰 New Balance: *{user['wallet_balance']:.2f} ETB*",
+            "text": f"✅ Transferred *{amt:.2f} ETB* to `{target_raw}`.\n💰 New Balance: *{user['wallet_balance']:.2f} ETB*",
             "parse_mode": "Markdown",
             "reply_markup": build_tg_reply_keyboard(lang, user_app_url),
         })
