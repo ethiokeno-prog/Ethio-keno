@@ -36,7 +36,6 @@ DB_PATH = os.environ.get("SECURITY_DB_PATH", "ethio_bingo_security.db")
 
 # ==========================================
 # PERSISTENT SQLITE SECURITY LEDGER
-# (Survives server restarts so used FT IDs & screenshots NEVER repeat)
 # ==========================================
 DB_LOCK = threading.Lock()
 
@@ -65,12 +64,32 @@ def _init_security_db():
                     created_at REAL
                 )
             """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS deposit_counter (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    last_num INTEGER NOT NULL DEFAULT 0
+                )
+            """)
+            conn.execute("INSERT OR IGNORE INTO deposit_counter (id, last_num) VALUES (1, 0)")
             conn.commit()
         finally:
             conn.close()
 
 
 _init_security_db()
+
+
+def next_deposit_number() -> int:
+    with DB_LOCK:
+        conn = sqlite3.connect(DB_PATH)
+        try:
+            row = conn.execute("SELECT last_num FROM deposit_counter WHERE id = 1").fetchone()
+            nxt = (int(row[0]) if row else 0) + 1
+            conn.execute("UPDATE deposit_counter SET last_num = ? WHERE id = 1", (nxt,))
+            conn.commit()
+            return nxt
+        finally:
+            conn.close()
 
 
 def _db_is_receipt_used(proof_key: str) -> bool:
@@ -180,9 +199,6 @@ def _get_admin_targets() -> list:
     return targets
 
 
-GLOBAL_ANCHOR_TIME = time.time()
-
-
 STAKE_SELECT_DURATIONS: Dict[float, int] = {
     10.0: 45,
     20.0: 50,
@@ -194,10 +210,6 @@ STAKE_SELECT_DURATIONS: Dict[float, int] = {
 
 def get_select_duration_for_stake(bet_amount: float) -> int:
     return STAKE_SELECT_DURATIONS.get(float(bet_amount), SELECT_DURATION_SEC)
-
-
-def get_cycle_length(bet_amount: float = 10.0) -> float:
-    return float(get_select_duration_for_stake(bet_amount)) + (75.0 * DRAW_INTERVAL_SEC) + FINISHED_HOLD_SEC
 
 
 # ==========================================
@@ -290,7 +302,6 @@ USERS: Dict[str, dict] = {
     },
 }
 
-SUPPORT_MESSAGES: List[dict] = []
 VERIFIED_RECEIPTS: Dict[str, dict] = {}
 USED_IMAGE_HASHES: Dict[str, dict] = {}
 PENDING_DEPOSITS: List[dict] = []
@@ -390,20 +401,6 @@ def find_user_by_phone_or_username(target: str) -> Optional[dict]:
         if uphone and (uphone == norm or uphone == local_09 or u_local == norm or u_local == local_09):
             return u
     return None
-
-
-def flat_fee_per_cartela(bet: float) -> float:
-    b = int(round(bet))
-    if b <= 10:
-        return 2.0
-    elif b <= 20:
-        return 2.0
-    elif b <= 30:
-        return 3.0
-    elif b <= 50:
-        return 4.0
-    else:
-        return 6.0
 
 
 def calculate_room_prize(room: dict) -> Tuple[float, float, int]:
@@ -560,6 +557,14 @@ def sync_all_rooms_to_clock() -> int:
 # ==========================================
 # STRICT ANTI-FRAUD DEPOSIT VERIFICATION ENGINE
 # ==========================================
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
+WEBAPP_URL = (
+    os.environ.get("WEBAPP_URL", "").strip()
+    or os.environ.get("RENDER_EXTERNAL_URL", "").strip()
+    or "https://ethio-keno-exlm.onrender.com"
+).rstrip("/")
+
+
 def _download_telegram_file_bytes(file_id: str, timeout_sec: float = 6.0) -> bytes:
     if not BOT_TOKEN or not file_id:
         return b""
@@ -875,9 +880,7 @@ HTML_TEMPLATE = """
       --muted: #475569;
       --green: #0f766e;
       --green-dark: #115e59;
-      --gold: #d97706;
       --blue: #2481cc;
-      --red: #dc2626;
     }
     * { box-sizing: border-box; font-family: "Noto Sans Ethiopic", system-ui, -apple-system, sans-serif; }
     body { margin: 0; background: var(--bg); color: var(--ink); min-height: 100vh; }
@@ -931,7 +934,6 @@ HTML_TEMPLATE = """
     .winners-cards-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; margin-top: 6px; }
     .winner-item-hdr { display: flex; justify-content: space-between; align-items: flex-start; font-size: 10.5px; font-weight: 900; color: var(--ink); margin-bottom: 6px; text-align: left; gap: 4px; }
     .winner-item-won { color: #15803d; text-align: right; }
-    .split-win-note { margin-top: 8px; font-size: 11px; font-weight: 800; color: #64748b; }
     .back-lobby-bar { display: flex; justify-content: space-between; align-items: center; background: var(--white); border: 1px solid var(--border); border-radius: 10px; padding: 7px 10px; margin-bottom: 8px; }
     .modal-bg { position: fixed; inset: 0; background: rgba(15, 23, 42, 0.55); display: none; align-items: center; justify-content: center; padding: 16px; z-index: 70; }
     .modal-bg.open { display: flex; }
@@ -1027,11 +1029,11 @@ HTML_TEMPLATE = """
     let winnerHideTimer = null;
 
     const I18N = {
-      am: { players: "ተጫዋቾች", prize: "ሽልማት", bet: "መደብ", timer: "ሰዓት", cartela: "ካርቴላ (1–200)", boardTitle: "የካርቴላ ቦርድ", currentCall: "የአሁኑ ጥሪ", liveBingo: "🎮 Ethio-Bingo", wonGame: "ጨዋታውን አሸንፈዋል!", winNumLbl: "🏆 የማሸነፊያ ቁጥር (WINNING NUMBER!)", sharedWinners: "የጋራ አሸናፊዎች (Shared Winners / Split Win)" },
-      ti: { players: "ተጻወትቲ", prize: "ሽልማት", bet: "መደብ", timer: "ሰዓት", cartela: "ካርቴላ (1–200)", boardTitle: "ቦርድ ካርቴላ", currentCall: "ሕጂ ዝተጸውዐ", liveBingo: "🎮 Ethio-Bingo", wonGame: "ጸወታ ተዓዊቶም!", winNumLbl: "🏆 ናይ ምዕዋት ቁጽሪ (WINNING NUMBER!)", sharedWinners: "ናይ ሓባር ተዓወትቲ (Split Win)" },
-      en: { players: "Players", prize: "Prize", bet: "Stake", timer: "Timer", cartela: "Cartela (1–200)", boardTitle: "Cartela Board", currentCall: "CURRENT CALL", liveBingo: "🎮 Ethio-Bingo", wonGame: "has won the game!", winNumLbl: "🏆 WINNING NUMBER!", sharedWinners: "Shared Winners (Split Win)" },
-      om: { players: "Taphattoota", prize: "Badhaasa", bet: "Qooda", timer: "Yeroo", cartela: "Kaartelaa (1–200)", boardTitle: "Gabatee Kaartelaa", currentCall: "WAAMICHA AMMAA", liveBingo: "🎮 Ethio-Bingo", wonGame: "tapha mo'ataniiru!", winNumLbl: "🏆 LAKKOOFSAA MO'ICHAA (WINNING NUMBER!)", sharedWinners: "Injifattoota Waliinii (Split Win)" },
-      sid: { players: "Taphattoota", prize: "Badhaasa", bet: "Qooda", timer: "Yanna", cartela: "Kaartela (1–200)", boardTitle: "Kaartela Board", currentCall: "XA'MINO", liveBingo: "🎮 Ethio-Bingo", wonGame: "qooxeessite!", winNumLbl: "🏆 KIROO KIIRO!", sharedWinners: "Waliin Injifattoota (Split Win)" }
+      am: { players: "ተጫዋቾች", prize: "ሽልማት", bet: "መደብ", timer: "ሰዓት", cartela: "ካርቴላ (1–200)", boardTitle: "የካርቴላ ቦርድ", currentCall: "የአሁኑ ጥሪ", liveBingo: "🎮 Ethio-Bingo", wonGame: "ጨዋታውን አሸንፈዋል!", winNumLbl: "🏆 የማሸነፊያ ቁጥር (WINNING NUMBER!)" },
+      ti: { players: "ተጻወትቲ", prize: "ሽልማት", bet: "መደብ", timer: "ሰዓት", cartela: "ካርቴላ (1–200)", boardTitle: "ቦርድ ካርቴላ", currentCall: "ሕጂ ዝተጸውዐ", liveBingo: "🎮 Ethio-Bingo", wonGame: "ጸወታ ተዓዊቶም!", winNumLbl: "🏆 ናይ ምዕዋት ቁጽሪ (WINNING NUMBER!)" },
+      en: { players: "Players", prize: "Prize", bet: "Stake", timer: "Timer", cartela: "Cartela (1–200)", boardTitle: "Cartela Board", currentCall: "CURRENT CALL", liveBingo: "🎮 Ethio-Bingo", wonGame: "has won the game!", winNumLbl: "🏆 WINNING NUMBER!" },
+      om: { players: "Taphattoota", prize: "Badhaasa", bet: "Qooda", timer: "Yeroo", cartela: "Kaartelaa (1–200)", boardTitle: "Gabatee Kaartelaa", currentCall: "WAAMICHA AMMAA", liveBingo: "🎮 Ethio-Bingo", wonGame: "tapha mo'ataniiru!", winNumLbl: "🏆 LAKKOOFSAA MO'ICHAA (WINNING NUMBER!)" },
+      sid: { players: "Taphattoota", prize: "Badhaasa", bet: "Qooda", timer: "Yanna", cartela: "Kaartela (1–200)", boardTitle: "Kaartela Board", currentCall: "XA'MINO", liveBingo: "🎮 Ethio-Bingo", wonGame: "qooxeessite!", winNumLbl: "🏆 KIROO KIIRO!" }
     };
 
     function numberToAmharicSpoken(n) {
@@ -1062,6 +1064,7 @@ HTML_TEMPLATE = """
         if (activeVoiceAudio) { try { activeVoiceAudio.pause(); } catch (e) {} activeVoiceAudio = null; }
         const audio = new Audio(`/api/tts?text=${encodeURIComponent(phrase)}`);
         audio.volume = 1.0;
+        try { audio.playbackRate = 0.85; } catch (e) {}
         activeVoiceAudio = audio;
         const p = audio.play();
         if (p && typeof p.catch === "function") p.catch(() => {});
@@ -1079,6 +1082,8 @@ HTML_TEMPLATE = """
           window.speechSynthesis.cancel();
           const utter = new SpeechSynthesisUtterance(phrase);
           utter.lang = "en-US";
+          utter.pitch = 0.62;
+          utter.rate = 0.88;
           window.speechSynthesis.speak(utter);
           return;
         }
@@ -1278,14 +1283,6 @@ HTML_TEMPLATE = """
 # ==========================================
 # CONVERSATIONAL BOT FLOW & ADMIN APPROVALS
 # ==========================================
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
-WEBAPP_URL = (
-    os.environ.get("WEBAPP_URL", "").strip()
-    or os.environ.get("RENDER_EXTERNAL_URL", "").strip()
-    or "https://ethio-keno-exlm.onrender.com"
-).rstrip("/")
-
-
 def _clean_tg_handle(raw: str) -> str:
     s = (raw or "").strip()
     if "t.me/" in s:
@@ -1781,20 +1778,23 @@ def handle_telegram_update(update: dict):
             cust_u["wallet_balance"] = round(cust_u["wallet_balance"] + target_dep["amount"], 2)
             record_history(target_dep["user_id"], f"DEPOSIT — {target_dep['bank']}", target_dep["amount"], proof_key)
 
+            dep_num = target_dep.get("dep_num", 1)
+            ref_disp = target_dep.get("tx_id") or f"DEP-{dep_num}"
+
             tg_api_call("sendMessage", {
                 "chat_id": chat_id,
-                "text": f"✅ Deposit Approved: +{target_dep['amount']:.2f} ETB ({target_dep['bank']}) for {target_dep['user_name']}.",
+                "text": f"✅ Deposit #{dep_num} Approved: +{target_dep['amount']:.2f} ETB ({target_dep['bank']}) for {target_dep['user_name']}.",
             })
             cust_uid = str(target_dep["user_id"])
             tg_api_call("sendMessage", {
                 "chat_id": int(cust_uid) if cust_uid.isdigit() else cust_uid,
                 "text": (
-                    f"✅ *ዲፖዚት ተረጋግጧል (Approved)*\n"
-                    f"• ዘዴ: *{target_dep['bank']}*\n"
-                    f"• መጠን: *+{target_dep['amount']:.2f} ETB*\n"
-                    f"• አዲስ ባላንስ: *{cust_u['wallet_balance']:.2f} ETB*"
+                    f"✅ Deposit #{dep_num} Successful (Complete)\n"
+                    f"💰 Amount: +{target_dep['amount']:.2f} ETB\n"
+                    f"🏦 Method: {target_dep['bank']}\n"
+                    f"🧾 Ref: {ref_disp}\n"
+                    f"💵 New Balance: {cust_u['wallet_balance']:.2f} ETB"
                 ),
-                "parse_mode": "Markdown",
             })
             return
 
@@ -1807,15 +1807,20 @@ def handle_telegram_update(update: dict):
             if not target_dep or target_dep["status"] != "pending":
                 return
             target_dep["status"] = "rejected"
-            tg_api_call("sendMessage", {"chat_id": chat_id, "text": f"❌ Deposit Rejected (`{dep_id}`) for {target_dep['user_name']}."})
+            dep_num = target_dep.get("dep_num", 1)
+            raw_admin = (ADMIN_USERNAME or "@ethio_keno_play_26").strip()
+            supporter_handle = raw_admin if raw_admin.startswith("@") else f"@{raw_admin}"
+            tg_api_call("sendMessage", {
+                "chat_id": chat_id,
+                "text": f"❌ Deposit #{dep_num} Rejected (`{dep_id}`) for {target_dep['user_name']}.",
+            })
             cust_uid = str(target_dep["user_id"])
             tg_api_call("sendMessage", {
                 "chat_id": int(cust_uid) if cust_uid.isdigit() else cust_uid,
                 "text": (
-                    f"❌ *ዲፖዚት ተቀባይነት አላገኘም (Rejected)*\n"
-                    f"የላኩት የ{target_dep['bank']} ({target_dep['amount']:.2f} ETB) የክፍያ ማስረጃ ትክክለኛ ስላልሆነ ወይም ቀድሞ ስለተጠቀመበት ውድቅ ተደርጓል።"
+                    f"❌ Deposit (#{dep_num}) was rejected. Please verify your receipt or contact Support.\n"
+                    f"📩 Support: {supporter_handle}"
                 ),
-                "parse_mode": "Markdown",
             })
             return
 
@@ -2219,12 +2224,16 @@ def handle_telegram_update(update: dict):
             raw_img_bytes = _download_telegram_file_bytes(fid, timeout_sec=6.0)
 
         receipt_text = (text or msg.get("caption") or "").strip()
+        dep_num = next_deposit_number()
+        prelim_tx = _extract_transaction_id(receipt_text, bank) or f"DEP-{dep_num}"
 
         tg_api_call("sendMessage", {
             "chat_id": chat_id,
             "text": (
-                f"🔍 የክፍያ ማስረጃ በጥብቅ እየተጣራ ነው ({bank} — {amt:.2f} ETB)...\n"
-                f"• የባንክ ደረሰኝ / QR ኮድ / ቀን / መጠን / Duplicate እየተረጋገጠ ነው።"
+                f"✅ Deposit request #{dep_num} submitted.\n"
+                f"💰 Amount: {amt:.2f} ETB\n"
+                f"🧾 Ref: {prelim_tx}\n\n"
+                f"⏳ Your payment is being verified and your balance will be credited once confirmed."
             ),
             "reply_markup": build_tg_reply_keyboard(lang, user_app_url),
         })
@@ -2240,18 +2249,26 @@ def handle_telegram_update(update: dict):
         flow["step"] = None
         flow["data"] = {}
 
+        raw_admin = (ADMIN_USERNAME or "@ethio_keno_play_26").strip()
+        supporter_handle = raw_admin if raw_admin.startswith("@") else f"@{raw_admin}"
+
         if status == "REJECTED":
             tg_api_call("sendMessage", {
                 "chat_id": chat_id,
-                "text": f"❌ ዲፖዚት ተቀባይነት አላገኘም፡ {info}",
+                "text": (
+                    f"❌ Deposit (#{dep_num}) was rejected. Please verify your receipt or contact Support.\n"
+                    f"ℹ️ Reason: {info}\n"
+                    f"📩 Support: {supporter_handle}"
+                ),
                 "reply_markup": build_tg_reply_keyboard(lang, user_app_url),
             })
             return
 
         if status == "PENDING":
-            dep_id = f"dep_{len(PENDING_DEPOSITS) + 1}_{int(time.time())}"
+            dep_id = f"dep_{dep_num}_{int(time.time())}"
             PENDING_DEPOSITS.append({
                 "id": dep_id,
+                "dep_num": dep_num,
                 "user_id": tg_uid,
                 "user_name": user["name"] or tg_uid,
                 "bank": bank,
@@ -2262,20 +2279,9 @@ def handle_telegram_update(update: dict):
                 "phash_hex": meta.get("phash_hex", ""),
                 "status": "pending",
             })
-            record_history(tg_uid, f"DEPOSIT — {bank} (Pending)", 0.0, f"Pending Admin ({dep_id})")
-            tg_api_call("sendMessage", {
-                "chat_id": chat_id,
-                "text": (
-                    f"⏳ *Pending Verification*\n"
-                    f"• ዘዴ: *{bank}* | መጠን: *{amt:.2f} ETB*\n"
-                    f"• ሁኔታ: {info}\n"
-                    f"አድሚን እንዳረጋገጠ ባላንስዎ ላይ ይጨመራል።"
-                ),
-                "parse_mode": "Markdown",
-                "reply_markup": build_tg_reply_keyboard(lang, user_app_url),
-            })
+            record_history(tg_uid, f"DEPOSIT #{dep_num} — {bank} (Pending)", 0.0, f"Pending Admin ({dep_id})")
             adm_caption = (
-                f"💳 Deposit Pending Review ({bank})\n"
+                f"💳 Deposit #{dep_num} Pending Review ({bank})\n"
                 f"• Amount: {amt:.2f} ETB\n"
                 f"• Player: {user['name'] or tg_uid} (ID: {tg_uid})\n"
                 f"• TX/QR: {meta.get('tx_id') or meta.get('qr_data') or 'N/A'}\n"
@@ -2312,18 +2318,16 @@ def handle_telegram_update(update: dict):
             phash_hex=meta.get("phash_hex", ""),
         )
         user["wallet_balance"] = round(user["wallet_balance"] + amt, 2)
-        record_history(tg_uid, f"DEPOSIT — {bank}", amt, proof_key)
+        record_history(tg_uid, f"DEPOSIT #{dep_num} — {bank}", amt, proof_key)
         tg_api_call("sendMessage", {
             "chat_id": chat_id,
             "text": (
-                f"✅ *ዲፖዚት ተረጋግጧል*\n"
-                f"• የባንክ ደረሰኝ / QR / ቀን / መጠን ተረጋግጧል ✅\n"
-                f"• Ref: `{proof_key}`\n"
-                f"• ዘዴ: *{bank}*\n"
-                f"• መጠን: *+{amt:.2f} ETB*\n"
-                f"• አዲስ ባላንስ: *{user['wallet_balance']:.2f} ETB*"
+                f"✅ Deposit #{dep_num} Successful (Complete)\n"
+                f"💰 Amount: +{amt:.2f} ETB\n"
+                f"🏦 Method: {bank}\n"
+                f"🧾 Ref: {proof_key}\n"
+                f"💵 New Balance: {user['wallet_balance']:.2f} ETB"
             ),
-            "parse_mode": "Markdown",
             "reply_markup": build_tg_reply_keyboard(lang, user_app_url),
         })
         return
@@ -2665,10 +2669,15 @@ def _broadcast_game_started_nudge():
     for uid, u in list(USERS.items()):
         if not str(uid).isdigit() or not u.get("started"):
             continue
+        u_app_url = _user_webapp_url(str(uid))
         tg_api_call("sendMessage", {
             "chat_id": int(uid),
             "text": nudge_text,
-            "reply_markup": build_tg_reply_keyboard(CURRENT_LANG.get("code", "am"), _user_webapp_url(str(uid))),
+            "reply_markup": {
+                "inline_keyboard": [
+                    [{"text": "🎮 Play Together", "web_app": {"url": u_app_url}}]
+                ]
+            },
         })
 
 
