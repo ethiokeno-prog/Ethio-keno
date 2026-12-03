@@ -486,14 +486,40 @@ def evaluate_auto_bingo(room: dict):
         _finalize_winners(room, winning_entries)
 
 
+GLOBAL_CLOCK_EPOCH = 1767225600.0  # Fixed global clock anchor (2026-01-01T00:00:00Z)
+DRAW_WINDOW_SEC = 75 * DRAW_INTERVAL_SEC  # 150s max draw window before auto-reset cycle
+
+
+def _cycle_length_for_stake(stake_amt: float) -> float:
+    return float(get_select_duration_for_stake(stake_amt)) + DRAW_WINDOW_SEC + float(WINNER_DISPLAY_SEC)
+
+
+def _compute_global_slot(stake_amt: float, now_ts: float):
+    sel_dur = float(get_select_duration_for_stake(stake_amt))
+    cyc_len = _cycle_length_for_stake(stake_amt)
+    since_epoch = max(0.0, now_ts - GLOBAL_CLOCK_EPOCH)
+    cycle_idx = int(since_epoch // cyc_len) + 1
+    in_cycle = since_epoch - (cycle_idx - 1) * cyc_len
+    cycle_start_ts = GLOBAL_CLOCK_EPOCH + (cycle_idx - 1) * cyc_len
+    if in_cycle < sel_dur:
+        sec_left = max(1, int(math.ceil(sel_dur - in_cycle)))
+        return cycle_idx, "selecting", sec_left, cycle_start_ts, 0.0
+    elif in_cycle < (sel_dur + DRAW_WINDOW_SEC):
+        draw_elapsed = in_cycle - sel_dur
+        return cycle_idx, "drawing", 0, cycle_start_ts + sel_dur, draw_elapsed
+    else:
+        fin_elapsed = in_cycle - (sel_dur + DRAW_WINDOW_SEC)
+        return cycle_idx, "finished", 0, cycle_start_ts + sel_dur + DRAW_WINDOW_SEC, fin_elapsed
+
+
 def start_fresh_selection_round(room: dict, stake_amt: float):
     sel_dur = get_select_duration_for_stake(stake_amt)
-    next_idx = int(room.get("round_index", 0)) + 1
-    reset_room_for_round(room, next_idx)
+    now_ts = time.time()
+    cycle_idx, _, sec_left, _, _ = _compute_global_slot(stake_amt, now_ts)
+    reset_room_for_round(room, cycle_idx)
     room["phase"] = "selecting"
-    room["round_started_at"] = time.time()
     room["select_duration"] = sel_dur
-    room["seconds_left"] = sel_dur
+    room["seconds_left"] = sec_left
     room["draw_started_at"] = None
 
 
@@ -503,53 +529,74 @@ def sync_all_rooms_to_clock() -> int:
     active_seconds_left = 0
     for stake_amt, room in BINGO_ROOMS.items():
         sel_dur = get_select_duration_for_stake(stake_amt)
-        if "round_started_at" not in room:
-            room["round_started_at"] = now
+        cycle_idx, slot_phase, sec_left, phase_start_ts, phase_elapsed = _compute_global_slot(stake_amt, now)
+        if int(room.get("round_index", -1)) != cycle_idx:
+            reset_room_for_round(room, cycle_idx)
             room["select_duration"] = sel_dur
+        room["round_index"] = cycle_idx
+        room["select_duration"] = sel_dur
+
+        if slot_phase == "selecting":
             room["phase"] = "selecting"
-        r_start = float(room.get("round_started_at") or now)
-        r_sel_dur = int(room.get("select_duration") or sel_dur)
-        elapsed_round = max(0.0, now - r_start)
-        if room.get("phase") == "selecting":
-            if elapsed_round < r_sel_dur:
-                room_sec_left = max(1, int(math.ceil(r_sel_dur - elapsed_round)))
-                room["seconds_left"] = room_sec_left
-            else:
+            room["seconds_left"] = sec_left
+            room["called_numbers"] = []
+            room["winners"] = []
+            room["winners_paid"] = False
+        elif slot_phase == "drawing":
+            # If a winner already occurred earlier in this exact drawing slot, stay in finished until slot ends
+            if not (room.get("phase") == "finished" and room.get("winners_paid")):
                 room["phase"] = "drawing"
-                room["draw_started_at"] = r_start + r_sel_dur
                 room["seconds_left"] = 0
                 cartela_sig = tuple(sorted(int(k) for k in room.get("taken_cartelas", {}).keys()))
                 seed_val = (
                     int(round(stake_amt * 1000))
-                    + int(room.get("round_index", 0)) * 100003
+                    + int(cycle_idx) * 100003
                     + sum(c * 131 for c in cartela_sig)
                     + len(cartela_sig) * 7919
                 )
                 rng = random.Random(seed_val)
                 pool = list(range(1, 76))
                 rng.shuffle(pool)
-                room["remaining_pool"] = pool
-                room["called_numbers"] = []
-        if room.get("phase") == "drawing":
-            d_start = float(room.get("draw_started_at") or now)
-            draw_elapsed = max(0.0, now - d_start)
-            target_draws = min(75, int(draw_elapsed // DRAW_INTERVAL_SEC) + 1)
-            while len(room["called_numbers"]) < target_draws and room["remaining_pool"] and room["phase"] == "drawing":
-                next_num = room["remaining_pool"].pop()
-                room["called_numbers"].append(next_num)
-                evaluate_auto_bingo(room)
-                if room.get("phase") == "finished":
-                    room["remaining_pool"] = []
-                    break
-            if room.get("phase") == "drawing" and not room["remaining_pool"]:
-                _finalize_winners(room, [])
+                target_draws = min(75, int(phase_elapsed // DRAW_INTERVAL_SEC) + 1)
+                called = []
+                room["winners"] = []
+                room["winners_paid"] = False
+                for _ in range(target_draws):
+                    if not pool:
+                        break
+                    num = pool.pop()
+                    called.append(num)
+                    called_set = set(called)
+                    winning_entries = []
+                    for cid, holder in room["taken_cartelas"].items():
+                        won, line_coords = check_bingo_win(CARTELAS[cid], called_set)
+                        if won:
+                            winning_entries.append(
+                                {
+                                    "cartela_id": cid,
+                                    "user_id": holder["user_id"],
+                                    "user_name": holder["user_name"],
+                                    "line_coords": line_coords,
+                                    "board": CARTELAS[cid],
+                                }
+                            )
+                    if winning_entries:
+                        room["called_numbers"] = called
+                        room["remaining_pool"] = pool
+                        _finalize_winners(room, winning_entries)
+                        break
+                if room.get("phase") != "finished":
+                    room["called_numbers"] = called
+                    room["remaining_pool"] = pool
+                    if not pool:
+                        _finalize_winners(room, [])
+        else:  # finished slot
+            if not room.get("winners_paid"):
+                _finalize_winners(room, room.get("winners") or [])
+            room["phase"] = "finished"
             room["seconds_left"] = 0
-        if room.get("phase") == "finished":
             room["remaining_pool"] = []
-            room["seconds_left"] = 0
-            fin_at = float(room.get("finished_at") or now)
-            if (now - fin_at) >= WINNER_DISPLAY_SEC:
-                start_fresh_selection_round(room, stake_amt)
+
         gross_pool, net_pool, _ = calculate_room_prize(room)
         room["total_pot"] = gross_pool
         room["net_prize_pool"] = net_pool
@@ -569,7 +616,7 @@ WEBAPP_URL = (
 ).rstrip("/")
 
 
-def _download_telegram_file_bytes(file_id: str, timeout_sec: float = 6.0) -> bytes:
+def _download_telegram_file_bytes(file_id: str, timeout_sec: float = 2.2) -> bytes:
     if not BOT_TOKEN or not file_id:
         return b""
     try:
@@ -753,7 +800,7 @@ def _fetch_and_verify_bank_receipt_live(
             target_url,
             headers={"User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36"},
         )
-        with urllib.request.urlopen(req, timeout=6.0, context=ctx) as resp:
+        with urllib.request.urlopen(req, timeout=2.2, context=ctx) as resp:
             html_body = resp.read().decode("utf-8", errors="ignore")
     except Exception:
         return "PENDING", "የባንክ ሰርቨር ዘግይቷል፤ ትክክለኛነቱን አድሚን እንዲያረጋግጥ ተልኳል።"
@@ -957,15 +1004,17 @@ body { margin: 0; background: var(--bg); color: var(--ink); min-height: 100vh; }
 .master-5col { display: grid; grid-template-columns: repeat(5, 1fr); gap: 2px; }
 .m-hdr { text-align: center; font-weight: 900; font-size: 10px; padding: 2px 0; border-radius: 4px; color: #ffffff; }
 .m-hdr.b { background: #2563eb; } .m-hdr.i { background: #dc2626; } .m-hdr.n { background: #475569; } .m-hdr.g { background: #16a34a; } .m-hdr.o { background: #d97706; }
-.m-cell { text-align: center; font-size: 9.5px; font-weight: 700; padding: 3px 1px; border-radius: 4px; background: #f8fafc; border: 1px solid #e2e8f0; color: #94a3b8; opacity: 0.42; transition: all 0.2s ease; }
-.m-cell.called { background: #dcfce7; border-color: #22c55e; color: #14532d; font-weight: 800; opacity: 0.9; }
-.m-cell.latest { background: #16a34a; border-color: #052e16; color: #ffffff; font-weight: 900; opacity: 1; box-shadow: 0 0 8px rgba(22, 163, 74, 0.8); }
+.master-card { opacity: 0.72; }
+.m-cell { text-align: center; font-size: 9.5px; font-weight: 700; padding: 3px 1px; border-radius: 4px; background: #f8fafc; border: 1px solid #e2e8f0; color: #94a3b8; opacity: 0.28; transition: all 0.2s ease; }
+.m-cell.called { background: #e2e8f0; border-color: #cbd5e1; color: #64748b; font-weight: 700; opacity: 0.55; }
+.m-cell.latest { background: #94a3b8; border-color: #64748b; color: #ffffff; font-weight: 800; opacity: 0.75; box-shadow: none; }
 .board-label { font-size: 11px; font-weight: 900; margin-bottom: 4px; color: var(--ink); display: flex; justify-content: space-between; align-items: center; }
 .board-5x5 { display: grid; grid-template-columns: repeat(5, 1fr); gap: 2px; width: 100%; }
 .b-hdr { text-align: center; font-weight: 900; font-size: 9px; padding: 2px 0; border-radius: 4px; color: #ffffff; }
 .b-hdr.b { background: #2563eb; } .b-hdr.i { background: #dc2626; } .b-hdr.n { background: #475569; } .b-hdr.g { background: #16a34a; } .b-hdr.o { background: #d97706; }
-.b-cell { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 4px; aspect-ratio: 1 / 1; display: flex; align-items: center; justify-content: center; font-size: 9.5px; font-weight: 700; color: #94a3b8; opacity: 0.4; line-height: 1; padding: 0; overflow: hidden; transition: all 0.2s ease; }
-.b-cell.free, .b-cell.marked { background: #22c55e; border-color: #15803d; color: #ffffff; font-weight: 800; opacity: 0.88; }
+.b-cell { background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 4px; aspect-ratio: 1 / 1; display: flex; align-items: center; justify-content: center; font-size: 10px; font-weight: 700; color: #64748b; opacity: 0.55; line-height: 1; padding: 0; overflow: hidden; transition: all 0.2s ease; }
+.b-cell.free, .b-cell.marked { background: #16a34a; border-color: #052e16; color: #ffffff; font-weight: 900; opacity: 1; box-shadow: 0 0 8px rgba(22, 163, 74, 0.55); }
+.b-cell.bingo-hot { background: linear-gradient(135deg, #ff002b, #9333ea) !important; border: 2px solid #450a0a !important; color: #ffffff !important; font-weight: 900 !important; opacity: 1 !important; animation: bingoPulseVivid 0.9s infinite; z-index: 2; }
 @keyframes bingoPulseVivid {
 0%, 100% { transform: scale(1.06); box-shadow: 0 0 14px rgba(255, 0, 43, 0.98), 0 0 24px rgba(147, 51, 234, 0.85); }
 50% { transform: scale(1.13); box-shadow: 0 0 20px rgba(255, 0, 43, 1), 0 0 32px rgba(147, 51, 234, 1); }
@@ -1109,6 +1158,15 @@ return `${prefix} ${numSpoken}`;
 let activeVoiceAudio = null;
 let voiceQueue = [];
 let isPlayingVoice = false;
+let voiceStuckWatchdog = null;
+
+function formatEnglishCall(callCode) {
+if (!callCode || !callCode.includes("-")) return callCode || "";
+const parts = callCode.split("-");
+const letterMap = { B: "B", I: "I", N: "N", G: "G", O: "O" };
+return `${letterMap[parts[0]] || parts[0]} ${parts[1]}`;
+}
+
 function _isDeepMaleVoice(voice) {
 if (!voice) return false;
 const n = (voice.name || "").toLowerCase();
@@ -1117,31 +1175,14 @@ if (forbidden.some(bad => n.includes(bad))) return false;
 const maleHints = ["male", "man", "david", "mark", "daniel", "arthur", "george", "ryan", "alex", "fred", "jorge", "diego", "luca", "matteo", "google uk english male", "microsoft david", "microsoft mark"];
 return maleHints.some(good => n.includes(good));
 }
-function _playNextInQueue() {
-if (!voiceEnabled || isPlayingVoice || voiceQueue.length === 0) return;
-const item = voiceQueue.shift();
-isPlayingVoice = true;
-const finishItem = () => {
-isPlayingVoice = false;
-if (voiceQueue.length > 0) setTimeout(_playNextInQueue, 70);
-};
-try {
-if ("speechSynthesis" in window) {
-const utter = new SpeechSynthesisUtterance(item.phrase);
-utter.lang = item.lang || "am-ET";
-utter.pitch = 0.42;
-utter.rate = 0.92;
-utter.volume = 1.0;
-const voices = window.speechSynthesis.getVoices() || [];
-const maleV = voices.find(_isDeepMaleVoice);
-if (maleV) utter.voice = maleV;
-utter.onend = finishItem;
-utter.onerror = () => {
+
+function _playAudioFallback(phrase, langCode, finishItem) {
 try {
 if (activeVoiceAudio) { try { activeVoiceAudio.pause(); } catch (e) {} activeVoiceAudio = null; }
-const audio = new Audio(`/api/tts?text=${encodeURIComponent(item.phrase)}`);
+const tl = (langCode === "en") ? "en" : "am";
+const audio = new Audio(`/api/tts?tl=${tl}&text=${encodeURIComponent(phrase)}`);
 audio.volume = 1.0;
-try { audio.playbackRate = 0.94; } catch (e) {}
+try { audio.playbackRate = 0.95; } catch (e) {}
 activeVoiceAudio = audio;
 audio.onended = finishItem;
 audio.onerror = finishItem;
@@ -1150,29 +1191,85 @@ if (p && typeof p.catch === "function") p.catch(() => finishItem());
 } catch (e2) {
 finishItem();
 }
+}
+
+function _playNextInQueue() {
+if (!voiceEnabled) {
+voiceQueue = [];
+isPlayingVoice = false;
+return;
+}
+if (isPlayingVoice || voiceQueue.length === 0) return;
+const item = voiceQueue.shift();
+isPlayingVoice = true;
+let finished = false;
+const finishItem = () => {
+if (finished) return;
+finished = true;
+isPlayingVoice = false;
+if (voiceStuckWatchdog) { clearTimeout(voiceStuckWatchdog); voiceStuckWatchdog = null; }
+if (voiceQueue.length > 0 && voiceEnabled) {
+setTimeout(_playNextInQueue, 60);
+}
 };
+if (voiceStuckWatchdog) clearTimeout(voiceStuckWatchdog);
+voiceStuckWatchdog = setTimeout(finishItem, 1900);
+const done = () => finishItem();
+
+try {
+if ("speechSynthesis" in window) {
+window.speechSynthesis.resume();
+const voices = window.speechSynthesis.getVoices() || [];
+const maleV = voices.find(_isDeepMaleVoice);
+const langPrefix = (item.lang || "am-ET").slice(0, 2).toLowerCase();
+const langVoice = voices.find(v => (v.lang || "").toLowerCase().startsWith(langPrefix));
+const chosenV = maleV || langVoice || null;
+const utter = new SpeechSynthesisUtterance(item.phrase);
+utter.lang = item.lang || "am-ET";
+utter.pitch = 0.72;
+utter.rate = 0.98;
+utter.volume = 1.0;
+if (chosenV) utter.voice = chosenV;
+utter.onend = done;
+utter.onerror = () => _playAudioFallback(item.phrase, langPrefix, done);
 window.speechSynthesis.speak(utter);
+// Also trigger /api/tts in background if speechSynthesis doesn't produce audio in headless/restricted WebView
+setTimeout(() => {
+if (!finished && (!voices || voices.length === 0)) {
+_playAudioFallback(item.phrase, langPrefix, done);
+}
+}, 450);
 return;
 }
 } catch (e) {}
-finishItem();
+_playAudioFallback(item.phrase, (item.lang || "am-ET").slice(0, 2).toLowerCase(), done);
 }
+
 function enqueueMaleVoice(phrase, langTag = "am-ET") {
 if (!voiceEnabled || !phrase) return;
+if (voiceQueue.length > 3) voiceQueue = voiceQueue.slice(-2);
 voiceQueue.push({ phrase, lang: langTag });
+if (!isPlayingVoice) {
 _playNextInQueue();
 }
+}
+
 function speakAnnouncement(enText, amText) {
 if (!voiceEnabled) return;
-const useAmharic = (currentLang !== "en");
-const phrase = useAmharic ? (amText || enText) : (enText || amText);
+const isEn = (currentLang === "en");
+const phrase = isEn ? (enText || amText) : (amText || enText);
 if (!phrase) return;
-enqueueMaleVoice(phrase, useAmharic ? "am-ET" : "en-US");
+enqueueMaleVoice(phrase, isEn ? "en-US" : "am-ET");
 }
+
 function speakCall(callCode) {
 if (!voiceEnabled || !callCode || callCode === "-" || callCode === lastSpokenCall) return;
 lastSpokenCall = callCode;
+if (currentLang === "en") {
+enqueueMaleVoice(formatEnglishCall(callCode), "en-US");
+} else {
 enqueueMaleVoice(formatAmharicCall(callCode), "am-ET");
+}
 }
 function toggleVoice() {
 voiceEnabled = !voiceEnabled;
@@ -1210,9 +1307,27 @@ function pickCartela(cid) {
 fetch("/api/bingo/pick_cartela", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ user_id: currentUserId, cartela_id: cid }) })
 .then(r => r.json()).then(res => { if (!res.ok) showAlert(res.message); pollState(); });
 }
+function getBingoHotCoords(board, calledSet) {
+const hot = new Set();
+const isM = (r, c) => board[r][c] === null || calledSet.has(board[r][c]);
+const lines = [];
+for (let r = 0; r < 5; r++) lines.push([[r,0],[r,1],[r,2],[r,3],[r,4]]);
+for (let c = 0; c < 5; c++) lines.push([[0,c],[1,c],[2,c],[3,c],[4,c]]);
+lines.push([[0,0],[1,1],[2,2],[3,3],[4,4]]);
+lines.push([[0,4],[1,3],[2,2],[3,1],[4,0]]);
+lines.forEach(line => {
+const unmarked = line.filter(([r, c]) => !isM(r, c));
+if (unmarked.length === 1) {
+const [ur, uc] = unmarked[0];
+if (board[ur][uc] !== null) hot.add(`${ur},${uc}`);
+}
+});
+return hot;
+}
 function build5x5BoardElement(board, calledSet, winCoordsSet) {
 const g = document.createElement("div");
 g.className = "board-5x5";
+const hotSet = (!winCoordsSet && calledSet) ? getBingoHotCoords(board, calledSet) : new Set();
 [{ l: "B", c: "b" }, { l: "I", c: "i" }, { l: "N", c: "n" }, { l: "G", c: "g" }, { l: "O", c: "o" }].forEach(item => {
 const h = document.createElement("div"); h.className = `b-hdr ${item.c}`; h.textContent = item.l; g.appendChild(h);
 });
@@ -1222,6 +1337,7 @@ const val = board[r][c];
 const cell = document.createElement("div"); cell.className = "b-cell";
 if (val === null) { cell.textContent = "★"; cell.classList.add("free"); }
 else { cell.textContent = val; if (calledSet.has(val)) cell.classList.add("marked"); }
+if (hotSet.has(`${r},${c}`)) cell.classList.add("bingo-hot");
 if (winCoordsSet && winCoordsSet.has(`${r},${c}`)) cell.classList.add("win-line");
 g.appendChild(cell);
 }
@@ -1491,21 +1607,26 @@ def build_language_inline(current_code: str = "am") -> dict:
     }
 
 
-def tg_api_call(method: str, payload: dict, timeout_sec: float = 4.0):
+def tg_api_call(method: str, payload: dict, timeout_sec: float = 2.2):
     if not BOT_TOKEN:
         return {"ok": False, "error": "BOT_TOKEN not set"}
+    clean_payload = dict(payload)
+    clean_payload.pop("parse_mode", None)
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/{method}"
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except Exception as exc:
-        return {"ok": False, "error": str(exc)}
+    body_bytes = json.dumps(clean_payload, ensure_ascii=False).encode("utf-8")
+    headers = {
+        "Content-Type": "application/json; charset=utf-8",
+    }
+    for attempt in range(2):
+        try:
+            req = urllib.request.Request(url, data=body_bytes, headers=headers, method="POST")
+            with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+                return json.loads(raw)
+        except Exception as exc:
+            if attempt == 1:
+                return {"ok": False, "error": str(exc)}
+    return {"ok": False, "error": "unknown"}
 
 
 def _notify_admins_message(text: str, reply_markup: Optional[dict] = None, photo_file_id: str = ""):
@@ -1705,16 +1826,12 @@ def _send_invite_card(chat_id, tg_uid: str, user: dict):
     invited_list = user.get("invited_users") or []
     total_invited = len(invited_list)
     earned_etb = total_invited * REFERRAL_BONUS_ETB
-    share_text = urllib.parse.quote(
-        f"🎮 ወደ Ethio-Bingo ይግቡ! በዚህ ሊንክ ተመዝግበው ይጫወቱ እና ቦነስ ያግኙ 👇\n{link}"
-    )
-    share_url = f"https://t.me/share/url?url={urllib.parse.quote(link)}&text={share_text}"
     guide_msg = (
         f"👥 Invite Friend (ጓደኛ ይጋብዙ)\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"🎁 ጓደኛዎ በሊንክዎ ገብቶ ሲመዘገብ +{int(REFERRAL_BONUS_ETB)} ETB ቦነስ ያገኛሉ!\n"
         f"👥 የተጋበዙ: {total_invited} | 💰 የተገኘ ቦነስ: {earned_etb:.2f} ETB\n\n"
-        f"🔗 የእርስዎ ኢንቫይት ሊንክ:\n{link}"
+        f"🔗 የእርስዎ ኢንቫይት ሊንክ (Copy & Share):\n{link}"
     )
     res = tg_api_call(
         "sendMessage",
@@ -1724,8 +1841,7 @@ def _send_invite_card(chat_id, tg_uid: str, user: dict):
             "disable_web_page_preview": True,
             "reply_markup": {
                 "inline_keyboard": [
-                    [{"text": "📤 Share to Friend / Group", "url": share_url}],
-                    [{"text": "🔗 Open Bot Invite Link", "url": link}],
+                    [{"text": "🔗 Open Invite Link", "url": link}],
                     [{"text": "🏠 Main Menu", "callback_data": "main_menu"}],
                 ]
             },
@@ -1790,7 +1906,7 @@ def handle_telegram_update(update: dict):
         user_app_url = _user_webapp_url(tg_uid)
         flow = _get_flow(tg_uid)
         if cb_id:
-            tg_api_call("answerCallbackQuery", {"callback_query_id": cb_id})
+            threading.Thread(target=tg_api_call, args=("answerCallbackQuery", {"callback_query_id": cb_id}, 1.2), daemon=True).start()
         if cb_data == "cancel_action":
             flow["step"] = None
             flow["data"] = {}
@@ -2121,20 +2237,31 @@ def handle_telegram_update(update: dict):
         if phone:
             user["phone"] = phone
         bonus_msg = ""
-        if not user.get("welcome_bonus_claimed"):
+        already_had_welcome_hist = any(
+            (h.get("title") or "").lower().startswith("welcome bonus")
+            for h in (user.get("history") or [])
+        )
+        if not user.get("welcome_bonus_claimed") and not already_had_welcome_hist:
             user["welcome_bonus_claimed"] = True
             user["wallet_balance"] = round(user["wallet_balance"] + WELCOME_BONUS_ETB, 2)
             record_history(tg_uid, "Welcome Bonus (+10 ETB)", WELCOME_BONUS_ETB, "One-time welcome bonus on registration")
             bonus_msg = f"\n🎁 +{WELCOME_BONUS_ETB:.0f} ETB Welcome Bonus!"
+        else:
+            user["welcome_bonus_claimed"] = True
         inviter_id = user.get("invited_by")
         if inviter_id and inviter_id != tg_uid and not user.get("referral_bonus_given"):
             inviter = get_user(inviter_id)
-            user["referral_bonus_given"] = True
-            inviter["wallet_balance"] = round(inviter["wallet_balance"] + REFERRAL_BONUS_ETB, 2)
-            inviter.setdefault("invited_users", []).append(
-                {"user_id": tg_uid, "name": c_name, "time": time.strftime("%Y-%m-%d %H:%M")}
+            already_invited = any(
+                str(item.get("user_id")) == str(tg_uid)
+                for item in (inviter.get("invited_users") or [])
             )
-            record_history(inviter_id, f"Invite Bonus ({c_name})", REFERRAL_BONUS_ETB, f"Verified friend {tg_uid}")
+            user["referral_bonus_given"] = True
+            if not already_invited:
+                inviter["wallet_balance"] = round(inviter["wallet_balance"] + REFERRAL_BONUS_ETB, 2)
+                inviter.setdefault("invited_users", []).append(
+                    {"user_id": tg_uid, "name": c_name, "time": time.strftime("%Y-%m-%d %H:%M")}
+                )
+                record_history(inviter_id, f"Invite Bonus ({c_name})", REFERRAL_BONUS_ETB, f"Verified friend {tg_uid}")
             tg_api_call(
                 "sendMessage",
                 {
@@ -2209,7 +2336,7 @@ def handle_telegram_update(update: dict):
         return
 
     # LIVE / ONLINE /START RESPONSE
-    if text.startswith("/start"):
+    if text.startswith("/start") or low == "start":
         user["started"] = True
         flow["step"] = None
         flow["data"] = {}
@@ -2354,6 +2481,7 @@ def handle_telegram_update(update: dict):
     elif any(k in low for k in ("invite", "ጋብዝ", "👥", "/invite")):
         flow["step"] = None
         flow["data"] = {}
+        print(f"[TG] Handling Invite for uid={tg_uid} chat={chat_id}")
         _send_invite_card(chat_id, tg_uid, user)
         return
     elif any(k in low for k in ("language", "ቋንቋ", "🌐", "/language")):
@@ -2434,13 +2562,13 @@ def handle_telegram_update(update: dict):
             tg_photo_fid = str(best_photo.get("file_id") or "")
             uid_part = str(best_photo.get("file_unique_id") or tg_photo_fid)
             screenshot_name = f"photo_{uid_part}.jpg"
-            raw_img_bytes = _download_telegram_file_bytes(tg_photo_fid, timeout_sec=6.0)
+            raw_img_bytes = _download_telegram_file_bytes(tg_photo_fid, timeout_sec=2.2)
         elif doc:
             fname = str(doc.get("file_name") or "receipt.jpg")
             fid = str(doc.get("file_id") or "")
             uid_part = str(doc.get("file_unique_id") or fid or fname)
             screenshot_name = f"doc_{uid_part}_{fname}"
-            raw_img_bytes = _download_telegram_file_bytes(fid, timeout_sec=6.0)
+            raw_img_bytes = _download_telegram_file_bytes(fid, timeout_sec=2.2)
         receipt_text = (text or msg.get("caption") or "").strip()
         dep_num = next_deposit_number()
         prelim_tx = _extract_transaction_id(receipt_text, bank) or f"DEP-{dep_num}"
@@ -2721,13 +2849,16 @@ def handle_telegram_update(update: dict):
 @app.route("/api/tts")
 def api_tts():
     text = (request.args.get("text") or "").strip()
+    tl = (request.args.get("tl") or "am").strip().lower()
+    if tl not in ("am", "en"):
+        tl = "am"
     if not text:
         return ("", 400)
     text = text[:160]
     q = urllib.parse.quote(text)
     tts_urls = [
-        f"https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=am&q={q}",
-        f"https://translate.googleapis.com/translate_tts?client=gtx&ie=UTF-8&tl=am&q={q}",
+        f"https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl={tl}&q={q}",
+        f"https://translate.googleapis.com/translate_tts?client=gtx&ie=UTF-8&tl={tl}&q={q}",
     ]
     for u in tts_urls:
         req = urllib.request.Request(
@@ -2747,10 +2878,16 @@ def api_tts():
     return ("TTS unavailable", 503)
 
 
+def _safe_handle_update(payload: dict):
+    try:
+        handle_telegram_update(payload)
+    except Exception as exc:
+        print("Webhook error:", exc)
+
 @app.route("/webhook/telegram", methods=["POST"])
 def webhook_telegram():
-    payload = request.get_json(force=True) or {}
-    handle_telegram_update(payload)
+    payload = request.get_json(silent=True) or {}
+    threading.Thread(target=_safe_handle_update, args=(payload,), daemon=True).start()
     return jsonify({"ok": True})
 
 
@@ -2938,12 +3075,17 @@ def _broadcast_game_started_nudge():
         )
 
 
-def _keep_alive_and_webhook_loop():
+def _ensure_webhook_once():
     base_url = (WEBAPP_URL or "https://ethio-keno-exlm.onrender.com").replace("http://", "https://")
     if BOT_TOKEN:
         tg_api_call("setWebhook", {"url": f"{base_url}/webhook/telegram", "drop_pending_updates": False})
+
+threading.Thread(target=_ensure_webhook_once, daemon=True).start()
+
+def _keep_alive_and_webhook_loop():
+    base_url = (WEBAPP_URL or "https://ethio-keno-exlm.onrender.com").replace("http://", "https://")
     while True:
-        time.sleep(60)
+        time.sleep(45)
         try:
             sync_all_rooms_to_clock()
             _broadcast_game_started_nudge()
