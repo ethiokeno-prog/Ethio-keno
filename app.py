@@ -1004,10 +1004,10 @@ body { margin: 0; background: var(--bg); color: var(--ink); min-height: 100vh; }
 .master-5col { display: grid; grid-template-columns: repeat(5, 1fr); gap: 2px; }
 .m-hdr { text-align: center; font-weight: 900; font-size: 10px; padding: 2px 0; border-radius: 4px; color: #ffffff; }
 .m-hdr.b { background: #2563eb; } .m-hdr.i { background: #dc2626; } .m-hdr.n { background: #475569; } .m-hdr.g { background: #16a34a; } .m-hdr.o { background: #d97706; }
-.master-card { opacity: 0.72; }
-.m-cell { text-align: center; font-size: 9.5px; font-weight: 700; padding: 3px 1px; border-radius: 4px; background: #f8fafc; border: 1px solid #e2e8f0; color: #94a3b8; opacity: 0.28; transition: all 0.2s ease; }
-.m-cell.called { background: #e2e8f0; border-color: #cbd5e1; color: #64748b; font-weight: 700; opacity: 0.55; }
-.m-cell.latest { background: #94a3b8; border-color: #64748b; color: #ffffff; font-weight: 800; opacity: 0.75; box-shadow: none; }
+.master-card { opacity: 1; }
+.m-cell { text-align: center; font-size: 10px; font-weight: 800; padding: 3px 1px; border-radius: 4px; background: #ffffff; border: 1px solid #cbd5e1; color: #0f172a; opacity: 1; transition: all 0.15s ease; }
+.m-cell.called { background: #16a34a; border-color: #15803d; color: #ffffff; font-weight: 900; opacity: 1; }
+.m-cell.latest { background: #15803d; border: 2px solid #facc15; color: #ffffff; font-weight: 900; opacity: 1; box-shadow: 0 0 8px rgba(22, 163, 74, 0.7); }
 .board-label { font-size: 11px; font-weight: 900; margin-bottom: 4px; color: var(--ink); display: flex; justify-content: space-between; align-items: center; }
 .board-5x5 { display: grid; grid-template-columns: repeat(5, 1fr); gap: 2px; width: 100%; }
 .b-hdr { text-align: center; font-weight: 900; font-size: 9px; padding: 2px 0; border-radius: 4px; color: #ffffff; }
@@ -1607,8 +1607,9 @@ def build_language_inline(current_code: str = "am") -> dict:
     }
 
 
-def tg_api_call(method: str, payload: dict, timeout_sec: float = 2.2):
+def tg_api_call(method: str, payload: dict, timeout_sec: float = 3.5):
     if not BOT_TOKEN:
+        print(f"[TG WARN] BOT_TOKEN missing when calling {method}")
         return {"ok": False, "error": "BOT_TOKEN not set"}
     clean_payload = dict(payload)
     clean_payload.pop("parse_mode", None)
@@ -1622,8 +1623,12 @@ def tg_api_call(method: str, payload: dict, timeout_sec: float = 2.2):
             req = urllib.request.Request(url, data=body_bytes, headers=headers, method="POST")
             with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
                 raw = resp.read().decode("utf-8", errors="replace")
-                return json.loads(raw)
+                parsed = json.loads(raw)
+                if not parsed.get("ok"):
+                    print(f"[TG API ERR] {method}: {parsed}")
+                return parsed
         except Exception as exc:
+            print(f"[TG EXC] {method} attempt={attempt+1}: {exc}")
             if attempt == 1:
                 return {"ok": False, "error": str(exc)}
     return {"ok": False, "error": "unknown"}
