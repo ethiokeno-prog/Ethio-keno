@@ -70,6 +70,17 @@ def _init_security_db():
             )
             conn.execute(
                 """
+                CREATE TABLE IF NOT EXISTS fraud_strikes (
+                    user_id TEXT PRIMARY KEY,
+                    strike_count INTEGER NOT NULL DEFAULT 0,
+                    banned INTEGER NOT NULL DEFAULT 0,
+                    last_reason TEXT,
+                    updated_at REAL
+                )
+                """
+            )
+            conn.execute(
+                """
                 CREATE TABLE IF NOT EXISTS deposit_counter (
                     id INTEGER PRIMARY KEY CHECK (id = 1),
                     last_num INTEGER NOT NULL DEFAULT 0
@@ -169,6 +180,55 @@ def db_record_verified_deposit(
                     (key_hash, phash_hex, proof_key.upper(), str(user_id), time.time()),
                 )
             conn.commit()
+        finally:
+            conn.close()
+
+
+
+
+def _db_get_fraud_status(user_id: str) -> Tuple[int, bool]:
+    with DB_LOCK:
+        conn = sqlite3.connect(DB_PATH)
+        try:
+            row = conn.execute(
+                "SELECT strike_count, banned FROM fraud_strikes WHERE user_id = ?",
+                (str(user_id),),
+            ).fetchone()
+            if not row:
+                return 0, False
+            return int(row[0] or 0), bool(row[1])
+        finally:
+            conn.close()
+
+
+def _db_record_fraud_strike(user_id: str, reason: str) -> Tuple[int, bool]:
+    uid = str(user_id)
+    now = time.time()
+    with DB_LOCK:
+        conn = sqlite3.connect(DB_PATH)
+        try:
+            row = conn.execute(
+                "SELECT strike_count, banned FROM fraud_strikes WHERE user_id = ?",
+                (uid,),
+            ).fetchone()
+            prev_cnt = int(row[0] or 0) if row else 0
+            new_cnt = prev_cnt + 1
+            # Exceeding 3 times (i.e. > 3 -> 4th strike) automatically bans/blocks the user from the bot
+            is_banned = 1 if new_cnt > 3 else 0
+            conn.execute(
+                """
+                INSERT INTO fraud_strikes (user_id, strike_count, banned, last_reason, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    strike_count = excluded.strike_count,
+                    banned = excluded.banned,
+                    last_reason = excluded.last_reason,
+                    updated_at = excluded.updated_at
+                """,
+                (uid, new_cnt, is_banned, reason[:300], now),
+            )
+            conn.commit()
+            return new_cnt, bool(is_banned)
         finally:
             conn.close()
 
@@ -714,9 +774,9 @@ def _scan_qr_from_image_bytes(img_bytes: bytes) -> str:
         return ""
 
 
-def _inspect_screenshot_authenticity(img_bytes: bytes) -> Tuple[bool, str]:
+def _inspect_screenshot_authenticity(img_bytes: bytes) -> Tuple[bool, str, str]:
     if not img_bytes or len(img_bytes) < 2500:
-        return False, "የስክሪንሾት ፋይል በጣም ትንሽ ወይም የተበላሸ ነው።"
+        return False, "የስክሪንሾት ፋይል በጣም ትንሽ ወይም የተበላሸ ነው።", ""
     try:
         from PIL import Image
 
@@ -724,14 +784,20 @@ def _inspect_screenshot_authenticity(img_bytes: bytes) -> Tuple[bool, str]:
         im.load()
         w, h = im.size
         if w < 180 or h < 180:
-            return False, "የስክሪንሾት ፎቶ መጠን በጣም ትንሽ ነው።"
+            return False, "የስክሪንሾት ፎቶ መጠን በጣም ትንሽ ነው።", ""
         info_str = " ".join(f"{k}:{v}" for k, v in (im.info or {}).items()).lower()
         for tool_tag in ("photoshop", "gimp", "picsart", "pixellab", "snapseed", "canva", "lightroom"):
             if tool_tag in info_str:
-                return False, f"በፎቶ ኤዲተር ({tool_tag}) የተቀየረ ስክሪንሾት አይቀበልም።"
-        return True, "OK"
+                return False, f"በፎቶ ኤዲተር ({tool_tag}) የተቀየረ ስክሪንሾት አይቀበልም።", ""
+        ocr_txt = ""
+        try:
+            import pytesseract  # type: ignore
+            ocr_txt = (pytesseract.image_to_string(im) or "").strip()
+        except Exception:
+            ocr_txt = ""
+        return True, "OK", ocr_txt
     except Exception:
-        return False, "የስክሪንሾት ፎቶን ማንበብ አልተቻለም፤ ትክክለኛ የክፍያ ፎቶ ይላኩ።"
+        return False, "የስክሪንሾት ፎቶን ማንበብ አልተቻለም፤ ትክክለኛ የክፍያ ፎቶ ይላኩ።", ""
 
 
 def _extract_transaction_id(raw_text: str, bank: str) -> str:
@@ -768,16 +834,20 @@ def _notify_admin_fraud_attempt(
     tx_id: str = "",
     receipt_url: str = "",
     tg_photo_fid: str = "",
+    strike_count: int = 0,
+    banned: bool = False,
 ):
     u = get_user(user_id)
     uname = f"@{u['username']}" if u.get("username") else "N/A"
     phone = u.get("phone") or "N/A"
+    status_line = "🚫 REMOVED / BANNED FROM BOT (>3 strikes)" if banned else f"⚠️ Fraud Strike: {strike_count}/3 (Max 3 allowed)"
     alert_text = (
         f"🚨 FRAUD / DUPLICATE / REJECTED DEPOSIT ALERT\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"👤 Player: {u.get('name') or user_id} ({uname})\n"
         f"🆔 User ID: {user_id}\n"
         f"📞 Phone: {phone}\n"
+        f"🛡️ Status: {status_line}\n"
         f"🏦 Bank: {bank} | 💰 Amount: {amount:.2f} ETB\n"
         f"🧾 TX ID: {tx_id or 'N/A'}\n"
         f"🔗 Link: {receipt_url or 'N/A'}\n"
@@ -788,11 +858,36 @@ def _notify_admin_fraud_attempt(
     _notify_admins_message(alert_text, photo_file_id=tg_photo_fid)
 
 
+def _check_amount_and_owner_in_text(text_blob: str, bank: str, expected_amount: float) -> Tuple[bool, str]:
+    acct_info = PAYMENT_ACCOUNTS[bank]
+    expected_acct = acct_info["account_number"]
+    owner_tokens = [t.lower() for t in acct_info["account_name"].split() if len(t) >= 3]
+    low = (text_blob or "").lower()
+    acct_or_name_ok = (expected_acct in text_blob) or (
+        expected_acct[-4:] in text_blob and any(tok in low for tok in owner_tokens)
+    ) or any(tok in low for tok in owner_tokens)
+    if not acct_or_name_ok:
+        return False, f"የተቀባዩ ስም ወይም አካውንት ({acct_info['account_name']} / {expected_acct}) በደረሰኙ ላይ አልተረጋገጠም።"
+    amt_candidates = [
+        f"{expected_amount:.2f}",
+        f"{expected_amount:,.2f}",
+        f"{int(expected_amount)}.00" if expected_amount.is_integer() else "",
+        f"{int(expected_amount)} etb" if expected_amount.is_integer() else "",
+        f"etb {expected_amount:.2f}",
+        f"etb {int(expected_amount)}" if expected_amount.is_integer() else "",
+        f"{expected_amount:g} etb",
+    ]
+    if not any(a and a in low for a in amt_candidates):
+        return False, f"የክፍያ መጠኑ ከ{expected_amount:.2f} ETB ጋር አይመሳሰልም።"
+    return True, "OK"
+
+
 def _fetch_and_verify_bank_receipt_live(
     bank: str,
     receipt_url: str,
     tx_id: str,
     expected_amount: float,
+    combined_context: str = "",
 ) -> Tuple[str, str]:
     acct_info = PAYMENT_ACCOUNTS[bank]
     expected_acct = acct_info["account_number"]
@@ -823,9 +918,14 @@ def _fetch_and_verify_bank_receipt_live(
             target_url,
             headers={"User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36"},
         )
-        with urllib.request.urlopen(req, timeout=2.2, context=ctx) as resp:
+        with urllib.request.urlopen(req, timeout=2.5, context=ctx) as resp:
             html_body = resp.read().decode("utf-8", errors="ignore")
     except Exception:
+        # If live portal is unreachable/slow, check if SMS/OCR context clearly proves account/name + amount + tx_id
+        if tx_id and combined_context:
+            ctx_ok, _ = _check_amount_and_owner_in_text(combined_context, bank, expected_amount)
+            if ctx_ok:
+                return "VERIFIED", tx_id.upper()
         return "PENDING", "የባንክ ሰርቨር ዘግይቷል፤ ትክክለኛነቱን አድሚን እንዲያረጋግጥ ተልኳል።"
     clean_page = re.sub(r"<[^>]+>", " ", html_body)
     clean_page = re.sub(r"\s+", " ", clean_page).strip()
@@ -856,6 +956,44 @@ def _fetch_and_verify_bank_receipt_live(
     return "VERIFIED", page_tx
 
 
+def _flag_fraud(
+    user_id: str,
+    bank: str,
+    amount: float,
+    customer_msg: str,
+    admin_reason: str,
+    raw_text: str = "",
+    tx_id: str = "",
+    receipt_url: str = "",
+    tg_photo_fid: str = "",
+) -> Tuple[str, str, dict]:
+    strikes, banned = _db_record_fraud_strike(user_id, admin_reason or customer_msg)
+    _notify_admin_fraud_attempt(
+        user_id=user_id,
+        bank=bank,
+        amount=amount,
+        reason=admin_reason or customer_msg,
+        raw_text=raw_text,
+        tx_id=tx_id,
+        receipt_url=receipt_url,
+        tg_photo_fid=tg_photo_fid,
+        strike_count=strikes,
+        banned=banned,
+    )
+    if banned:
+        return (
+            "REJECTED",
+            f"🚫 በተደጋጋሚ ({strikes} ጊዜ) የተሳሳተ/ድጋሚ ደረሰኝ በማቅረብዎ ከቦቱ ተወግደዋል (Removed from Bot)። ለማንኛውም ድጋፍ {ADMIN_USERNAME} ያነጋግሩ።",
+            {"banned": True, "strikes": strikes},
+        )
+    rem = max(0, 3 - strikes)
+    return (
+        "REJECTED",
+        f"❌ {customer_msg} (ማስጠንቀቂያ {strikes}/3 — ከ3 ጊዜ በላይ ሲደጋገም ከቦቱ ይወገዳሉ፤ የቀሩ ሙከራዎች: {rem})",
+        {"banned": False, "strikes": strikes},
+    )
+
+
 def verify_deposit_strict(
     user_id: str,
     bank: str,
@@ -865,85 +1003,136 @@ def verify_deposit_strict(
     amount: float,
     tg_photo_fid: str = "",
 ) -> Tuple[str, str, dict]:
+    _, already_banned = _db_get_fraud_status(user_id)
+    if already_banned:
+        return (
+            "REJECTED",
+            f"🚫 በተደጋጋሚ ማጭበርበር/ስህተት ሙከራ ስላደረጉ ከቦቱ ተወግደዋል። {ADMIN_USERNAME} ያነጋግሩ።",
+            {"banned": True},
+        )
+
     now = time.time()
     attempts = [t for t in USER_DEPOSIT_ATTEMPTS.get(user_id, []) if (now - t) < 300]
-    if len(attempts) >= 5:
-        reason = "በአጭር ጊዜ ውስጥ ብዙ ሙከራ አድርገዋል፤ እባክዎ ከ5 ደቂቃ በኋላ ይሞክሩ።"
-        _notify_admin_fraud_attempt(user_id, bank, amount, reason, receipt_text, tg_photo_fid=tg_photo_fid)
-        return "REJECTED", reason, {}
+    if len(attempts) >= 6:
+        return _flag_fraud(
+            user_id, bank, amount,
+            "በአጭር ጊዜ ውስጥ ብዙ ሙከራ አድርገዋል፤ እባክዎ ትንሽ ቆይተው ይሞክሩ።",
+            "Rate limit exceeded (>6 attempts in 5 min)",
+            receipt_text, tg_photo_fid=tg_photo_fid,
+        )
     attempts.append(now)
     USER_DEPOSIT_ATTEMPTS[user_id] = attempts
+
     if bank not in PAYMENT_ACCOUNTS:
-        return "REJECTED", "የተሳሳተ የባንክ ምርጫ።", {}
+        return _flag_fraud(user_id, bank, amount, "የተሳሳተ የባንክ ምርጫ።", "Invalid bank selection", receipt_text, tg_photo_fid=tg_photo_fid)
+
     if amount < MIN_DEPOSIT_ETB:
-        return "REJECTED", f"ዝቅተኛው የተቀማጭ ገንዘብ {int(MIN_DEPOSIT_ETB)} ETB ነው።", {}
+        return ("REJECTED", f"ዝቅተኛው የተቀማጭ ገንዘብ {int(MIN_DEPOSIT_ETB)} ETB ነው።", {})
+
     raw_text = (receipt_text or "").strip()
     raw_lower = raw_text.lower()
     has_image = bool(raw_img_bytes)
+
     if not raw_text and not has_image:
-        reason = "ባዶ ወይም ያልተሟላ የክፍያ መረጃ ተልኳል።"
-        _notify_admin_fraud_attempt(user_id, bank, amount, reason, raw_text, tg_photo_fid=tg_photo_fid)
-        return "REJECTED", "የክፍያ ስክሪንሾት ወይም የባንክ ደረሰኝ ሊንክ (SMS) መላክ ግዴታ ነው።", {}
+        return _flag_fraud(
+            user_id, bank, amount,
+            "ባዶ ወይም ያልተሟላ የክፍያ መረጃ ተልኳል። የCBE ወይም የቴሌብር ሊንክ/Transaction ID ወይም ስክሪንሾት ይላኩ።",
+            "Empty deposit submission",
+            raw_text, tg_photo_fid=tg_photo_fid,
+        )
+
+    # Cross-bank mismatch check (CBE vs Telebirr)
     if bank == "CBE":
         if any(k in raw_lower for k in ("telebirr", "ethiotelecom", "0944123180")):
-            reason = "የንግድ ባንክ (CBE) መርጠው የቴሌብር ደረሰኝ መላክ አይቻልም።"
-            _notify_admin_fraud_attempt(
-                user_id, bank, amount, reason, raw_text, receipt_url=_extract_receipt_url(raw_text), tg_photo_fid=tg_photo_fid
+            return _flag_fraud(
+                user_id, bank, amount,
+                "CBE መርጠው የቴሌብር ደረሰኝ/ሊንክ ልከዋል። እባክዎ የCBE ደረሰኝ ወይም Transaction ID (FT...) ይላኩ።",
+                "Cross-bank mismatch: CBE selected with Telebirr proof",
+                raw_text, receipt_url=_extract_receipt_url(raw_text), tg_photo_fid=tg_photo_fid,
             )
-            return "REJECTED", reason, {}
     elif bank == "Telebirr":
         if any(k in raw_lower for k in ("cbe", "commercial bank", "1000682528641", "combanketh")):
-            reason = "ቴሌብር መርጠው የንግድ ባንክ (CBE) ደረሰኝ መላክ አይቻልም።"
-            _notify_admin_fraud_attempt(
-                user_id, bank, amount, reason, raw_text, receipt_url=_extract_receipt_url(raw_text), tg_photo_fid=tg_photo_fid
+            return _flag_fraud(
+                user_id, bank, amount,
+                "ቴሌብር መርጠው የCBE ደረሰኝ/ሊንክ ልከዋል። እባክዎ የቴሌብር ደረሰኝ ወይም Transaction ID ይላኩ።",
+                "Cross-bank mismatch: Telebirr selected with CBE proof",
+                raw_text, receipt_url=_extract_receipt_url(raw_text), tg_photo_fid=tg_photo_fid,
             )
-            return "REJECTED", reason, {}
+
     if any(w in raw_lower for w in ("yesterday", "ትላንት", "ትናንት", "fake", "photoshop", "edited")):
-        reason = "የቆየ ወይም የተቀየረ ደረሰኝ ተቀባይነት የለውም።"
-        _notify_admin_fraud_attempt(
-            user_id, bank, amount, reason, raw_text, receipt_url=_extract_receipt_url(raw_text), tg_photo_fid=tg_photo_fid
+        return _flag_fraud(
+            user_id, bank, amount,
+            "የቆየ ወይም የተቀየረ/ፎቶሾፕ ደረሰኝ ተቀባይነት የለውም። የዛሬውን ትክክለኛ ደረሰኝ ይላኩ።",
+            "Suspicious/edited/old receipt keyword detected",
+            raw_text, receipt_url=_extract_receipt_url(raw_text), tg_photo_fid=tg_photo_fid,
         )
-        return "REJECTED", reason, {}
+
     sha_hex = ""
     phash_hex = ""
     decoded_qr = ""
+    ocr_text = ""
     if has_image:
-        img_ok, img_reason = _inspect_screenshot_authenticity(raw_img_bytes)
+        img_ok, img_reason, ocr_text = _inspect_screenshot_authenticity(raw_img_bytes)
         if not img_ok:
-            _notify_admin_fraud_attempt(user_id, bank, amount, img_reason, raw_text, tg_photo_fid=tg_photo_fid)
-            return "REJECTED", img_reason, {}
+            return _flag_fraud(
+                user_id, bank, amount,
+                img_reason,
+                f"Screenshot check failed: {img_reason}",
+                raw_text, tg_photo_fid=tg_photo_fid,
+            )
         sha_hex = hashlib.sha256(raw_img_bytes).hexdigest()
         phash_hex = _compute_perceptual_hash(raw_img_bytes)
         dup_proof = _db_find_similar_image(sha_hex, phash_hex, max_hamming=6)
         if dup_proof or sha_hex in USED_IMAGE_HASHES:
-            reason = f"ይህ ስክሪንሾት ቀደም ሲል ጥቅም ላይ ውሏል (Duplicate — Ref: {dup_proof or 'USED'})።"
-            _notify_admin_fraud_attempt(user_id, bank, amount, reason, raw_text, tx_id=dup_proof or "", tg_photo_fid=tg_photo_fid)
-            return "REJECTED", "ይህ ስክሪንሾት ቀደም ሲል ጥቅም ላይ ውሏል (Duplicate — በድጋሚ ወይም በሌላ ሰው መጠቀም አይቻልም)።", {}
+            dup_ref = dup_proof or "USED"
+            return _flag_fraud(
+                user_id, bank, amount,
+                f"ይህ ስክሪንሾት ቀደም ሲል ጥቅም ላይ ውሏል (Duplicate — Ref: {dup_ref})። በድጋሚ መጠቀም አይቻልም።",
+                f"Duplicate screenshot in DB (Ref: {dup_ref})",
+                raw_text, tx_id=dup_ref, tg_photo_fid=tg_photo_fid,
+            )
         decoded_qr = _scan_qr_from_image_bytes(raw_img_bytes)
         if decoded_qr:
             qr_low = decoded_qr.lower()
             if bank == "CBE" and ("telebirr" in qr_low or "ethiotelecom" in qr_low):
-                reason = "ስክሪንሾቱ ላይ ያለው QR ኮድ የቴሌብር ነው፤ እርስዎ የመረጡት ግን CBE ነው።"
-                _notify_admin_fraud_attempt(
-                    user_id, bank, amount, reason, raw_text, receipt_url=_extract_receipt_url(decoded_qr), tg_photo_fid=tg_photo_fid
+                return _flag_fraud(
+                    user_id, bank, amount,
+                    "ስክሪንሾቱ ላይ ያለው QR ኮድ የቴሌብር ነው፤ የመረጡት ግን CBE ነው።",
+                    "QR code bank mismatch (Telebirr QR under CBE)",
+                    raw_text, receipt_url=_extract_receipt_url(decoded_qr), tg_photo_fid=tg_photo_fid,
                 )
-                return "REJECTED", reason, {}
             if bank == "Telebirr" and ("cbe" in qr_low or "combanketh" in qr_low):
-                reason = "ስክሪንሾቱ ላይ ያለው QR ኮድ የCBE ነው፤ እርስዎ የመረጡት ግን ቴሌብር ነው።"
-                _notify_admin_fraud_attempt(
-                    user_id, bank, amount, reason, raw_text, receipt_url=_extract_receipt_url(decoded_qr), tg_photo_fid=tg_photo_fid
+                return _flag_fraud(
+                    user_id, bank, amount,
+                    "ስክሪንሾቱ ላይ ያለው QR ኮድ የCBE ነው፤ የመረጡት ግን ቴሌብር ነው።",
+                    "QR code bank mismatch (CBE QR under Telebirr)",
+                    raw_text, receipt_url=_extract_receipt_url(decoded_qr), tg_photo_fid=tg_photo_fid,
                 )
-                return "REJECTED", reason, {}
-    combined_text = " | ".join(x for x in [decoded_qr, raw_text] if x)
+
+    combined_text = " | ".join(x for x in [decoded_qr, ocr_text, raw_text] if x)
     receipt_url = _extract_receipt_url(combined_text)
     tx_id = _extract_transaction_id(combined_text, bank)
+
+    # Check Database & in-memory ledger for already-used Transaction ID / link
     if tx_id:
         if _db_is_receipt_used(tx_id) or tx_id in VERIFIED_RECEIPTS:
-            reason = f"ይህ የክፍያ ቁጥር ({tx_id}) ቀደም ሲል ጥቅም ላይ ውሏል (Duplicate — ድጋሚ መጠቀም አይቻልም)።"
-            _notify_admin_fraud_attempt(
-                user_id, bank, amount, reason, raw_text, tx_id=tx_id, receipt_url=receipt_url, tg_photo_fid=tg_photo_fid
+            return _flag_fraud(
+                user_id, bank, amount,
+                f"ይህ Transaction ID ({tx_id}) ቀደም ሲል በዳታቤዝ ተመዝግቦ ጥቅም ላይ ውሏል (Duplicate)።",
+                f"Duplicate Transaction ID in DB: {tx_id}",
+                raw_text, tx_id=tx_id, receipt_url=receipt_url, tg_photo_fid=tg_photo_fid,
             )
-            return "REJECTED", reason, {}
+    if receipt_url:
+        url_key = hashlib.sha256(receipt_url.encode("utf-8")).hexdigest()[:20].upper()
+        url_proof_key = f"URL_{url_key}"
+        if _db_is_receipt_used(url_proof_key) or _db_is_receipt_used(receipt_url):
+            return _flag_fraud(
+                user_id, bank, amount,
+                "ይህ የደረሰኝ ሊንክ ቀደም ሲል በዳታቤዝ ተመዝግቦ ጥቅም ላይ ውሏል (Duplicate Link)።",
+                f"Duplicate receipt link in DB: {receipt_url}",
+                raw_text, tx_id=tx_id, receipt_url=receipt_url, tg_photo_fid=tg_photo_fid,
+            )
+
     meta = {
         "tx_id": tx_id,
         "qr_data": decoded_qr,
@@ -951,29 +1140,46 @@ def verify_deposit_strict(
         "sha_hex": sha_hex,
         "phash_hex": phash_hex,
     }
-    if receipt_url or (bank == "CBE" and tx_id.startswith("FT")):
-        status, info = _fetch_and_verify_bank_receipt_live(bank, receipt_url, tx_id, amount)
+
+    # Live verification for CBE & Telebirr links / FT transaction IDs / QR codes / SMS
+    if receipt_url or (bank == "CBE" and tx_id.startswith("FT")) or (bank == "Telebirr" and tx_id):
+        status, info = _fetch_and_verify_bank_receipt_live(bank, receipt_url, tx_id, amount, combined_context=combined_text)
         if status == "REJECTED":
-            _notify_admin_fraud_attempt(
-                user_id, bank, amount, info, raw_text, tx_id=tx_id, receipt_url=receipt_url, tg_photo_fid=tg_photo_fid
+            return _flag_fraud(
+                user_id, bank, amount,
+                info,
+                f"Bank verification rejected: {info}",
+                raw_text, tx_id=tx_id, receipt_url=receipt_url, tg_photo_fid=tg_photo_fid,
             )
-            return "REJECTED", info, meta
         if status == "VERIFIED":
             final_tx = info.upper()
             if _db_is_receipt_used(final_tx) or final_tx in VERIFIED_RECEIPTS:
-                reason = f"ይህ የክፍያ ቁጥር ({final_tx}) ቀደም ሲል ተመዝግቧል (Duplicate)።"
-                _notify_admin_fraud_attempt(
-                    user_id, bank, amount, reason, raw_text, tx_id=final_tx, receipt_url=receipt_url, tg_photo_fid=tg_photo_fid
+                return _flag_fraud(
+                    user_id, bank, amount,
+                    f"ይህ Transaction ID ({final_tx}) ቀደም ሲል በዳታቤዝ ተመዝግቧል (Duplicate)።",
+                    f"Duplicate verified Transaction ID: {final_tx}",
+                    raw_text, tx_id=final_tx, receipt_url=receipt_url, tg_photo_fid=tg_photo_fid,
                 )
-                return "REJECTED", reason, meta
             meta["tx_id"] = final_tx
             return "VERIFIED", final_tx, meta
         return "PENDING", info, meta
+
     if not has_image and not receipt_url and not tx_id:
-        reason = "ባዶ ወይም የተሳሳተ የክፍያ ጽሁፍ ብቻ ተልኳል።"
-        _notify_admin_fraud_attempt(user_id, bank, amount, reason, raw_text, tg_photo_fid=tg_photo_fid)
-        return "REJECTED", "ባዶ ወይም ያልተሟላ ጽሁፍ ብቻ አይቀበልም፤ የባንክ ደረሰኝ ሊንክ (SMS) ወይም ግልጽ ስክሪንሾት ይላኩ።", meta
-    reason = "ስክሪንሾቱ ላይ ያለው QR ኮድ በራስ-ሰር ስላልተነበበ ወደ አድሚን ማጣሪያ ተልኳል።"
+        return _flag_fraud(
+            user_id, bank, amount,
+            "ትክክለኛ የCBE ወይም የቴሌብር ሊንክ (SMS)፣ Transaction ID ወይም ግልጽ ስክሪንሾት ይላኩ።",
+            "Missing valid link / Transaction ID / screenshot",
+            raw_text, tg_photo_fid=tg_photo_fid,
+        )
+
+    if has_image and ocr_text and tx_id:
+        ctx_ok, _ = _check_amount_and_owner_in_text(combined_text, bank, amount)
+        if ctx_ok:
+            final_tx = tx_id.upper()
+            meta["tx_id"] = final_tx
+            return "VERIFIED", final_tx, meta
+
+    reason = "ስክሪንሾቱ ላይ ያለው QR ኮድ/ጽሁፍ በራስ-ሰር ስላልተነበበ ወደ አድሚን ማጣሪያ ተልኳል።"
     _notify_admin_fraud_attempt(
         user_id, bank, amount, reason, raw_text, tx_id=tx_id, receipt_url=receipt_url, tg_photo_fid=tg_photo_fid
     )
@@ -1939,6 +2145,17 @@ def _send_supporter_team_and_rule(chat_id):
 
 
 def handle_telegram_update(update: dict):
+    # Enforce automatic removal/ban for users who exceeded 3 fraud/duplicate attempts
+    _actor_uid = ""
+    if update.get("callback_query"):
+        _actor_uid = str(((update["callback_query"].get("from") or {}).get("id")) or "")
+    elif update.get("message") or update.get("edited_message"):
+        _m = update.get("message") or update.get("edited_message") or {}
+        _actor_uid = str(((_m.get("from") or {}).get("id")) or "")
+    if _actor_uid:
+        _, _is_ban = _db_get_fraud_status(_actor_uid)
+        if _is_ban:
+            return
     cb = update.get("callback_query")
     if cb:
         cb_id = cb.get("id")
