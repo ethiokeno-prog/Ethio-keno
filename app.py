@@ -699,23 +699,27 @@ WEBAPP_URL = (
 ).rstrip("/")
 
 
-def _download_telegram_file_bytes(file_id: str, timeout_sec: float = 2.2) -> bytes:
+def _download_telegram_file_bytes(file_id: str, timeout_sec: float = 6.0) -> bytes:
     if not BOT_TOKEN or not file_id:
         return b""
-    try:
-        info_url = f"https://api.telegram.org/bot{BOT_TOKEN}/getFile?file_id={urllib.parse.quote(file_id)}"
-        with urllib.request.urlopen(info_url, timeout=timeout_sec) as resp:
-            info_data = json.loads(resp.read().decode("utf-8"))
-        if not (isinstance(info_data, dict) and info_data.get("ok")):
-            return b""
-        file_path = ((info_data.get("result") or {}).get("file_path") or "").strip()
-        if not file_path:
-            return b""
-        dl_url = f"https://api.telegram.org/file/bot{BOT_TOKEN}/{file_path}"
-        with urllib.request.urlopen(dl_url, timeout=timeout_sec) as fresp:
-            return fresp.read() or b""
-    except Exception:
-        return b""
+    for _ in range(2):
+        try:
+            info_url = f"https://api.telegram.org/bot{BOT_TOKEN}/getFile?file_id={urllib.parse.quote(file_id)}"
+            with urllib.request.urlopen(info_url, timeout=timeout_sec) as resp:
+                info_data = json.loads(resp.read().decode("utf-8"))
+            if not (isinstance(info_data, dict) and info_data.get("ok")):
+                continue
+            file_path = ((info_data.get("result") or {}).get("file_path") or "").strip()
+            if not file_path:
+                continue
+            dl_url = f"https://api.telegram.org/file/bot{BOT_TOKEN}/{file_path}"
+            with urllib.request.urlopen(dl_url, timeout=timeout_sec) as fresp:
+                data = fresp.read() or b""
+                if len(data) > 100:
+                    return data
+        except Exception:
+            time.sleep(0.2)
+    return b""
 
 
 def _compute_perceptual_hash(img_bytes: bytes) -> str:
@@ -775,7 +779,9 @@ def _scan_qr_from_image_bytes(img_bytes: bytes) -> str:
 
 
 def _inspect_screenshot_authenticity(img_bytes: bytes) -> Tuple[bool, str, str]:
-    if not img_bytes or len(img_bytes) < 2500:
+    if not img_bytes:
+        return True, "NEEDS_REVIEW", ""
+    if len(img_bytes) < 1200:
         return False, "የስክሪንሾት ፋይል በጣም ትንሽ ወይም የተበላሸ ነው።", ""
     try:
         from PIL import Image
@@ -783,7 +789,7 @@ def _inspect_screenshot_authenticity(img_bytes: bytes) -> Tuple[bool, str, str]:
         im = Image.open(io.BytesIO(img_bytes))
         im.load()
         w, h = im.size
-        if w < 180 or h < 180:
+        if w < 120 or h < 120:
             return False, "የስክሪንሾት ፎቶ መጠን በጣም ትንሽ ነው።", ""
         info_str = " ".join(f"{k}:{v}" for k, v in (im.info or {}).items()).lower()
         for tool_tag in ("photoshop", "gimp", "picsart", "pixellab", "snapseed", "canva", "lightroom"):
@@ -797,16 +803,24 @@ def _inspect_screenshot_authenticity(img_bytes: bytes) -> Tuple[bool, str, str]:
             ocr_txt = ""
         return True, "OK", ocr_txt
     except Exception:
-        return False, "የስክሪንሾት ፎቶን ማንበብ አልተቻለም፤ ትክክለኛ የክፍያ ፎቶ ይላኩ።", ""
+        # Even if PIL raises an error on unusual encoding, allow QR/live check or admin review instead of false fraud strike
+        return True, "PARTIAL", ""
 
 
 def _extract_transaction_id(raw_text: str, bank: str) -> str:
     txt = (raw_text or "").strip()
     if not txt:
         return ""
-    ft_matches = re.findall(r"\bFT[A-Z0-9]{8,18}\b", txt.upper())
+    up = txt.upper()
+    ft_matches = re.findall(r"\bFT[A-Z0-9]{8,18}\b", up)
     if ft_matches:
         return ft_matches[0]
+    # Handle cases where OCR splits or prefixes FT with 'transaction id:' or spaces
+    ft_loose = re.findall(r"FT[\s:_-]*([A-Z0-9]{8,18})", up)
+    if ft_loose:
+        clean_ft = "FT" + re.sub(r"[^A-Z0-9]", "", ft_loose[0])
+        if len(clean_ft) >= 10:
+            return clean_ft
     url_id = re.search(r"(?:receipt|id|trx|txnid|ref)[=/:\s]+([A-Z0-9]{8,20})", txt, re.IGNORECASE)
     if url_id:
         return url_id.group(1).upper()
@@ -1141,8 +1155,8 @@ def verify_deposit_strict(
         "phash_hex": phash_hex,
     }
 
-    # Live verification for CBE & Telebirr links / FT transaction IDs / QR codes / SMS
-    if receipt_url or (bank == "CBE" and tx_id.startswith("FT")) or (bank == "Telebirr" and tx_id):
+    # Live verification for CBE & Telebirr links / FT transaction IDs (from photo, QR, or text) / QR codes / SMS
+    if receipt_url or tx_id.startswith("FT") or (bank == "Telebirr" and tx_id):
         status, info = _fetch_and_verify_bank_receipt_live(bank, receipt_url, tx_id, amount, combined_context=combined_text)
         if status == "REJECTED":
             return _flag_fraud(
@@ -1171,6 +1185,9 @@ def verify_deposit_strict(
             "Missing valid link / Transaction ID / screenshot",
             raw_text, tg_photo_fid=tg_photo_fid,
         )
+
+    if has_image and not receipt_url and not tx_id and not decoded_qr:
+        return "PENDING", "የስክሪንሾቱ ጽሁፍ/QR በራስ-ሰር ስላልተነበበ ለማረጋገጫ ተልኳል።", meta
 
     if has_image and ocr_text and tx_id:
         ctx_ok, _ = _check_amount_and_owner_in_text(combined_text, bank, amount)
@@ -2830,13 +2847,13 @@ def handle_telegram_update(update: dict):
             tg_photo_fid = str(best_photo.get("file_id") or "")
             uid_part = str(best_photo.get("file_unique_id") or tg_photo_fid)
             screenshot_name = f"photo_{uid_part}.jpg"
-            raw_img_bytes = _download_telegram_file_bytes(tg_photo_fid, timeout_sec=2.2)
+            raw_img_bytes = _download_telegram_file_bytes(tg_photo_fid, timeout_sec=6.0)
         elif doc:
             fname = str(doc.get("file_name") or "receipt.jpg")
             fid = str(doc.get("file_id") or "")
             uid_part = str(doc.get("file_unique_id") or fid or fname)
             screenshot_name = f"doc_{uid_part}_{fname}"
-            raw_img_bytes = _download_telegram_file_bytes(fid, timeout_sec=2.2)
+            raw_img_bytes = _download_telegram_file_bytes(fid, timeout_sec=6.0)
         receipt_text = (text or msg.get("caption") or "").strip()
         dep_num = next_deposit_number()
         prelim_tx = _extract_transaction_id(receipt_text, bank) or f"DEP-{dep_num}"
