@@ -88,6 +88,16 @@ def _init_security_db():
                 """
             )
             conn.execute("INSERT OR IGNORE INTO deposit_counter (id, last_num) VALUES (1, 0)")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS user_flows (
+                    user_id TEXT PRIMARY KEY,
+                    step TEXT,
+                    data_json TEXT,
+                    updated_at REAL
+                )
+                """
+            )
             conn.commit()
         finally:
             conn.close()
@@ -699,7 +709,7 @@ WEBAPP_URL = (
 ).rstrip("/")
 
 
-def _download_telegram_file_bytes(file_id: str, timeout_sec: float = 6.0) -> bytes:
+def _download_telegram_file_bytes(file_id: str, timeout_sec: float = 2.5) -> bytes:
     if not BOT_TOKEN or not file_id:
         return b""
     for _ in range(2):
@@ -718,7 +728,7 @@ def _download_telegram_file_bytes(file_id: str, timeout_sec: float = 6.0) -> byt
                 if len(data) > 100:
                     return data
         except Exception:
-            time.sleep(0.2)
+            time.sleep(0.1)
     return b""
 
 
@@ -807,28 +817,69 @@ def _inspect_screenshot_authenticity(img_bytes: bytes) -> Tuple[bool, str, str]:
         return True, "PARTIAL", ""
 
 
+def _is_valid_real_tx_id(tx_id: str, bank: str) -> Tuple[bool, str]:
+    tok = re.sub(r"[^A-Z0-9]", "", (tx_id or "").upper())
+    if not tok:
+        return False, "የTransaction ID / FT ቁጥር አልተገኘም።"
+    # Reject 18-digit or all-numeric fake numbers (e.g. 18 random digits)
+    if tok.isdigit():
+        return False, "ቁጥር ብቻ (ለምሳሌ 18 አሃዝ ቁጥር) ትክክለኛ የFT / Transaction ID አይደለም።"
+    if len(tok) > 16:
+        return False, "የTransaction ID ርዝመት ከመጠን በላይ ነው (የተሳሳተ/የውሸት ቁጥር)።"
+    if bank == "CBE":
+        # Real CBE reference numbers start with FT followed by 8 to 14 alphanumeric characters (mixed letters & digits)
+        if not re.fullmatch(r"FT[A-Z0-9]{8,14}", tok):
+            return False, "የCBE ትክክለኛ FT ቁጥር 'FT' ብሎ ይጀምራል (ከ10 እስከ 16 ፊደልና ቁጥር ያለው)።"
+        has_letter = any(ch.isalpha() for ch in tok[2:])
+        has_digit = any(ch.isdigit() for ch in tok[2:])
+        if not (has_letter and has_digit):
+            return False, "የFT ቁጥር ፊደል እና ቁጥር የተቀላቀለበት ትክክለኛ መለያ መሆን አለበት።"
+        # Reject repeated or sequential fake patterns like FT1111111111 or FT1234567890
+        body = tok[2:]
+        if len(set(body)) <= 2 or body in ("1234567890", "0123456789", "ABCDEFGH1234", "12345678"):
+            return False, "የውሸት ወይም ተደጋጋሚ የFT ቁጥር ተቀባይነት የለውም።"
+        return True, tok
+    # Telebirr transaction IDs are alphanumeric (typically 10-14 chars with letters and digits)
+    if not re.fullmatch(r"[A-Z0-9]{8,16}", tok):
+        return False, "የቴሌብር Transaction ID ቅርጸት ትክክል አይደለም።"
+    has_letter = any(ch.isalpha() for ch in tok)
+    has_digit = any(ch.isdigit() for ch in tok)
+    if not (has_letter and has_digit):
+        return False, "የቴሌብር Transaction ID ፊደልና ቁጥር ያለው መሆን አለበት።"
+    if len(set(tok)) <= 2 or tok in ("1234567890", "0123456789"):
+        return False, "የውሸት ወይም ተደጋጋሚ Transaction ID ተቀባይነት የለውም።"
+    return True, tok
+
+
 def _extract_transaction_id(raw_text: str, bank: str) -> str:
     txt = (raw_text or "").strip()
     if not txt:
         return ""
     up = txt.upper()
-    ft_matches = re.findall(r"\bFT[A-Z0-9]{8,18}\b", up)
+    # If user typed a standalone 17-18+ digit fake number, return it so strict validator rejects it cleanly
+    standalone_long_digits = re.findall(r"\b\d{17,22}\b", up)
+    if standalone_long_digits:
+        return standalone_long_digits[0]
+    ft_matches = re.findall(r"\bFT[A-Z0-9]{8,14}\b", up)
     if ft_matches:
         return ft_matches[0]
-    # Handle cases where OCR splits or prefixes FT with 'transaction id:' or spaces
-    ft_loose = re.findall(r"FT[\s:_-]*([A-Z0-9]{8,18})", up)
+    ft_loose = re.findall(r"FT[\s:_-]*([A-Z0-9]{8,14})", up)
     if ft_loose:
         clean_ft = "FT" + re.sub(r"[^A-Z0-9]", "", ft_loose[0])
-        if len(clean_ft) >= 10:
+        if 10 <= len(clean_ft) <= 16:
             return clean_ft
-    url_id = re.search(r"(?:receipt|id|trx|txnid|ref)[=/:\s]+([A-Z0-9]{8,20})", txt, re.IGNORECASE)
+    url_id = re.search(r"(?:receipt|id|trx|txnid|ref)[=/:\s]+([A-Z0-9]{8,16})", txt, re.IGNORECASE)
     if url_id:
         return url_id.group(1).upper()
-    tb_matches = re.findall(r"\b[A-Z0-9]{10,16}\b", txt.upper())
+    tb_matches = re.findall(r"\b[A-Z0-9]{8,16}\b", up)
     for tok in tb_matches:
         if any(c.isalpha() for c in tok) and any(c.isdigit() for c in tok):
             if not tok.startswith("1000") and not tok.startswith("09"):
                 return tok
+    # If user sent a single token like FT... or fake code
+    stripped_tok = re.sub(r"[^A-Z0-9]", "", up)
+    if 8 <= len(stripped_tok) <= 22:
+        return stripped_tok
     return ""
 
 
@@ -865,7 +916,7 @@ def _notify_admin_fraud_attempt(
         f"🏦 Bank: {bank} | 💰 Amount: {amount:.2f} ETB\n"
         f"🧾 TX ID: {tx_id or 'N/A'}\n"
         f"🔗 Link: {receipt_url or 'N/A'}\n"
-        f"📝 Details: {(raw_text or 'Screenshot / Invalid Proof')[:220]}\n"
+        f"📝 Details: {(raw_text or 'Text / Invalid Proof')[:220]}\n"
         f"⚠️ Reason: {reason}\n"
         f"🕒 Time: {time.strftime('%Y-%m-%d %H:%M:%S')}"
     )
@@ -910,18 +961,31 @@ def _fetch_and_verify_bank_receipt_live(
     today_slash = time.strftime("%d/%m/%Y")
     today_alt = time.strftime("%d-%m-%Y")
     today_mon = time.strftime("%b %d, %Y").lower()
+
+    tx_valid, tx_reason = _is_valid_real_tx_id(tx_id, bank)
+    if tx_id and not tx_valid:
+        return "REJECTED", tx_reason
+
     target_url = receipt_url
-    if not target_url and bank == "CBE" and tx_id.startswith("FT"):
-        target_url = f"https://apps.cbe.com.et:100/?id={urllib.parse.quote(tx_id)}"
-    elif not target_url and bank == "Telebirr" and tx_id:
-        target_url = f"https://transactioninfo.ethiotelecom.et/receipt/{urllib.parse.quote(tx_id)}"
+    if not target_url and bank == "CBE" and tx_valid:
+        target_url = f"https://apps.cbe.com.et:100/?id={urllib.parse.quote(tx_valid)}"
+    elif not target_url and bank == "Telebirr" and tx_valid:
+        target_url = f"https://transactioninfo.ethiotelecom.et/receipt/{urllib.parse.quote(tx_valid)}"
     if not target_url:
-        return "PENDING", "የባንክ ማረጋገጫ ሊንክ ወይም QR ኮድ ስላልተገኘ ወደ አድሚን ማጣሪያ ተልኳል።"
+        return "REJECTED", "ትክክለኛ የFT / Transaction ID ወይም የባንክ ደረሰኝ ሊንክ አልተገኘም።"
+
     url_low = target_url.lower()
     if bank == "CBE" and ("ethiotelecom" in url_low or "telebirr" in url_low):
         return "REJECTED", "የንግድ ባንክ (CBE) መርጠው የቴሌብር ደረሰኝ መላክ አይቻልም።"
     if bank == "Telebirr" and ("cbe.com.et" in url_low or "combanketh" in url_low):
         return "REJECTED", "ቴሌብር መርጠው የንግድ ባንክ (CBE) ደረሰኝ መላክ አይቻልም።"
+
+    # Strict pre-check if user pasted SMS text: if SMS explicitly shows another recipient or wrong amount, reject immediately
+    if combined_context and len(combined_context.strip()) > len(tx_valid or "") + 10:
+        ctx_ok, ctx_err = _check_amount_and_owner_in_text(combined_context, bank, expected_amount)
+        if not ctx_ok:
+            return "REJECTED", f"ደረሰኙ የእርስዎ አካውንት ({acct_info['account_name']} / {expected_acct}) ወይም የ{expected_amount:.2f} ETB ክፍያ አይደለም ({ctx_err})።"
+
     try:
         import ssl
 
@@ -933,27 +997,28 @@ def _fetch_and_verify_bank_receipt_live(
             headers={"User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36"},
         )
         with urllib.request.urlopen(req, timeout=2.5, context=ctx) as resp:
-            html_body = resp.read().decode("utf-8", errors="ignore")
+            html_body = resp.read(65536).decode("utf-8", errors="ignore")
     except Exception:
-        # If live portal is unreachable/slow, check if SMS/OCR context clearly proves account/name + amount + tx_id
-        if tx_id and combined_context:
-            ctx_ok, _ = _check_amount_and_owner_in_text(combined_context, bank, expected_amount)
-            if ctx_ok:
-                return "VERIFIED", tx_id.upper()
-        return "PENDING", "የባንክ ሰርቨር ዘግይቷል፤ ትክክለኛነቱን አድሚን እንዲያረጋግጥ ተልኳል።"
+        # Never auto-add to balance if live bank portal could not be queried directly
+        return "PENDING", f"የ{bank} ደረሰኝ ({tx_valid}) በባንክ ፖርታል ለማረጋገጫ ወደ አድሚን ተልኳል (ወደ ባላንስ በራስ-ሰር አልተጨመረም)።"
+
     clean_page = re.sub(r"<[^>]+>", " ", html_body)
     clean_page = re.sub(r"\s+", " ", clean_page).strip()
     page_low = clean_page.lower()
-    if len(clean_page) < 40 or "not found" in page_low or "invalid" in page_low or "no record" in page_low:
-        return "REJECTED", "በባንኩ ሲስተም ላይ ይህ የክፍያ ደረሰኝ አልተገኘም (Invalid Receipt)።"
+    if len(clean_page) < 40 or "not found" in page_low or "invalid" in page_low or "no record" in page_low or "failed" in page_low:
+        return "REJECTED", f"በ{bank} ሲስተም ላይ '{tx_valid}' የተባለ ትክክለኛ የክፍያ ደረሰኝ አልተገኘም።"
+
+    # Must match YOUR account number or account holder name on the official bank receipt
     acct_ok = (expected_acct in clean_page) or (
         expected_acct[-4:] in clean_page and any(tok in page_low for tok in expected_owner_tokens)
     )
     if not acct_ok:
-        return "REJECTED", f"ገንዘቡ የተላከው ወደ {acct_info['account_name']} ({expected_acct}) አይደለም።"
+        return "REJECTED", f"ይህ የFT / Transaction ID የተላከው ወደ {acct_info['account_name']} ({expected_acct}) አይደለም (ለሌላ ሰው የተላከ ደረሰኝ ተቀባይነት የለውም)።"
+
     date_ok = any(d in page_low for d in (today_iso, today_slash, today_alt, today_mon))
     if not date_ok:
         return "REJECTED", f"የደረሰኙ ቀን የዛሬ ({today_iso}) አይደለም። የቆየ ደረሰኝ አይሰራም።"
+
     amt_candidates = [
         f"{expected_amount:.2f}",
         f"{expected_amount:,.2f}",
@@ -963,10 +1028,12 @@ def _fetch_and_verify_bank_receipt_live(
     ]
     amt_ok = any(a and a in page_low for a in amt_candidates)
     if not amt_ok:
-        return "REJECTED", f"በደረሰኙ ላይ ያለው የብር መጠን ከ{expected_amount:.2f} ETB ጋር አይመሳሰልም።"
-    page_tx = _extract_transaction_id(clean_page, bank) or tx_id
-    if not page_tx:
-        return "PENDING", "የTransaction ID ቁጥር ሙሉ በሙሉ ስላልተነበበ ወደ አድሚን ማጣሪያ ተልኳል።"
+        return "REJECTED", f"በባንክ ደረሰኙ ላይ ያለው የብር መጠን ከ{expected_amount:.2f} ETB ጋር አይመሳሰልም።"
+
+    page_tx = _extract_transaction_id(clean_page, bank) or tx_valid
+    page_ok, _ = _is_valid_real_tx_id(page_tx, bank)
+    if not page_ok:
+        return "REJECTED", "የተገኘው Transaction ID ትክክለኛ አይደለም።"
     return "VERIFIED", page_tx
 
 
@@ -1155,14 +1222,13 @@ def verify_deposit_strict(
         "phash_hex": phash_hex,
     }
 
-    # Live verification for CBE & Telebirr links / FT transaction IDs (from photo, QR, or text) / QR codes / SMS
-    if receipt_url or tx_id.startswith("FT") or (bank == "Telebirr" and tx_id):
+    if tx_id or receipt_url:
         status, info = _fetch_and_verify_bank_receipt_live(bank, receipt_url, tx_id, amount, combined_context=combined_text)
         if status == "REJECTED":
             return _flag_fraud(
                 user_id, bank, amount,
                 info,
-                f"Bank verification rejected: {info}",
+                f"Bank/TX verification rejected: {info}",
                 raw_text, tx_id=tx_id, receipt_url=receipt_url, tg_photo_fid=tg_photo_fid,
             )
         if status == "VERIFIED":
@@ -1178,29 +1244,12 @@ def verify_deposit_strict(
             return "VERIFIED", final_tx, meta
         return "PENDING", info, meta
 
-    if not has_image and not receipt_url and not tx_id:
-        return _flag_fraud(
-            user_id, bank, amount,
-            "ትክክለኛ የCBE ወይም የቴሌብር ሊንክ (SMS)፣ Transaction ID ወይም ግልጽ ስክሪንሾት ይላኩ።",
-            "Missing valid link / Transaction ID / screenshot",
-            raw_text, tg_photo_fid=tg_photo_fid,
-        )
-
-    if has_image and not receipt_url and not tx_id and not decoded_qr:
-        return "PENDING", "የስክሪንሾቱ ጽሁፍ/QR በራስ-ሰር ስላልተነበበ ለማረጋገጫ ተልኳል።", meta
-
-    if has_image and ocr_text and tx_id:
-        ctx_ok, _ = _check_amount_and_owner_in_text(combined_text, bank, amount)
-        if ctx_ok:
-            final_tx = tx_id.upper()
-            meta["tx_id"] = final_tx
-            return "VERIFIED", final_tx, meta
-
-    reason = "ስክሪንሾቱ ላይ ያለው QR ኮድ/ጽሁፍ በራስ-ሰር ስላልተነበበ ወደ አድሚን ማጣሪያ ተልኳል።"
-    _notify_admin_fraud_attempt(
-        user_id, bank, amount, reason, raw_text, tx_id=tx_id, receipt_url=receipt_url, tg_photo_fid=tg_photo_fid
+    return _flag_fraud(
+        user_id, bank, amount,
+        "የደረሰዎትን የባንክ SMS ጽሁፍ ሙሉውን Copy አድርገው ይላኩ ወይም ትክክለኛ የFT / Transaction ID ያስገቡ።",
+        "Missing valid SMS / FT / Transaction ID",
+        raw_text, tg_photo_fid=tg_photo_fid,
     )
-    return "PENDING", reason, meta
 
 
 # ==============================================================================
@@ -1756,10 +1805,55 @@ def _get_bot_handle() -> str:
 USER_BOT_FLOW: Dict[str, dict] = {}
 
 
+def _load_flow_db(tg_uid: str) -> dict:
+    uid = str(tg_uid)
+    with DB_LOCK:
+        conn = sqlite3.connect(DB_PATH)
+        try:
+            row = conn.execute(
+                "SELECT step, data_json, updated_at FROM user_flows WHERE user_id = ?",
+                (uid,),
+            ).fetchone()
+            if not row:
+                return {"step": None, "data": {}}
+            step, data_json, updated_at = row
+            if updated_at and (time.time() - float(updated_at)) > 3600:
+                return {"step": None, "data": {}}
+            try:
+                data = json.loads(data_json) if data_json else {}
+            except Exception:
+                data = {}
+            return {"step": step, "data": data if isinstance(data, dict) else {}}
+        finally:
+            conn.close()
+
+
+def _save_flow_db(tg_uid: str, flow: dict):
+    uid = str(tg_uid)
+    with DB_LOCK:
+        conn = sqlite3.connect(DB_PATH)
+        try:
+            conn.execute(
+                """
+                INSERT INTO user_flows (user_id, step, data_json, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    step = excluded.step,
+                    data_json = excluded.data_json,
+                    updated_at = excluded.updated_at
+                """,
+                (uid, flow.get("step"), json.dumps(flow.get("data") or {}), time.time()),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+
 def _get_flow(tg_uid: str) -> dict:
-    if tg_uid not in USER_BOT_FLOW:
-        USER_BOT_FLOW[tg_uid] = {"step": None, "data": {}}
-    return USER_BOT_FLOW[tg_uid]
+    uid = str(tg_uid)
+    if uid not in USER_BOT_FLOW or not USER_BOT_FLOW[uid].get("step"):
+        USER_BOT_FLOW[uid] = _load_flow_db(uid)
+    return USER_BOT_FLOW[uid]
 
 
 def _user_webapp_url(tg_uid: str) -> str:
@@ -1958,6 +2052,7 @@ def _send_deposit_bank_details(chat_id, flow: dict, bank: str):
     acct = PAYMENT_ACCOUNTS[bank]
     flow["data"] = {"bank": bank}
     flow["step"] = "deposit_enter_amount"
+    _save_flow_db(str(chat_id), flow)
     icon = "🏦" if bank == "CBE" else "📱"
     tg_api_call(
         "sendMessage",
@@ -1980,16 +2075,22 @@ def send_deposit_amount_confirmed(chat_id, flow: dict, amt: float):
     bank = flow["data"].get("bank", "Telebirr")
     flow["data"]["amount"] = amt
     flow["step"] = "deposit_await_proof"
+    _save_flow_db(str(chat_id), flow)
+    sample_hint = (
+        "CBE: የደረሰውን ሙሉ SMS ወይም FT ቁጥር (ለምሳሌ FT26338...) ይላኩ።"
+        if bank == "CBE"
+        else "Telebirr: የደረሰውን ሙሉ SMS፣ Transaction ID ወይም ሊንክ ይላኩ።"
+    )
     tg_api_call(
         "sendMessage",
         {
             "chat_id": chat_id,
             "text": (
                 f"✅ {amt:.2f} ETB — {bank}\n\n"
-                f"👉 Send the official receipt link (full SMS) or a clear receipt Screenshot with QR Code below:\n"
-                f"(Security Policy: Duplicate receipts, wrong bank receipts, old dates, or unverified proofs are automatically blocked or held for Admin review.)_"
+                f"👉 የደረሰዎትን የባንክ SMS ጽሁፍ ሙሉውን Copy አድርገው ይላኩ ወይም Transaction ID / FT ቁጥር ያስገቡ፦\n"
+                f"({sample_hint})\n\n"
+                f"⚠️ ስክሪንሾት ሳይሆን በጽሁፍ (SMS / FT / Transaction ID) ብቻ ይላኩ። የውሸት ወይም ቀድሞ ጥቅም ላይ የዋለ ቁጥር ሲስተሙ በጥብቅ ያጣራል።"
             ),
-            "parse_mode": "Markdown",
             "reply_markup": build_cancel_inline(),
         },
     )
@@ -2834,55 +2935,69 @@ def handle_telegram_update(update: dict):
         send_deposit_amount_confirmed(chat_id, flow, amt)
         return
 
-    if step == "deposit_await_proof":
+    is_media_proof = bool(msg.get("photo") or msg.get("document"))
+    if step == "deposit_await_proof" or (is_media_proof and step in ("deposit_enter_amount", "deposit_choose_bank")):
         bank = flow["data"].get("bank", "Telebirr")
         amt = float(flow["data"].get("amount") or MIN_DEPOSIT_ETB)
         photos = msg.get("photo") or []
         doc = msg.get("document") or {}
         screenshot_name = ""
-        raw_img_bytes = b""
         tg_photo_fid = ""
         if photos:
-            best_photo = photos[-1]
+            best_photo = photos[-2] if len(photos) >= 2 else photos[-1]
             tg_photo_fid = str(best_photo.get("file_id") or "")
             uid_part = str(best_photo.get("file_unique_id") or tg_photo_fid)
             screenshot_name = f"photo_{uid_part}.jpg"
-            raw_img_bytes = _download_telegram_file_bytes(tg_photo_fid, timeout_sec=6.0)
         elif doc:
             fname = str(doc.get("file_name") or "receipt.jpg")
-            fid = str(doc.get("file_id") or "")
-            uid_part = str(doc.get("file_unique_id") or fid or fname)
+            tg_photo_fid = str(doc.get("file_id") or "")
+            uid_part = str(doc.get("file_unique_id") or tg_photo_fid or fname)
             screenshot_name = f"doc_{uid_part}_{fname}"
-            raw_img_bytes = _download_telegram_file_bytes(fid, timeout_sec=6.0)
         receipt_text = (text or msg.get("caption") or "").strip()
         dep_num = next_deposit_number()
         prelim_tx = _extract_transaction_id(receipt_text, bank) or f"DEP-{dep_num}"
+
+        flow["step"] = None
+        flow["data"] = {}
+        _save_flow_db(tg_uid, flow)
+
         tg_api_call(
             "sendMessage",
             {
                 "chat_id": chat_id,
                 "text": (
-                    f"✅ Deposit request #{dep_num} submitted.\n"
-                    f"💰 Amount: {amt:.2f} ETB\n"
+                    f"✅ Deposit request #{dep_num} received!\n"
+                    f"💰 Amount: {amt:.2f} ETB ({bank})\n"
                     f"🧾 Ref: {prelim_tx}\n\n"
-                    f"⏳ Your payment is being verified and your balance will be credited once confirmed."
+                    f"⏳ ማረጋገጫ እየተካሄደ ነው፤ ውጤቱን ወዲያውኑ እናሳውቅዎታለን..."
                 ),
                 "reply_markup": build_tg_reply_keyboard(lang, user_app_url),
             },
         )
-        status, info, meta = verify_deposit_strict(
-            user_id=tg_uid,
-            bank=bank,
-            receipt_text=receipt_text,
-            raw_img_bytes=raw_img_bytes,
-            screenshot_name=screenshot_name,
-            amount=amt,
-            tg_photo_fid=tg_photo_fid,
-        )
-        flow["step"] = None
-        flow["data"] = {}
+
+        raw_img_bytes = b""
+        if tg_photo_fid:
+            raw_img_bytes = _download_telegram_file_bytes(tg_photo_fid, timeout_sec=5.0)
+
         raw_admin = (ADMIN_USERNAME or "@ethio_keno_play_26").strip()
         supporter_handle = raw_admin if raw_admin.startswith("@") else f"@{raw_admin}"
+        try:
+            if tg_photo_fid and not raw_img_bytes and not receipt_text:
+                status, info, meta = "PENDING", "ስክሪንሾቱ ተልኳል፤ ለአድሚን ማረጋገጫ ተላልፏል።", {"tx_id": ""}
+            else:
+                status, info, meta = verify_deposit_strict(
+                    user_id=tg_uid,
+                    bank=bank,
+                    receipt_text=receipt_text,
+                    raw_img_bytes=raw_img_bytes,
+                    screenshot_name=screenshot_name,
+                    amount=amt,
+                    tg_photo_fid=tg_photo_fid,
+                )
+        except Exception as ver_err:
+            print(f"[DEP VERIFY EXC] dep_num={dep_num}: {ver_err}")
+            status, info, meta = "PENDING", "የማረጋገጫ ሂደት ዘግይቷል፤ ለአድሚን ማረጋገጫ ተልኳል።", {}
+
         if status == "REJECTED":
             tg_api_call(
                 "sendMessage",
@@ -2915,6 +3030,18 @@ def handle_telegram_update(update: dict):
                 }
             )
             record_history(tg_uid, f"DEPOSIT #{dep_num} — {bank} (Pending)", 0.0, f"Pending Admin ({dep_id})")
+            tg_api_call(
+                "sendMessage",
+                {
+                    "chat_id": chat_id,
+                    "text": (
+                        f"⏳ Deposit #{dep_num} is Pending Admin Approval.\n"
+                        f"ℹ️ {info}\n"
+                        f"📩 Support: {supporter_handle}"
+                    ),
+                    "reply_markup": build_tg_reply_keyboard(lang, user_app_url),
+                },
+            )
             adm_caption = (
                 f"💳 Deposit #{dep_num} Pending Review ({bank})\n"
                 f"• Amount: {amt:.2f} ETB\n"
@@ -2930,7 +3057,11 @@ def handle_telegram_update(update: dict):
                     ]
                 ]
             }
-            _notify_admins_message(adm_caption, adm_buttons, photo_file_id=tg_photo_fid)
+            threading.Thread(
+                target=_notify_admins_message,
+                args=(adm_caption, adm_buttons, tg_photo_fid),
+                daemon=True,
+            ).start()
             return
         proof_key = info
         VERIFIED_RECEIPTS[proof_key] = {
@@ -3174,9 +3305,19 @@ def _safe_handle_update(payload: dict):
         print("Webhook error:", exc)
 
 
+PROCESSED_UPDATE_IDS: set = set()
+
+
 @app.route("/webhook/telegram", methods=["POST"])
 def webhook_telegram():
     payload = request.get_json(silent=True) or {}
+    upd_id = payload.get("update_id")
+    if upd_id is not None:
+        if upd_id in PROCESSED_UPDATE_IDS:
+            return jsonify({"ok": True})
+        PROCESSED_UPDATE_IDS.add(upd_id)
+        if len(PROCESSED_UPDATE_IDS) > 5000:
+            PROCESSED_UPDATE_IDS.clear()
     threading.Thread(target=_safe_handle_update, args=(payload,), daemon=True).start()
     return jsonify({"ok": True})
 
