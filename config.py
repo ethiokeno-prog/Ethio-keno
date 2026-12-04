@@ -1,0 +1,62 @@
+import os
+from typing import Dict
+
+# ==============================================================================
+# GLOBAL CONFIGURATION & SECURITY CONSTANTS
+# ==============================================================================
+SELECT_DURATION_SEC = 60
+DRAW_INTERVAL_SEC = 2.0
+FINISHED_HOLD_SEC = 7.0
+WINNER_DISPLAY_SEC = 7.0
+MAX_CARTELAS = 200
+BINGO_STAKES = [10.0, 20.0, 30.0, 50.0, 100.0]
+COMMISSION_RATE = 0.20
+
+WELCOME_BONUS_ETB = 10.0
+REFERRAL_BONUS_ETB = 10.0
+MIN_DEPOSIT_ETB = 10.0
+MIN_WITHDRAW_ETB = 100.0
+MAX_DEPOSIT_ETB = 50000.0
+MAX_WITHDRAW_ETB = 50000.0
+
+ADMIN_USERNAME = os.environ.get("ADMIN_USERNAME", "@ethio_keno_play_26").strip()
+BOT_USERNAME = os.environ.get("BOT_USERNAME", "ethio_keno_play_26_bot").strip()
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "9035872179:AAFgRGORn5ghA5iI6OfmvgjtN2YCYUZ45-g").strip()
+WEBHOOK_SECRET_TOKEN = os.environ.get("WEBHOOK_SECRET_TOKEN", "").strip()
+API_SECRET_KEY = os.environ.get("API_SECRET_KEY", "ethio-bingo-sec-key-2026").strip()
+
+WEBAPP_URL = (
+    os.environ.get("WEBAPP_URL", "").strip()
+    or os.environ.get("RENDER_EXTERNAL_URL", "").strip()
+    or "https://ethio-keno-exlm.onrender.com"
+).rstrip("/")
+
+DB_PATH = os.environ.get("SECURITY_DB_PATH", "ethio_bingo_security.db")
+TRANSACTIONS_DB_PATH = os.environ.get("TRANSACTIONS_DB_PATH", "transactions.db")
+
+MAX_FRAUD_STRIKES = 3
+DEPOSIT_RATE_LIMIT_COUNT = 5
+DEPOSIT_RATE_LIMIT_WINDOW_SEC = 300
+API_RATE_LIMIT_COUNT = 120
+API_RATE_LIMIT_WINDOW_SEC = 60
+
+PAYMENT_ACCOUNTS: Dict[str, dict] = {
+    "CBE": {
+        "bank": "CBE",
+        "account_number": "1000682528641",
+        "account_name": "Enyachew Amerga",
+    },
+    "Telebirr": {
+        "bank": "Telebirr",
+        "account_number": "0944123180",
+        "account_name": "Enyachew",
+    },
+}
+
+STAKE_SELECT_DURATIONS: Dict[float, int] = {
+    10.0: 60,
+    20.0: 60,
+    30.0: 60,
+    50.0: 60,
+    100.0: 60,
+}
