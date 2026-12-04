@@ -530,9 +530,17 @@ def sync_all_rooms_to_clock() -> int:
     for stake_amt, room in BINGO_ROOMS.items():
         sel_dur = get_select_duration_for_stake(stake_amt)
         cycle_idx, slot_phase, sec_left, phase_start_ts, phase_elapsed = _compute_global_slot(stake_amt, now)
-        if int(room.get("round_index", -1)) != cycle_idx:
+        if int(room.get("round_index", -1)) not in (cycle_idx, cycle_idx + 1):
             reset_room_for_round(room, cycle_idx)
             room["select_duration"] = sel_dur
+        if int(room.get("round_index", -1)) == cycle_idx + 1 and room.get("phase") == "selecting":
+            room["seconds_left"] = max(1, int(sel_dur))
+            gross_pool, net_pool, _ = calculate_room_prize(room)
+            room["total_pot"] = gross_pool
+            room["net_prize_pool"] = net_pool
+            if float(stake_amt) == float(active_bet):
+                active_seconds_left = int(room.get("seconds_left") or 0)
+            continue
         room["round_index"] = cycle_idx
         room["select_duration"] = sel_dur
 
@@ -593,7 +601,6 @@ def sync_all_rooms_to_clock() -> int:
             if not room.get("winners_paid"):
                 _finalize_winners(room, room.get("winners") or [])
             if float(phase_elapsed) >= float(WINNER_DISPLAY_SEC):
-                # Immediately return to cartela selection after 6s winner celebration
                 next_idx = int(cycle_idx) + 1
                 reset_room_for_round(room, next_idx)
                 room["phase"] = "selecting"
@@ -602,6 +609,15 @@ def sync_all_rooms_to_clock() -> int:
                 room["phase"] = "finished"
                 room["seconds_left"] = 0
                 room["remaining_pool"] = []
+
+        # If a winner was detected mid-draw, hold winner spotlight for 6s then immediately return to selecting
+        if room.get("phase") == "finished" and room.get("finished_at"):
+            win_elapsed = now - float(room["finished_at"])
+            if win_elapsed >= float(WINNER_DISPLAY_SEC):
+                next_idx = int(room.get("round_index", cycle_idx)) + 1
+                reset_room_for_round(room, next_idx)
+                room["phase"] = "selecting"
+                room["seconds_left"] = int(sel_dur)
 
         gross_pool, net_pool, _ = calculate_room_prize(room)
         room["total_pot"] = gross_pool
@@ -1026,10 +1042,11 @@ body { margin: 0; background: var(--bg); color: var(--ink); min-height: 100vh; }
 50% { transform: scale(1.13); box-shadow: 0 0 20px rgba(255, 0, 43, 1), 0 0 32px rgba(147, 51, 234, 1); }
 }
 .b-cell.win-line { background: linear-gradient(135deg, #ff002b, #9333ea) !important; border: 2px solid #450a0a !important; color: #ffffff !important; font-weight: 900 !important; opacity: 1 !important; animation: bingoPulseVivid 0.9s infinite; z-index: 2; }
-.winner-item-box .b-cell { border-radius: 50%; border: 1.5px solid #cbd5e1; background: #f8fafc; color: #94a3b8; opacity: 0.38; }
-.winner-item-box .b-cell.marked, .winner-item-box .b-cell.free { background: #22c55e; border-color: #15803d; color: #ffffff; opacity: 0.85; }
-.winner-item-box { background: #fdf2f8; border: 3px solid #ff002b; border-radius: 12px; padding: 7px; text-align: center; box-shadow: 0 0 18px rgba(255, 0, 43, 0.35); }
-.winner-item-box .b-cell.win-line { background: linear-gradient(135deg, #ff002b, #9333ea) !important; border: 2px solid #3b0764 !important; color: #ffffff !important; font-weight: 900 !important; opacity: 1 !important; animation: bingoPulseVivid 0.9s infinite; }
+.winner-item-box .b-cell { border-radius: 50%; border: 1.5px solid #cbd5e1; background: #f8fafc; color: #94a3b8; opacity: 0.28; }
+.winner-item-box .b-cell.marked { background: #bbf7d0; border-color: #86efac; color: #166534; opacity: 0.34; font-weight: 700; }
+.winner-item-box { background: #fdf2f8; border: 3px solid #16a34a; border-radius: 12px; padding: 7px; text-align: center; box-shadow: 0 0 18px rgba(22, 163, 74, 0.35); }
+.winner-item-box .b-cell.win-line { background: linear-gradient(135deg, #22c55e, #15803d) !important; border: 2px solid #052e16 !important; color: #ffffff !important; font-weight: 900 !important; opacity: 1 !important; animation: bingoPulseVivid 0.9s infinite; box-shadow: 0 0 14px rgba(22, 163, 74, 0.95) !important; }
+.winner-item-box .b-cell.free { background: linear-gradient(135deg, #fde047, #f59e0b) !important; border: 2px solid #b45309 !important; color: #451a03 !important; font-weight: 900 !important; opacity: 1 !important; box-shadow: 0 0 14px rgba(245, 158, 11, 0.95) !important; }
 .winner-cartela-foot { margin-top: 6px; font-size: 12px; font-weight: 900; color: #ffffff; background: linear-gradient(135deg, #ff002b, #9333ea); padding: 4px 10px; border-radius: 999px; display: inline-block; box-shadow: 0 0 12px rgba(255, 0, 43, 0.7); }
 .call-banner { display: flex; align-items: center; justify-content: space-between; background: var(--white); border: 1px solid var(--border); border-radius: 9px; padding: 7px 10px; margin-bottom: 8px; }
 .current-call { font-size: 20px; font-weight: 900; color: var(--blue); }
@@ -1165,6 +1182,7 @@ let activeVoiceAudio = null;
 let voiceQueue = [];
 let isPlayingVoice = false;
 let voiceStuckWatchdog = null;
+let currentVoiceToken = 0;
 
 function formatEnglishCall(callCode) {
 if (!callCode || !callCode.includes("-")) return callCode || "";
@@ -1182,50 +1200,54 @@ const maleHints = ["male", "man", "david", "mark", "daniel", "arthur", "george",
 return maleHints.some(good => n.includes(good));
 }
 
-function _playAudioFallback(phrase, langCode, finishItem) {
-try {
-if (activeVoiceAudio) { try { activeVoiceAudio.pause(); } catch (e) {} activeVoiceAudio = null; }
-const tl = (langCode === "en") ? "en" : "am";
-const audio = new Audio(`/api/tts?tl=${tl}&text=${encodeURIComponent(phrase)}`);
-audio.volume = 1.0;
-try { audio.playbackRate = 0.96; } catch (e) {}
-activeVoiceAudio = audio;
-audio.onended = finishItem;
-audio.onerror = finishItem;
-const p = audio.play();
-if (p && typeof p.catch === "function") p.catch(() => finishItem());
-} catch (e2) {
-finishItem();
-}
-}
-
-function _playNextInQueue() {
-if (!voiceEnabled) {
+function _stopCurrentVoiceImmediately() {
+currentVoiceToken += 1;
 voiceQueue = [];
 isPlayingVoice = false;
-return;
+if (voiceStuckWatchdog) { clearTimeout(voiceStuckWatchdog); voiceStuckWatchdog = null; }
+if (activeVoiceAudio) {
+try { activeVoiceAudio.pause(); activeVoiceAudio.src = ""; } catch (e) {}
+activeVoiceAudio = null;
 }
-if (isPlayingVoice || voiceQueue.length === 0) return;
-const item = voiceQueue.shift();
-isPlayingVoice = true;
-let finished = false;
-const finishItem = () => {
-if (finished) return;
-finished = true;
+try { if ("speechSynthesis" in window) window.speechSynthesis.cancel(); } catch (e) {}
+}
+
+function _playAudioInstant(phrase, langCode, token) {
+try {
+const tl = (langCode === "en") ? "en" : "am";
+const audio = new Audio(`/api/tts?tl=${tl}&text=${encodeURIComponent(phrase)}`);
+audio.preload = "auto";
+audio.volume = 1.0;
+try { audio.playbackRate = 1.08; } catch (e) {}
+activeVoiceAudio = audio;
+const done = () => {
+if (token === currentVoiceToken) {
 isPlayingVoice = false;
 if (voiceStuckWatchdog) { clearTimeout(voiceStuckWatchdog); voiceStuckWatchdog = null; }
-if (voiceQueue.length > 0 && voiceEnabled) {
-setTimeout(_playNextInQueue, 60);
 }
 };
-if (voiceStuckWatchdog) clearTimeout(voiceStuckWatchdog);
-voiceStuckWatchdog = setTimeout(finishItem, 2200);
-const done = () => finishItem();
+audio.onended = done;
+audio.onerror = done;
+const p = audio.play();
+if (p && typeof p.catch === "function") p.catch(() => done());
+} catch (e2) {
+isPlayingVoice = false;
+}
+}
 
-const langPrefix = (item.lang || "am-ET").slice(0, 2).toLowerCase();
-// Prioritize server Amharic/English TTS audio first so Amharic voice always plays reliably
+function enqueueMaleVoice(phrase, langTag = "am-ET") {
+if (!voiceEnabled || !phrase) return;
+// Cancel any previous speaking call immediately so voice never lags behind the current ball
+_stopCurrentVoiceImmediately();
+const token = currentVoiceToken;
+isPlayingVoice = true;
+voiceStuckWatchdog = setTimeout(() => {
+if (token === currentVoiceToken) isPlayingVoice = false;
+}, 1850);
+
+const langPrefix = (langTag || "am-ET").slice(0, 2).toLowerCase();
 if (langPrefix === "am") {
-_playAudioFallback(item.phrase, "am", done);
+_playAudioInstant(phrase, "am", token);
 return;
 }
 
@@ -1236,33 +1258,24 @@ const voices = window.speechSynthesis.getVoices() || [];
 const maleV = voices.find(_isDeepMaleVoice);
 const langVoice = voices.find(v => (v.lang || "").toLowerCase().startsWith(langPrefix));
 const chosenV = maleV || langVoice || null;
-const utter = new SpeechSynthesisUtterance(item.phrase);
-utter.lang = item.lang || "en-US";
-utter.pitch = 0.75;
-utter.rate = 0.98;
+const utter = new SpeechSynthesisUtterance(phrase);
+utter.lang = langTag || "en-US";
+utter.pitch = 0.78;
+utter.rate = 1.08;
 utter.volume = 1.0;
 if (chosenV) utter.voice = chosenV;
-utter.onend = done;
-utter.onerror = () => _playAudioFallback(item.phrase, langPrefix, done);
+utter.onend = () => { if (token === currentVoiceToken) isPlayingVoice = false; };
+utter.onerror = () => { if (token === currentVoiceToken) _playAudioInstant(phrase, langPrefix, token); };
 window.speechSynthesis.speak(utter);
 setTimeout(() => {
-if (!finished && (!voices || voices.length === 0)) {
-_playAudioFallback(item.phrase, langPrefix, done);
+if (token === currentVoiceToken && (!voices || voices.length === 0)) {
+_playAudioInstant(phrase, langPrefix, token);
 }
-}, 450);
+}, 300);
 return;
 }
 } catch (e) {}
-_playAudioFallback(item.phrase, langPrefix, done);
-}
-
-function enqueueMaleVoice(phrase, langTag = "am-ET") {
-if (!voiceEnabled || !phrase) return;
-if (voiceQueue.length > 3) voiceQueue = voiceQueue.slice(-2);
-voiceQueue.push({ phrase, lang: langTag });
-if (!isPlayingVoice) {
-_playNextInQueue();
-}
+_playAudioInstant(phrase, langPrefix, token);
 }
 
 function speakAnnouncement(enText, amText) {
@@ -1421,7 +1434,8 @@ const maxC = b.max_cartelas || 200;
 document.getElementById("playersVal").textContent = String(b.cartela_count);
 document.getElementById("prizeVal").textContent = `${b.net_prize_pool.toFixed(2)} ETB`;
 document.getElementById("betSelect").value = String(Math.round(b.bet_amount));
-document.getElementById("timerVal").textContent = b.phase === "selecting" ? `${b.seconds_left}s` : b.phase.toUpperCase();
+const hasWinners = (b.phase === "finished" && b.winners && b.winners.length > 0);
+document.getElementById("timerVal").textContent = b.phase === "selecting" ? `${b.seconds_left}s` : (hasWinners ? "BINGO!" : "LIVE");
 const selPanel = document.getElementById("selectPanel");
 const activeBoardPanel = document.getElementById("activeBoardPanel");
 const calledArr = b.called_numbers || [];
@@ -1429,8 +1443,8 @@ const calledSet = new Set(calledArr);
 const calls = b.called_formatted || [];
 const latestCall = calls.length ? calls[calls.length - 1] : "-";
 document.getElementById("calledCountVal").textContent = String(calledArr.length);
-const hasWinners = (b.phase === "finished" && b.winners && b.winners.length > 0);
 if (hasWinners) {
+_stopCurrentVoiceImmediately();
 const roundKey = `${b.bet_amount}_${b.round_index}_${b.winners.map(w => w.cartela_id).join(",")}`;
 if (roundKey !== shownWinnerRoundKey) {
 shownWinnerRoundKey = roundKey;
@@ -1440,9 +1454,17 @@ showMultiWinnerSpotlight(b.winners, calledSet, b.bet_amount, latestCall);
 shownWinnerRoundKey = "";
 document.getElementById("winnerSpotlight")?.classList.remove("open");
 }
-if (b.phase === "selecting") { selPanel.classList.remove("hidden"); activeBoardPanel.classList.add("hidden"); lastSpokenCall = ""; }
-else if (hasWinners) { selPanel.classList.add("hidden"); activeBoardPanel.classList.add("hidden"); }
-else { selPanel.classList.add("hidden"); activeBoardPanel.classList.remove("hidden"); }
+if (b.phase === "selecting" || (b.phase === "finished" && !hasWinners)) {
+selPanel.classList.remove("hidden");
+activeBoardPanel.classList.add("hidden");
+lastSpokenCall = "";
+} else if (hasWinners) {
+selPanel.classList.add("hidden");
+activeBoardPanel.classList.add("hidden");
+} else {
+selPanel.classList.add("hidden");
+activeBoardPanel.classList.remove("hidden");
+}
 renderCartelaGrid();
 const latestNum = calledArr.length ? calledArr[calledArr.length - 1] : null;
 document.getElementById("currentCallText").textContent = latestCall;
@@ -1478,7 +1500,7 @@ if (data.lang && data.lang !== currentLang) applyLang(data.lang); else render(da
 }).catch(() => {});
 }
 pollState();
-setInterval(pollState, 600);
+setInterval(pollState, 400);
 </script>
 </body>
 </html>
@@ -2883,6 +2905,9 @@ def api_tts():
     if not text:
         return ("", 400)
     text = text[:160]
+    cache_key = f"{tl}:{text}"
+    if cache_key in TTS_CACHE:
+        return Response(TTS_CACHE[cache_key], mimetype="audio/mpeg", headers={"Cache-Control": "public, max-age=86400"})
     q = urllib.parse.quote(text)
     tts_urls = [
         f"https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl={tl}&q={q}",
@@ -2900,6 +2925,7 @@ def api_tts():
             with urllib.request.urlopen(req, timeout=4) as resp:
                 audio_bytes = resp.read()
                 if audio_bytes and len(audio_bytes) > 200:
+                    TTS_CACHE[cache_key] = audio_bytes
                     return Response(audio_bytes, mimetype="audio/mpeg", headers={"Cache-Control": "public, max-age=86400"})
         except Exception:
             continue
@@ -3111,6 +3137,9 @@ def _ensure_webhook_once():
 
 
 threading.Thread(target=_ensure_webhook_once, daemon=True).start()
+
+TTS_CACHE: Dict[str, bytes] = {}
+
 
 
 def _keep_alive_and_webhook_loop():
