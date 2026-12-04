@@ -22,7 +22,7 @@ app = Flask(__name__)
 SELECT_DURATION_SEC = 45
 DRAW_INTERVAL_SEC = 2.0
 FINISHED_HOLD_SEC = 7.0
-WINNER_DISPLAY_SEC = 7.0
+WINNER_DISPLAY_SEC = 6.0
 MAX_CARTELAS = 200
 BINGO_STAKES = [10.0, 20.0, 30.0, 50.0, 100.0]
 COMMISSION_RATE = 0.20
@@ -487,7 +487,7 @@ def evaluate_auto_bingo(room: dict):
 
 
 GLOBAL_CLOCK_EPOCH = 1767225600.0  # Fixed global clock anchor (2026-01-01T00:00:00Z)
-DRAW_WINDOW_SEC = 75 * DRAW_INTERVAL_SEC  # 150s max draw window before auto-reset cycle
+DRAW_WINDOW_SEC = 75 * DRAW_INTERVAL_SEC  # 150s max draw window
 
 
 def _cycle_length_for_stake(stake_amt: float) -> float:
@@ -592,9 +592,16 @@ def sync_all_rooms_to_clock() -> int:
         else:
             if not room.get("winners_paid"):
                 _finalize_winners(room, room.get("winners") or [])
-            room["phase"] = "finished"
-            room["seconds_left"] = 0
-            room["remaining_pool"] = []
+            if float(phase_elapsed) >= float(WINNER_DISPLAY_SEC):
+                # Immediately return to cartela selection after 6s winner celebration
+                next_idx = int(cycle_idx) + 1
+                reset_room_for_round(room, next_idx)
+                room["phase"] = "selecting"
+                room["seconds_left"] = int(sel_dur)
+            else:
+                room["phase"] = "finished"
+                room["seconds_left"] = 0
+                room["remaining_pool"] = []
 
         gross_pool, net_pool, _ = calculate_room_prize(room)
         room["total_pot"] = gross_pool
@@ -607,7 +614,7 @@ def sync_all_rooms_to_clock() -> int:
 # ==============================================================================
 # STRICT ANTI-FRAUD DEPOSIT VERIFICATION ENGINE (CBE + TELEBIRR + DUPLICATE + ADMIN ALERT)
 # ==============================================================================
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "9035872179:AAFgRGORn5ghA5iI6OfmvgjtN2YCYUZ45-g").strip()
 WEBAPP_URL = (
     os.environ.get("WEBAPP_URL", "").strip()
     or os.environ.get("RENDER_EXTERNAL_URL", "").strip()
@@ -1181,7 +1188,7 @@ if (activeVoiceAudio) { try { activeVoiceAudio.pause(); } catch (e) {} activeVoi
 const tl = (langCode === "en") ? "en" : "am";
 const audio = new Audio(`/api/tts?tl=${tl}&text=${encodeURIComponent(phrase)}`);
 audio.volume = 1.0;
-try { audio.playbackRate = 0.95; } catch (e) {}
+try { audio.playbackRate = 0.96; } catch (e) {}
 activeVoiceAudio = audio;
 audio.onended = finishItem;
 audio.onerror = finishItem;
@@ -1212,20 +1219,26 @@ setTimeout(_playNextInQueue, 60);
 }
 };
 if (voiceStuckWatchdog) clearTimeout(voiceStuckWatchdog);
-voiceStuckWatchdog = setTimeout(finishItem, 1900);
+voiceStuckWatchdog = setTimeout(finishItem, 2200);
 const done = () => finishItem();
+
+const langPrefix = (item.lang || "am-ET").slice(0, 2).toLowerCase();
+// Prioritize server Amharic/English TTS audio first so Amharic voice always plays reliably
+if (langPrefix === "am") {
+_playAudioFallback(item.phrase, "am", done);
+return;
+}
 
 try {
 if ("speechSynthesis" in window) {
 window.speechSynthesis.resume();
 const voices = window.speechSynthesis.getVoices() || [];
 const maleV = voices.find(_isDeepMaleVoice);
-const langPrefix = (item.lang || "am-ET").slice(0, 2).toLowerCase();
 const langVoice = voices.find(v => (v.lang || "").toLowerCase().startsWith(langPrefix));
 const chosenV = maleV || langVoice || null;
 const utter = new SpeechSynthesisUtterance(item.phrase);
-utter.lang = item.lang || "am-ET";
-utter.pitch = 0.72;
+utter.lang = item.lang || "en-US";
+utter.pitch = 0.75;
 utter.rate = 0.98;
 utter.volume = 1.0;
 if (chosenV) utter.voice = chosenV;
@@ -1240,7 +1253,7 @@ _playAudioFallback(item.phrase, langPrefix, done);
 return;
 }
 } catch (e) {}
-_playAudioFallback(item.phrase, (item.lang || "am-ET").slice(0, 2).toLowerCase(), done);
+_playAudioFallback(item.phrase, langPrefix, done);
 }
 
 function enqueueMaleVoice(phrase, langTag = "am-ET") {
@@ -1279,6 +1292,12 @@ voiceQueue = [];
 isPlayingVoice = false;
 if (activeVoiceAudio) { try { activeVoiceAudio.pause(); } catch (e) {} }
 try { if ("speechSynthesis" in window) window.speechSynthesis.cancel(); } catch (e) {}
+} else if (latestState && latestState.bingo) {
+const calls = latestState.bingo.called_formatted || [];
+if (calls.length) {
+lastSpokenCall = "";
+speakCall(calls[calls.length - 1]);
+}
 }
 }
 function applyLang(lang) {
@@ -1384,7 +1403,13 @@ cardsGrid.appendChild(item);
 card.appendChild(cardsGrid);
 overlay.classList.add("open");
 if (winnerHideTimer) clearTimeout(winnerHideTimer);
-winnerHideTimer = setTimeout(() => { overlay.classList.remove("open"); }, 7000);
+winnerHideTimer = setTimeout(() => {
+overlay.classList.remove("open");
+const selP = document.getElementById("selectPanel");
+const actP = document.getElementById("activeBoardPanel");
+if (selP) selP.classList.remove("hidden");
+if (actP) actP.classList.add("hidden");
+}, 6000);
 }
 function render(state) {
 latestState = state;
@@ -1826,6 +1851,7 @@ def _send_invite_card(chat_id, tg_uid: str, user: dict):
     if not clean_bot or clean_bot.upper() == "BOT_USERNAME":
         clean_bot = "ethio_keno_play_26_bot"
     link = f"https://t.me/{clean_bot}?start=inv_{safe_uid}"
+    share_url = f"https://t.me/share/url?url={urllib.parse.quote(link)}&text={urllib.parse.quote('🎮 Ethio-Bingo ይጫወቱ እና ቦነስ ያግኙ!')}"
     invited_list = user.get("invited_users") or []
     total_invited = len(invited_list)
     earned_etb = total_invited * REFERRAL_BONUS_ETB
@@ -1844,6 +1870,7 @@ def _send_invite_card(chat_id, tg_uid: str, user: dict):
             "disable_web_page_preview": True,
             "reply_markup": {
                 "inline_keyboard": [
+                    [{"text": "📤 Share Invite Link", "url": share_url}],
                     [{"text": "🔗 Open Invite Link", "url": link}],
                     [{"text": "🏠 Main Menu", "callback_data": "main_menu"}],
                 ]
