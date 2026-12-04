@@ -1,0 +1,379 @@
+import math
+import random
+import threading
+import time
+from typing import Dict, List, Optional, Tuple
+
+from config import (
+    BINGO_STAKES,
+    COMMISSION_RATE,
+    DRAW_INTERVAL_SEC,
+    MAX_CARTELAS,
+    SELECT_DURATION_SEC,
+    STAKE_SELECT_DURATIONS,
+    WINNER_DISPLAY_SEC,
+)
+
+WALLET_LOCK = threading.RLock()
+ROOM_LOCK = threading.RLock()
+
+USERS: Dict[str, dict] = {
+    "user_demo": {
+        "user_id": "user_demo",
+        "name": "Enyachew Amerga",
+        "phone": "0944123180",
+        "wallet_balance": 100.0,
+        "started": True,
+        "registered": True,
+        "welcome_bonus_claimed": True,
+        "invited_by": None,
+        "referral_bonus_given": False,
+        "invited_users": [],
+        "history": [],
+    },
+}
+
+WITHDRAW_REQUESTS: List[dict] = []
+
+
+def get_select_duration_for_stake(bet_amount: float) -> int:
+    return STAKE_SELECT_DURATIONS.get(float(bet_amount), SELECT_DURATION_SEC)
+
+
+def generate_cartela_board(cartela_id: int) -> List[List[Optional[int]]]:
+    rng = random.Random(cartela_id * 1009 + 77)
+    cols = [
+        rng.sample(range(1, 16), 5),
+        rng.sample(range(16, 31), 5),
+        rng.sample(range(31, 46), 5),
+        rng.sample(range(46, 61), 5),
+        rng.sample(range(61, 76), 5),
+    ]
+    cols[2][2] = None
+    return [[cols[c][r] for c in range(5)] for r in range(5)]
+
+
+CARTELAS: Dict[int, List[List[Optional[int]]]] = {
+    cid: generate_cartela_board(cid) for cid in range(1, MAX_CARTELAS + 1)
+}
+
+
+def check_bingo_win(board: List[List[Optional[int]]], marked_set: set) -> Tuple[bool, List[Tuple[int, int]]]:
+    def is_marked(r: int, c: int) -> bool:
+        val = board[r][c]
+        return val is None or val in marked_set
+
+    for r in range(5):
+        if all(is_marked(r, c) for c in range(5)):
+            return True, [(r, c) for c in range(5)]
+    for c in range(5):
+        if all(is_marked(r, c) for r in range(5)):
+            return True, [(r, c) for r in range(5)]
+    if all(is_marked(i, i) for i in range(5)):
+        return True, [(i, i) for i in range(5)]
+    if all(is_marked(i, 4 - i) for i in range(5)):
+        return True, [(i, 4 - i) for i in range(5)]
+    corners = [(0, 0), (0, 4), (4, 0), (4, 4)]
+    if all(is_marked(r, c) for r, c in corners):
+        return True, corners
+    cross = [(2, 0), (2, 1), (2, 2), (2, 3), (2, 4), (0, 2), (1, 2), (3, 2), (4, 2)]
+    if all(is_marked(r, c) for r, c in cross):
+        return True, cross
+    return False, []
+
+
+def format_call(num: int) -> str:
+    if 1 <= num <= 15:
+        return f"B-{num}"
+    elif 16 <= num <= 30:
+        return f"I-{num}"
+    elif 31 <= num <= 45:
+        return f"N-{num}"
+    elif 46 <= num <= 60:
+        return f"G-{num}"
+    else:
+        return f"O-{num}"
+
+
+def record_history(user_id: str, title: str, amount_delta: float, note: str = ""):
+    with WALLET_LOCK:
+        u = USERS.get(user_id)
+        if not u:
+            return
+        u.setdefault("history", []).append(
+            {
+                "time": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "title": title,
+                "amount_delta": amount_delta,
+                "note": note,
+            }
+        )
+
+
+def adjust_wallet_safe(user_id: str, delta: float, title: str, note: str = "") -> Tuple[bool, float]:
+    with WALLET_LOCK:
+        u = get_user(user_id)
+        new_bal = round(float(u["wallet_balance"]) + float(delta), 2)
+        if new_bal < 0:
+            return False, float(u["wallet_balance"])
+        u["wallet_balance"] = new_bal
+        record_history(user_id, title, delta, note)
+        return True, new_bal
+
+
+def get_user(user_id: str, name: Optional[str] = None, username: Optional[str] = None) -> dict:
+    with WALLET_LOCK:
+        if user_id not in USERS:
+            USERS[user_id] = {
+                "user_id": user_id,
+                "name": name or "",
+                "username": (username or "").lstrip("@").lower(),
+                "phone": "",
+                "wallet_balance": 0.0,
+                "started": False,
+                "registered": False,
+                "welcome_bonus_claimed": False,
+                "invited_by": None,
+                "referral_bonus_given": False,
+                "invited_users": [],
+                "history": [],
+            }
+        else:
+            if name:
+                USERS[user_id]["name"] = name
+            if username:
+                USERS[user_id]["username"] = username.lstrip("@").lower()
+        return USERS[user_id]
+
+
+def find_user_by_phone_or_username(target: str) -> Optional[dict]:
+    clean = (target or "").strip()
+    if not clean:
+        return None
+    norm = clean.replace(" ", "").replace("-", "").lstrip("+")
+    local_09 = ("0" + norm[3:]) if (norm.startswith("251") and len(norm) >= 12) else norm
+    uname_target = clean.lstrip("@").lower()
+    with WALLET_LOCK:
+        if uname_target and not uname_target.isdigit():
+            for u in USERS.values():
+                u_uname = (u.get("username") or "").lstrip("@").lower()
+                if u_uname and u_uname == uname_target:
+                    return u
+        for u in USERS.values():
+            uphone = (u.get("phone") or "").replace(" ", "").replace("-", "").lstrip("+")
+            u_local = ("0" + uphone[3:]) if (uphone.startswith("251") and len(uphone) >= 12) else uphone
+            if uphone and (uphone == norm or uphone == local_09 or u_local == norm or u_local == local_09):
+                return u
+    return None
+
+
+def make_bingo_room(bet_amount: float, round_index: int = 0) -> dict:
+    rng = random.SystemRandom()
+    pool = list(range(1, 76))
+    rng.shuffle(pool)
+    return {
+        "bet_amount": bet_amount,
+        "round_index": round_index,
+        "mode": "automatic",
+        "phase": "selecting",
+        "taken_cartelas": {},
+        "called_numbers": [],
+        "remaining_pool": pool,
+        "winners": [],
+        "winners_paid": False,
+        "total_pot": 0.0,
+        "net_prize_pool": 0.0,
+        "phase_started_at": time.time(),
+        "draw_pool": pool,
+    }
+
+
+BINGO_ROOMS: Dict[float, dict] = {stake: make_bingo_room(stake, 0) for stake in BINGO_STAKES}
+BINGO_ACTIVE_BET = {"bet": 10.0}
+CURRENT_LANG = {"code": "am"}
+
+
+def get_current_bingo_room() -> dict:
+    bet = BINGO_ACTIVE_BET["bet"]
+    if bet not in BINGO_ROOMS:
+        BINGO_ROOMS[bet] = make_bingo_room(bet, 0)
+    return BINGO_ROOMS[bet]
+
+
+def calculate_room_prize(room: dict) -> Tuple[float, float, int]:
+    cartela_count = len(room["taken_cartelas"])
+    bet = room["bet_amount"]
+    gross_pool = round(cartela_count * bet, 2)
+    if cartela_count == 0:
+        return 0.0, 0.0, 0
+    net_pool = round(gross_pool * (1.0 - COMMISSION_RATE), 2)
+    return gross_pool, net_pool, cartela_count
+
+
+def reset_room_for_round(room: dict, round_index: int):
+    rng = random.SystemRandom()
+    pool = list(range(1, 76))
+    rng.shuffle(pool)
+    room["round_index"] = round_index
+    room["phase"] = "selecting"
+    room["taken_cartelas"] = {}
+    room["called_numbers"] = []
+    room["remaining_pool"] = pool
+    room["winners"] = []
+    room["winners_paid"] = False
+    room["total_pot"] = 0.0
+    room["net_prize_pool"] = 0.0
+    room["phase_started_at"] = time.time()
+    room["draw_pool"] = pool
+
+
+def _finalize_winners(room: dict, winning_entries: List[dict]):
+    gross_pool, net_pool, _ = calculate_room_prize(room)
+    room["total_pot"] = gross_pool
+    room["net_prize_pool"] = net_pool
+    if winning_entries and not room["winners_paid"]:
+        share = round(net_pool / len(winning_entries), 2)
+        win_call = format_call(room["called_numbers"][-1]) if room["called_numbers"] else "-"
+        for entry in winning_entries:
+            entry["prize_won"] = share
+            entry["bet_amount"] = room["bet_amount"]
+            entry["winning_call"] = win_call
+            adjust_wallet_safe(
+                entry["user_id"],
+                share,
+                f"ቢንጎ Win (#{entry['cartela_id']})",
+                f"{room['bet_amount']} ETB",
+            )
+        room["winners"] = winning_entries
+        room["winners_paid"] = True
+    elif not winning_entries and not room["winners_paid"] and room["taken_cartelas"]:
+        for cid, holder in room["taken_cartelas"].items():
+            paid_bet = float(holder.get("paid_bet", room["bet_amount"]))
+            adjust_wallet_safe(holder["user_id"], paid_bet, f"Refund (#{cid})", "No winner in 75 balls")
+        room["winners_paid"] = True
+    room["phase"] = "finished"
+    room["finished_at"] = time.time()
+    room["remaining_pool"] = []
+
+
+def evaluate_auto_bingo(room: dict):
+    called_set = set(room["called_numbers"])
+    winning_entries = []
+    for cid, holder in room["taken_cartelas"].items():
+        won, line_coords = check_bingo_win(CARTELAS[cid], called_set)
+        if won:
+            winning_entries.append(
+                {
+                    "cartela_id": cid,
+                    "user_id": holder["user_id"],
+                    "user_name": holder["user_name"],
+                    "line_coords": line_coords,
+                    "board": CARTELAS[cid],
+                }
+            )
+    if winning_entries or not room["remaining_pool"]:
+        _finalize_winners(room, winning_entries)
+
+
+def sync_all_rooms_to_clock() -> int:
+    with ROOM_LOCK:
+        now = time.time()
+        active_bet = BINGO_ACTIVE_BET.get("bet", 10.0)
+        active_seconds_left = 0
+        for stake_amt, room in BINGO_ROOMS.items():
+            sel_dur = int(get_select_duration_for_stake(stake_amt))
+            room["select_duration"] = sel_dur
+            if not room.get("phase_started_at"):
+                room["phase_started_at"] = now
+                room["phase"] = "selecting"
+                room["seconds_left"] = sel_dur
+
+            phase = room.get("phase", "selecting")
+            elapsed = max(0.0, now - float(room["phase_started_at"]))
+
+            if phase == "selecting":
+                if elapsed >= float(sel_dur):
+                    room["phase"] = "drawing"
+                    room["phase_started_at"] = now
+                    room["seconds_left"] = 0
+                    room["called_numbers"] = []
+                    room["winners"] = []
+                    room["winners_paid"] = False
+                    rng = random.SystemRandom()
+                    pool = list(range(1, 76))
+                    rng.shuffle(pool)
+                    room["draw_pool"] = pool
+                    first_num = pool[0]
+                    room["called_numbers"] = [first_num]
+                    room["remaining_pool"] = pool[1:]
+                    evaluate_auto_bingo(room)
+                    if room.get("phase") == "finished":
+                        room["phase_started_at"] = now
+                else:
+                    room["seconds_left"] = max(1, int(math.ceil(float(sel_dur) - elapsed)))
+
+            elif phase == "drawing":
+                room["seconds_left"] = 0
+                pool = room.get("draw_pool")
+                if not pool or len(pool) != 75:
+                    rng = random.SystemRandom()
+                    pool = list(range(1, 76))
+                    rng.shuffle(pool)
+                    room["draw_pool"] = pool
+
+                target_draws = min(75, int(elapsed // DRAW_INTERVAL_SEC) + 1)
+                current_count = len(room.get("called_numbers") or [])
+                if target_draws > current_count:
+                    called = list(room.get("called_numbers") or [])
+                    for idx_ball in range(current_count, target_draws):
+                        num = pool[idx_ball]
+                        called.append(num)
+                        called_set = set(called)
+                        winning_entries = []
+                        for cid, holder in room["taken_cartelas"].items():
+                            won, line_coords = check_bingo_win(CARTELAS[cid], called_set)
+                            if won:
+                                winning_entries.append(
+                                    {
+                                        "cartela_id": cid,
+                                        "user_id": holder["user_id"],
+                                        "user_name": holder["user_name"],
+                                        "line_coords": line_coords,
+                                        "board": CARTELAS[cid],
+                                    }
+                                )
+                        if winning_entries:
+                            room["called_numbers"] = called
+                            room["remaining_pool"] = pool[idx_ball + 1 :]
+                            _finalize_winners(room, winning_entries)
+                            room["phase"] = "finished"
+                            room["phase_started_at"] = now
+                            room["finished_at"] = now
+                            break
+                    if room.get("phase") == "drawing":
+                        room["called_numbers"] = called
+                        room["remaining_pool"] = pool[target_draws:]
+                        if target_draws >= 75:
+                            _finalize_winners(room, [])
+                            room["phase"] = "finished"
+                            room["phase_started_at"] = now
+                            room["finished_at"] = now
+
+            else:
+                room["seconds_left"] = 0
+                if not room.get("winners_paid"):
+                    _finalize_winners(room, room.get("winners") or [])
+                if elapsed >= float(WINNER_DISPLAY_SEC):
+                    next_idx = int(room.get("round_index", 0)) + 1
+                    reset_room_for_round(room, next_idx)
+                    room["phase"] = "selecting"
+                    room["seconds_left"] = int(sel_dur)
+                    room["phase_started_at"] = now
+                    room["finished_at"] = None
+
+            gross_pool, net_pool, _ = calculate_room_prize(room)
+            room["total_pot"] = gross_pool
+            room["net_prize_pool"] = net_pool
+            if float(stake_amt) == float(active_bet):
+                active_seconds_left = int(room.get("seconds_left") or 0)
+        return active_seconds_left
