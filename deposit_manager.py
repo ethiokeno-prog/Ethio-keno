@@ -159,17 +159,10 @@ def verify_receipt_with_retry(
     expected_amount: float = 0.0,
     max_wait_sec: float = 90.0,
 ) -> Tuple[bool, str, bool]:
-    """
-    Thoroughly checks CBE and Telebirr receipt lookup (or TX_VERIFY_API_URL)
-    with retry up to max_wait_sec (e.g. up to 90s / ~1-2 min), validating
-    transaction existence, receiver account, and transferred amount.
-    Returns: (is_valid, reason_text, should_warn_fraud)
-    """
     clean_tx = (tx_id or "").strip().upper()
     url_to_check = (receipt_url or "").strip()
     expected_acct = _expected_account(bank)
 
-    # 1. Check receiver account mismatch if detected in provided text/QR/OCR
     found_acct = _detect_receiver_account_in_text(combined_text)
     if expected_acct and found_acct:
         exp_digits = "".join(ch for ch in expected_acct if ch.isdigit())
@@ -229,6 +222,8 @@ def verify_receipt_with_retry(
                             "does not exist",
                             "invalid transaction",
                             "invalid receipt",
+                            "failed",
+                            "error",
                         ]
                         if any(m in low for m in not_found_markers) and (
                             not clean_tx or clean_tx.lower() not in low
@@ -252,7 +247,14 @@ def verify_receipt_with_retry(
                                 "sender",
                             ]
                         )
-                        if has_tx_match or has_receipt_signals:
+
+                        # Fake/invalid FT IDs must never pass unless explicitly verified with genuine receipt details
+                        if clean_tx and not has_tx_match:
+                            last_reason = f"ትራንዛክሽን ({clean_tx}) በባንክ ደረሰኝ ቼክ ላይ አልተረጋገጠም።"
+                            last_should_warn = True
+                            continue
+
+                        if has_tx_match and has_receipt_signals:
                             if expected_acct:
                                 acct_low = expected_acct.lower()
                                 digits_only = "".join(ch for ch in expected_acct if ch.isdigit())
@@ -330,11 +332,7 @@ class DepositController:
                 )
 
             qr_payload = decode_qr_from_image_bytes(raw_img_bytes) if raw_img_bytes else ""
-            ocr_payload = (
-                extract_ocr_text_from_image_bytes(raw_img_bytes)
-                if (raw_img_bytes and not qr_payload)
-                else ""
-            )
+            ocr_payload = extract_ocr_text_from_image_bytes(raw_img_bytes) if raw_img_bytes else ""
             combined_text = " ".join(
                 [p for p in [receipt_text, qr_payload, ocr_payload] if p]
             ).strip()
@@ -344,7 +342,7 @@ class DepositController:
 
             if not tx_id and not receipt_url:
                 strikes, banned = record_fraud_strike_db(
-                    user_id, f"Invalid proof: {(receipt_text or 'empty')[:80]}"
+                    user_id, f"Invalid proof: {(receipt_text or screenshot_name or 'empty')[:80]}"
                 )
                 log_security_event(
                     "INVALID_PROOF", user_id=user_id, details=(receipt_text or screenshot_name)[:120]
@@ -439,6 +437,19 @@ class DepositController:
                     f"{detail}{warn_block}",
                     {"sha_hex": sha_hex, "qr_data": qr_payload, "strike_count": strikes, "banned": banned},
                 )
+
+            VERIFIED_RECEIPTS[proof_key] = {
+                "user_id": user_id,
+                "bank": bank,
+                "amount": amount,
+                "time": time.time(),
+            }
+            if sha_hex:
+                USED_IMAGE_HASHES[sha_hex] = {
+                    "user_id": user_id,
+                    "proof_key": proof_key,
+                    "time": time.time(),
+                }
 
             return (
                 "VERIFIED",
