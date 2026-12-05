@@ -7,12 +7,13 @@ from typing import Dict, List, Optional, Tuple
 from config import (
     BINGO_STAKES,
     COMMISSION_RATE,
-    DRAW_INTERVAL_SEC,
     MAX_CARTELAS,
     SELECT_DURATION_SEC,
     STAKE_SELECT_DURATIONS,
     WINNER_DISPLAY_SEC,
 )
+
+FAST_DRAW_INTERVAL_SEC = 1.0
 
 WALLET_LOCK = threading.RLock()
 ROOM_LOCK = threading.RLock()
@@ -260,7 +261,7 @@ def evaluate_auto_bingo(room: dict):
     called_set = set(room["called_numbers"])
     winning_entries = []
     for cid, holder in room["taken_cartelas"].items():
-        won, line_coords = check_bingo_win(CARTELAS[cid], called_set)
+        won, line_coords = check_bingo_win(CARTELAS[int(cid)], called_set)
         if won:
             winning_entries.append(
                 {
@@ -268,7 +269,7 @@ def evaluate_auto_bingo(room: dict):
                     "user_id": holder["user_id"],
                     "user_name": holder["user_name"],
                     "line_coords": line_coords,
-                    "board": CARTELAS[cid],
+                    "board": CARTELAS[int(cid)],
                 }
             )
     if winning_entries or not room["remaining_pool"]:
@@ -309,6 +310,7 @@ def sync_all_rooms_to_clock() -> int:
                     evaluate_auto_bingo(room)
                     if room.get("phase") == "finished":
                         room["phase_started_at"] = now
+                        room["finished_at"] = now
                 else:
                     room["seconds_left"] = max(1, int(math.ceil(float(sel_dur) - elapsed)))
 
@@ -321,7 +323,7 @@ def sync_all_rooms_to_clock() -> int:
                     rng.shuffle(pool)
                     room["draw_pool"] = pool
 
-                target_draws = min(75, int(elapsed // DRAW_INTERVAL_SEC) + 1)
+                target_draws = min(75, int(elapsed // FAST_DRAW_INTERVAL_SEC) + 1)
                 current_count = len(room.get("called_numbers") or [])
                 if target_draws > current_count:
                     called = list(room.get("called_numbers") or [])
@@ -331,7 +333,7 @@ def sync_all_rooms_to_clock() -> int:
                         called_set = set(called)
                         winning_entries = []
                         for cid, holder in room["taken_cartelas"].items():
-                            won, line_coords = check_bingo_win(CARTELAS[cid], called_set)
+                            won, line_coords = check_bingo_win(CARTELAS[int(cid)], called_set)
                             if won:
                                 winning_entries.append(
                                     {
@@ -339,7 +341,7 @@ def sync_all_rooms_to_clock() -> int:
                                         "user_id": holder["user_id"],
                                         "user_name": holder["user_name"],
                                         "line_coords": line_coords,
-                                        "board": CARTELAS[cid],
+                                        "board": CARTELAS[int(cid)],
                                     }
                                 )
                         if winning_entries:
