@@ -13,7 +13,8 @@ from config import (
     WINNER_DISPLAY_SEC,
 )
 
-FAST_DRAW_INTERVAL_SEC = 1.0
+DRAW_STEP_SEC = 3.0
+FAST_DRAW_INTERVAL_SEC = DRAW_STEP_SEC
 
 WALLET_LOCK = threading.RLock()
 ROOM_LOCK = threading.RLock()
@@ -168,14 +169,19 @@ def find_user_by_phone_or_username(target: str) -> Optional[dict]:
     return None
 
 
-def make_bingo_room(bet_amount: float, round_index: int = 0) -> dict:
-    rng = random.SystemRandom()
+def _fresh_shuffled_pool() -> List[int]:
     pool = list(range(1, 76))
-    rng.shuffle(pool)
+    random.SystemRandom().shuffle(pool)
+    return pool
+
+
+def make_bingo_room(bet_amount: float, round_index: int = 0) -> dict:
+    now = time.time()
+    pool = _fresh_shuffled_pool()
     return {
         "bet_amount": bet_amount,
         "round_index": round_index,
-        "mode": "automatic",
+        "mode": "manual",
         "phase": "selecting",
         "taken_cartelas": {},
         "called_numbers": [],
@@ -184,8 +190,10 @@ def make_bingo_room(bet_amount: float, round_index: int = 0) -> dict:
         "winners_paid": False,
         "total_pot": 0.0,
         "net_prize_pool": 0.0,
-        "phase_started_at": time.time(),
+        "phase_started_at": now,
+        "next_draw_at": now + DRAW_STEP_SEC,
         "draw_pool": pool,
+        "blocked_bingo_users": [],
     }
 
 
@@ -212,9 +220,8 @@ def calculate_room_prize(room: dict) -> Tuple[float, float, int]:
 
 
 def reset_room_for_round(room: dict, round_index: int):
-    rng = random.SystemRandom()
-    pool = list(range(1, 76))
-    rng.shuffle(pool)
+    now = time.time()
+    pool = _fresh_shuffled_pool()
     room["round_index"] = round_index
     room["phase"] = "selecting"
     room["taken_cartelas"] = {}
@@ -224,17 +231,41 @@ def reset_room_for_round(room: dict, round_index: int):
     room["winners_paid"] = False
     room["total_pot"] = 0.0
     room["net_prize_pool"] = 0.0
-    room["phase_started_at"] = time.time()
+    room["phase_started_at"] = now
+    room["next_draw_at"] = now + DRAW_STEP_SEC
     room["draw_pool"] = pool
+    room["blocked_bingo_users"] = []
 
 
-def _finalize_winners(room: dict, winning_entries: List[dict]):
+def _find_winning_entries(room: dict, called_numbers: List[int]) -> List[dict]:
+    called_set = set(called_numbers)
+    winning_entries = []
+    for cid, holder in (room.get("taken_cartelas") or {}).items():
+        board = CARTELAS.get(int(cid))
+        if not board:
+            continue
+        won, line_coords = check_bingo_win(board, called_set)
+        if won:
+            winning_entries.append(
+                {
+                    "cartela_id": int(cid),
+                    "user_id": holder["user_id"],
+                    "user_name": holder.get("user_name") or holder["user_id"],
+                    "line_coords": line_coords,
+                    "board": board,
+                }
+            )
+    return winning_entries
+
+
+def _finalize_winners(room: dict, winning_entries: List[dict], now_ts: Optional[float] = None):
+    now = float(now_ts if now_ts is not None else time.time())
     gross_pool, net_pool, _ = calculate_room_prize(room)
     room["total_pot"] = gross_pool
     room["net_prize_pool"] = net_pool
-    if winning_entries and not room["winners_paid"]:
+    if winning_entries and not room.get("winners_paid"):
         share = round(net_pool / len(winning_entries), 2)
-        win_call = format_call(room["called_numbers"][-1]) if room["called_numbers"] else "-"
+        win_call = format_call(room["called_numbers"][-1]) if room.get("called_numbers") else "-"
         for entry in winning_entries:
             entry["prize_won"] = share
             entry["bet_amount"] = room["bet_amount"]
@@ -247,33 +278,36 @@ def _finalize_winners(room: dict, winning_entries: List[dict]):
             )
         room["winners"] = winning_entries
         room["winners_paid"] = True
-    elif not winning_entries and not room["winners_paid"] and room["taken_cartelas"]:
+    elif not winning_entries and not room.get("winners_paid") and room.get("taken_cartelas"):
         for cid, holder in room["taken_cartelas"].items():
             paid_bet = float(holder.get("paid_bet", room["bet_amount"]))
             adjust_wallet_safe(holder["user_id"], paid_bet, f"Refund (#{cid})", "No winner in 75 balls")
         room["winners_paid"] = True
     room["phase"] = "finished"
-    room["finished_at"] = time.time()
+    room["finished_at"] = now
+    room["phase_started_at"] = now
     room["remaining_pool"] = []
 
 
-def evaluate_auto_bingo(room: dict):
-    called_set = set(room["called_numbers"])
-    winning_entries = []
-    for cid, holder in room["taken_cartelas"].items():
-        won, line_coords = check_bingo_win(CARTELAS[int(cid)], called_set)
-        if won:
-            winning_entries.append(
-                {
-                    "cartela_id": cid,
-                    "user_id": holder["user_id"],
-                    "user_name": holder["user_name"],
-                    "line_coords": line_coords,
-                    "board": CARTELAS[int(cid)],
-                }
-            )
-    if winning_entries or not room["remaining_pool"]:
-        _finalize_winners(room, winning_entries)
+def evaluate_auto_bingo(room: dict, now_ts: Optional[float] = None):
+    winning_entries = _find_winning_entries(room, room.get("called_numbers") or [])
+    if winning_entries or not room.get("remaining_pool"):
+        _finalize_winners(room, winning_entries, now_ts=now_ts)
+
+
+def _start_drawing_immediately(room: dict, now: float):
+    pool = _fresh_shuffled_pool()
+    first_num = pool[0]
+    room["phase"] = "drawing"
+    room["phase_started_at"] = now
+    room["next_draw_at"] = now + DRAW_STEP_SEC
+    room["seconds_left"] = 0
+    room["winners"] = []
+    room["winners_paid"] = False
+    room["draw_pool"] = pool
+    room["called_numbers"] = [first_num]
+    room["remaining_pool"] = pool[1:]
+    evaluate_auto_bingo(room, now_ts=now)
 
 
 def sync_all_rooms_to_clock() -> int:
@@ -286,6 +320,7 @@ def sync_all_rooms_to_clock() -> int:
             room["select_duration"] = sel_dur
             if not room.get("phase_started_at"):
                 room["phase_started_at"] = now
+                room["next_draw_at"] = now + DRAW_STEP_SEC
                 room["phase"] = "selecting"
                 room["seconds_left"] = sel_dur
 
@@ -294,77 +329,50 @@ def sync_all_rooms_to_clock() -> int:
 
             if phase == "selecting":
                 if elapsed >= float(sel_dur):
-                    room["phase"] = "drawing"
-                    room["phase_started_at"] = now
-                    room["seconds_left"] = 0
-                    room["called_numbers"] = []
-                    room["winners"] = []
-                    room["winners_paid"] = False
-                    rng = random.SystemRandom()
-                    pool = list(range(1, 76))
-                    rng.shuffle(pool)
-                    room["draw_pool"] = pool
-                    first_num = pool[0]
-                    room["called_numbers"] = [first_num]
-                    room["remaining_pool"] = pool[1:]
-                    evaluate_auto_bingo(room)
-                    if room.get("phase") == "finished":
-                        room["phase_started_at"] = now
-                        room["finished_at"] = now
+                    _start_drawing_immediately(room, now)
                 else:
                     room["seconds_left"] = max(1, int(math.ceil(float(sel_dur) - elapsed)))
 
             elif phase == "drawing":
                 room["seconds_left"] = 0
-                pool = room.get("draw_pool")
-                if not pool or len(pool) != 75:
-                    rng = random.SystemRandom()
-                    pool = list(range(1, 76))
-                    rng.shuffle(pool)
-                    room["draw_pool"] = pool
+                # Check if already won on current called numbers
+                existing_wins = _find_winning_entries(room, room.get("called_numbers") or [])
+                if existing_wins:
+                    _finalize_winners(room, existing_wins, now_ts=now)
+                else:
+                    pool = room.get("draw_pool")
+                    if not pool or len(pool) != 75:
+                        pool = _fresh_shuffled_pool()
+                        room["draw_pool"] = pool
 
-                target_draws = min(75, int(elapsed // FAST_DRAW_INTERVAL_SEC) + 1)
-                current_count = len(room.get("called_numbers") or [])
-                if target_draws > current_count:
                     called = list(room.get("called_numbers") or [])
-                    for idx_ball in range(current_count, target_draws):
-                        num = pool[idx_ball]
-                        called.append(num)
-                        called_set = set(called)
-                        winning_entries = []
-                        for cid, holder in room["taken_cartelas"].items():
-                            won, line_coords = check_bingo_win(CARTELAS[int(cid)], called_set)
-                            if won:
-                                winning_entries.append(
-                                    {
-                                        "cartela_id": cid,
-                                        "user_id": holder["user_id"],
-                                        "user_name": holder["user_name"],
-                                        "line_coords": line_coords,
-                                        "board": CARTELAS[int(cid)],
-                                    }
-                                )
-                        if winning_entries:
-                            room["called_numbers"] = called
-                            room["remaining_pool"] = pool[idx_ball + 1 :]
-                            _finalize_winners(room, winning_entries)
-                            room["phase"] = "finished"
-                            room["phase_started_at"] = now
-                            room["finished_at"] = now
-                            break
-                    if room.get("phase") == "drawing":
+                    if not called:
+                        called = [pool[0]]
                         room["called_numbers"] = called
-                        room["remaining_pool"] = pool[target_draws:]
-                        if target_draws >= 75:
-                            _finalize_winners(room, [])
-                            room["phase"] = "finished"
-                            room["phase_started_at"] = now
-                            room["finished_at"] = now
+                        room["remaining_pool"] = pool[1:]
+                        room["next_draw_at"] = now + DRAW_STEP_SEC
+                        wins_first = _find_winning_entries(room, called)
+                        if wins_first:
+                            _finalize_winners(room, wins_first, now_ts=now)
+
+                    next_at = float(room.get("next_draw_at") or (now + DRAW_STEP_SEC))
+                    # Draw at most 1 ball per tick when due so speed stays steady and never rushes
+                    if room.get("phase") == "drawing" and now >= next_at and len(called) < 75:
+                        next_num = pool[len(called)]
+                        called.append(next_num)
+                        room["called_numbers"] = called
+                        room["remaining_pool"] = pool[len(called):]
+                        room["next_draw_at"] = now + DRAW_STEP_SEC
+                        wins_now = _find_winning_entries(room, called)
+                        if wins_now:
+                            _finalize_winners(room, wins_now, now_ts=now)
+                        elif len(called) >= 75:
+                            _finalize_winners(room, [], now_ts=now)
 
             else:
                 room["seconds_left"] = 0
                 if not room.get("winners_paid"):
-                    _finalize_winners(room, room.get("winners") or [])
+                    _finalize_winners(room, room.get("winners") or [], now_ts=now)
                 if elapsed >= float(WINNER_DISPLAY_SEC):
                     next_idx = int(room.get("round_index", 0)) + 1
                     reset_room_for_round(room, next_idx)
