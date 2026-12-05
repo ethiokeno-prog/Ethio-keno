@@ -412,7 +412,7 @@ const tl = (langCode === "en") ? "en" : "am";
 const audio = new Audio(`/api/tts?tl=${tl}&text=${encodeURIComponent(phrase)}`);
 audio.preload = "auto";
 audio.volume = 1.0;
-try { audio.playbackRate = 1.08; } catch (e) {}
+try { audio.playbackRate = 1.0; } catch (e) {}
 activeVoiceAudio = audio;
 const done = () => {
 if (token === currentVoiceToken) {
@@ -436,7 +436,7 @@ const token = currentVoiceToken;
 isPlayingVoice = true;
 voiceStuckWatchdog = setTimeout(() => {
 if (token === currentVoiceToken) isPlayingVoice = false;
-}, 1850);
+}, 2200);
 
 const langPrefix = (langTag || "am-ET").slice(0, 2).toLowerCase();
 if (langPrefix === "am") {
@@ -588,7 +588,8 @@ card.appendChild(ballWrap);
 const cardsGrid = document.createElement("div"); cardsGrid.className = "winners-cards-grid";
 winners.forEach((w, idx) => {
 const item = document.createElement("div"); item.className = "winner-item-box";
-item.innerHTML = `<div class="winner-item-hdr"><div>#${idx + 1} 👤<br>Name: ${w.user_name}</div><div class="winner-item-won">Bet ${Number(w.bet_amount || betAmount || 10).toFixed(0)} ·<br>Won ${Number(w.prize_won || 0).toFixed(0)} ETB</div></div>`;
+const winCallStr = w.winning_call || winNum || "-";
+item.innerHTML = `<div class="winner-item-hdr"><div>#${idx + 1} 👤 <b>${w.user_name}</b><br>🎯 በቁጥር: <b>${winCallStr}</b> · ካርቴላ #${w.cartela_id}</div><div class="winner-item-won">መደብ ${Number(w.bet_amount || betAmount || 10).toFixed(0)} ETB<br>🏆 አሸነፈ: <b>${Number(w.prize_won || 0).toFixed(2)} ETB</b></div></div>`;
 const winSet = new Set((w.line_coords || []).map(pt => `${pt[0]},${pt[1]}`));
 if (w.board) item.appendChild(build5x5BoardElement(w.board, calledSet, winSet));
 const foot = document.createElement("div"); foot.className = "winner-cartela-foot"; foot.textContent = `Cartela #: ${w.cartela_id}`;
@@ -605,7 +606,7 @@ const actP = document.getElementById("activeBoardPanel");
 if (selP) selP.classList.remove("hidden");
 if (actP) actP.classList.add("hidden");
 pollState();
-}, 7000);
+}, 6500);
 }
 function render(state) {
 latestState = state;
@@ -617,8 +618,8 @@ const maxC = b.max_cartelas || 200;
 document.getElementById("playersVal").textContent = String(b.cartela_count);
 document.getElementById("prizeVal").textContent = `${b.net_prize_pool.toFixed(2)} ETB`;
 document.getElementById("betSelect").value = String(Math.round(b.bet_amount));
-const hasWinners = (b.phase === "bingo_celebration" && b.winners && b.winners.length > 0);
-document.getElementById("timerVal").textContent = b.phase === "selecting" ? `${b.seconds_left}s` : (hasWinners ? "BINGO!" : "LIVE");
+const hasWinners = ((b.phase === "finished" || b.phase === "bingo_celebration") && b.winners && b.winners.length > 0);
+document.getElementById("timerVal").textContent = b.phase === "selecting" ? `${b.seconds_left}s` : "BINGO!";
 const selPanel = document.getElementById("selectPanel");
 const activeBoardPanel = document.getElementById("activeBoardPanel");
 const calledArr = b.called_numbers || [];
@@ -642,10 +643,8 @@ showMultiWinnerSpotlight(b.winners, calledSet, b.bet_amount, latestCall);
 }
 selPanel.classList.add("hidden");
 activeBoardPanel.classList.add("hidden");
-} else if (b.phase === "bingo_celebration") {
-shownWinnerRoundKey = "";
-document.getElementById("winnerSpotlight")?.classList.remove("open");
-selPanel.classList.remove("hidden");
+} else if (b.phase === "finished" || b.phase === "bingo_celebration") {
+selPanel.classList.add("hidden");
 activeBoardPanel.classList.add("hidden");
 } else {
 selPanel.classList.add("hidden");
@@ -670,14 +669,46 @@ masterGrid.appendChild(cell);
 }
 const boardsList = document.getElementById("myBoardsList");
 boardsList.innerHTML = "";
+let hasMyCartelaInRound = false;
 for (let cid = 1; cid <= maxC; cid++) {
 const holder = b.taken_cartelas[String(cid)];
 if (holder && holder.user_id === currentUserId) {
+hasMyCartelaInRound = true;
 const card = document.createElement("div"); card.className = "board-card"; card.style.marginBottom = "8px";
-card.innerHTML = `<div class="board-label">Cartela #${cid}</div>`;
-card.appendChild(build5x5BoardElement(b.cartela_boards[String(cid)], calledSet, null));
+card.innerHTML = `<div class="board-label"><span>Cartela #${cid}</span><span style="font-size:10px;color:#0f766e;">Auto + Manual</span></div>`;
+const boardEl = build5x5BoardElement(b.cartela_boards[String(cid)], calledSet, null);
+boardEl.querySelectorAll(".b-cell").forEach(cell => {
+  if (!cell.classList.contains("free")) {
+    cell.style.cursor = "pointer";
+    cell.onclick = () => {
+      const n = parseInt(cell.textContent, 10);
+      if (!isNaN(n) && calledSet.has(n)) {
+        cell.classList.toggle("bingo-hot");
+      }
+    };
+  }
+});
+card.appendChild(boardEl);
 boardsList.appendChild(card);
 }
+}
+if (hasMyCartelaInRound && b.phase === "drawing") {
+const claimBtn = document.createElement("button");
+claimBtn.type = "button";
+claimBtn.className = "b-btn primary";
+claimBtn.style.cssText = "width:100%;padding:9px;font-size:13px;background:linear-gradient(135deg,#ff002b,#9333ea);margin-top:4px;";
+claimBtn.textContent = "🔔 BINGO!";
+claimBtn.onclick = () => {
+  fetch("/api/bingo/claim_bingo", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({ user_id: currentUserId })
+  }).then(r => r.json()).then(res => {
+    if (!res.ok) showAlert(res.message);
+    pollState();
+  });
+};
+boardsList.appendChild(claimBtn);
 }
 }
 function pollState() {
@@ -686,7 +717,7 @@ if (data.lang && data.lang !== currentLang) applyLang(data.lang); else render(da
 }).catch(() => {});
 }
 pollState();
-setInterval(pollState, 400);
+setInterval(pollState, 600);
 </script>
 </body>
 </html>
@@ -1971,7 +2002,59 @@ def get_stake_select_seconds(bet_amount) -> int:
         key = 10.0
     return int(APP_STAKE_DURATIONS.get(key, 45))
 
+
+def _enforce_instant_auto_bingo_in_app(room: dict):
+    """Instantly detects any BINGO winner on the current called ball, stops drawing, credits prize, and triggers BINGO! spotlight."""
+    if not room or room.get("phase") != "drawing":
+        return
+    called = room.get("called_numbers") or []
+    taken = room.get("taken_cartelas") or {}
+    if not called or not taken:
+        return
+    called_set = set(called)
+    from game_engine import check_bingo_win, adjust_wallet_safe
+    winning_entries = []
+    for cid, holder in taken.items():
+        board = CARTELAS.get(int(cid))
+        if not board:
+            continue
+        won, line_coords = check_bingo_win(board, called_set)
+        if won:
+            winning_entries.append(
+                {
+                    "cartela_id": int(cid),
+                    "user_id": holder["user_id"],
+                    "user_name": holder.get("user_name") or holder["user_id"],
+                    "line_coords": line_coords,
+                    "board": board,
+                }
+            )
+    if winning_entries:
+        gross_pool, net_pool, _ = calculate_room_prize(room)
+        room["total_pot"] = gross_pool
+        room["net_prize_pool"] = net_pool
+        if not room.get("winners_paid"):
+            share = round(net_pool / len(winning_entries), 2)
+            win_call = format_call(called[-1])
+            for entry in winning_entries:
+                entry["prize_won"] = share
+                entry["bet_amount"] = room["bet_amount"]
+                entry["winning_call"] = win_call
+                adjust_wallet_safe(
+                    entry["user_id"],
+                    share,
+                    f"ቢንጎ Win (#{entry['cartela_id']})",
+                    f"{room['bet_amount']} ETB",
+                )
+            room["winners"] = winning_entries
+            room["winners_paid"] = True
+        room["phase"] = "finished"
+        room["finished_at"] = time.time()
+        room["phase_started_at"] = time.time()
+        room["remaining_pool"] = []
+
 def _apply_stake_durations_to_rooms(now_ts: float):
+    from game_engine import _start_drawing_immediately
     for stake_val, dur in APP_STAKE_DURATIONS.items():
         rm = BINGO_ROOMS.get(stake_val)
         if not rm:
@@ -1982,9 +2065,10 @@ def _apply_stake_durations_to_rooms(now_ts: float):
             elapsed = max(0.0, now_ts - started)
             rem = max(0, int(int(dur) - elapsed))
             rm["seconds_left"] = rem
-            if elapsed >= float(dur) and len(rm.get("taken_cartelas") or {}) == 0:
-                rm["phase_started_at"] = now_ts
-                rm["seconds_left"] = int(dur)
+            if elapsed >= float(dur):
+                _start_drawing_immediately(rm, now_ts)
+        if rm.get("phase") == "drawing":
+            _enforce_instant_auto_bingo_in_app(rm)
 
 @app.route("/api/state")
 def api_state():
@@ -1997,7 +2081,13 @@ def api_state():
     if room.get("phase") == "selecting":
         started = float(room.get("phase_started_at") or now_ts)
         elapsed = max(0.0, now_ts - started)
-        seconds_left = max(0, int(room_dur - elapsed))
+        if elapsed >= float(room_dur):
+            from game_engine import _start_drawing_immediately
+            with ROOM_LOCK:
+                _start_drawing_immediately(room, now_ts)
+            seconds_left = 0
+        else:
+            seconds_left = max(1, int(room_dur - elapsed))
     else:
         seconds_left = int(room.get("seconds_left") or 0)
     gross_pool, net_pool, cartela_count = calculate_room_prize(room)
@@ -2084,6 +2174,70 @@ def _handle_pick_cartela_locked():
     return jsonify({"ok": True})
 
 
+
+@app.route("/api/bingo/claim_bingo", methods=["POST"])
+def api_bingo_claim_bingo():
+    with ROOM_LOCK:
+        sync_all_rooms_to_clock()
+        room = get_current_bingo_room()
+        _enforce_instant_auto_bingo_in_app(room)
+        data = request.get_json(force=True) or {}
+        user_id = str(data.get("user_id") or "user_demo")
+        blocked_users = room.setdefault("blocked_bingo_users", [])
+        if user_id in blocked_users:
+            return jsonify({"ok": False, "message": "❌ በዚህ ዙር የሐሰት BINGO ስለጠየቁ ታግደዋል።"})
+        if room.get("phase") != "drawing":
+            return jsonify({"ok": False, "message": "ጨዋታው በመካሄድ ላይ ሲሆን ብቻ ይሰራል።"})
+        called_set = set(room.get("called_numbers") or [])
+        from game_engine import check_bingo_win
+        user_cids = [cid for cid, h in (room.get("taken_cartelas") or {}).items() if str(h.get("user_id")) == user_id]
+        if not user_cids:
+            return jsonify({"ok": False, "message": "❌ ካርቴላ አልመረጡም።"})
+        winning_entries = []
+        for cid in user_cids:
+            board = CARTELAS.get(int(cid))
+            if board:
+                won, line_coords = check_bingo_win(board, called_set)
+                if won:
+                    holder = room["taken_cartelas"].get(int(cid)) or {}
+                    winning_entries.append(
+                        {
+                            "cartela_id": int(cid),
+                            "user_id": user_id,
+                            "user_name": holder.get("user_name") or get_user(user_id).get("name") or user_id,
+                            "line_coords": line_coords,
+                            "board": board,
+                        }
+                    )
+        if winning_entries:
+            gross_pool, net_pool, _ = calculate_room_prize(room)
+            room["total_pot"] = gross_pool
+            room["net_prize_pool"] = net_pool
+            if not room.get("winners_paid"):
+                from game_engine import adjust_wallet_safe
+                share = round(net_pool / len(winning_entries), 2)
+                win_call = format_call((room.get("called_numbers") or [0])[-1]) if room.get("called_numbers") else "-"
+                for entry in winning_entries:
+                    entry["prize_won"] = share
+                    entry["bet_amount"] = room["bet_amount"]
+                    entry["winning_call"] = win_call
+                    adjust_wallet_safe(
+                        entry["user_id"],
+                        share,
+                        f"ቢንጎ Win (#{entry['cartela_id']})",
+                        f"{room['bet_amount']} ETB",
+                    )
+                room["winners"] = winning_entries
+                room["winners_paid"] = True
+            room["phase"] = "finished"
+            room["finished_at"] = time.time()
+            room["phase_started_at"] = time.time()
+            room["remaining_pool"] = []
+            return jsonify({"ok": True, "message": "🎉 BINGO! ተረጋግጧል!"})
+        blocked_users.append(user_id)
+        return jsonify({"ok": False, "message": "❌ ገና ቢንጎ አልሆነም! በዚህ ዙር እንደገና BINGO መጠየቅ አይችሉም።"})
+
+
 @app.route("/api/deposit", methods=["POST"])
 def api_deposit():
     data = request.get_json(silent=True) or {}
@@ -2146,20 +2300,7 @@ def _broadcast_game_started_nudge():
         return
     LAST_ANNOUNCE_ROUND["last_ts"] = now_ts
     nudge_text = "🎮 The game has started!\n\nCome let's play together! 🎱✨"
-    for uid, u in list(USERS.items()):
-        if not str(uid).isdigit() or not u.get("started"):
-            continue
-        u_app_url = _user_webapp_url(str(uid))
-        tg_api_call(
-            "sendMessage",
-            {
-                "chat_id": int(uid),
-                "text": nudge_text,
-                "reply_markup": {
-                    "inline_keyboard": [[{"text": "🎮 Play Together", "web_app": {"url": u_app_url}}]]
-                },
-            },
-        )
+    pass
 
 
 def _ensure_webhook_once():
