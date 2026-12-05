@@ -1,261 +1,81 @@
 import hashlib
-import io
 import json
-import math
 import os
-import random
 import re
-import sqlite3
 import threading
 import time
 import urllib.parse
 import urllib.request
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Optional
 
 from flask import Flask, Response, jsonify, render_template_string, request
 
+from config import (
+    ADMIN_USERNAME,
+    BOT_TOKEN,
+    BOT_USERNAME,
+    MAX_CARTELAS,
+    MIN_DEPOSIT_ETB,
+    MIN_WITHDRAW_ETB,
+    PAYMENT_ACCOUNTS,
+    REFERRAL_BONUS_ETB,
+    WEBAPP_URL,
+    WELCOME_BONUS_ETB,
+)
+from deposit_manager import (
+    DEPOSIT_LOCK,
+    PENDING_DEPOSITS,
+    USED_IMAGE_HASHES,
+    VERIFIED_RECEIPTS,
+    DepositController,
+    extract_receipt_url,
+    extract_transaction_id,
+)
+from game_engine import (
+    BINGO_ACTIVE_BET,
+    BINGO_ROOMS,
+    CARTELAS,
+    CURRENT_LANG,
+    ROOM_LOCK,
+    USERS,
+    WALLET_LOCK,
+    WITHDRAW_REQUESTS,
+    calculate_room_prize,
+    find_user_by_phone_or_username,
+    format_call,
+    get_current_bingo_room,
+    get_user,
+    make_bingo_room,
+    record_history,
+    sync_all_rooms_to_clock,
+)
+from security import (
+    check_api_rate_limit,
+    get_fraud_status_db,
+    is_admin_user,
+    is_receipt_used_db,
+    load_flow_db,
+    log_security_event,
+    next_deposit_number,
+    record_verified_deposit_db,
+    sanitize_user_id,
+    save_flow_db,
+    verify_telegram_webhook_secret,
+)
+
 app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = 8 * 1024 * 1024
 
-# ==============================================================================
-# FIXED GLOBAL CLOCK & ROUND SCHEDULE
-# ==============================================================================
-SELECT_DURATION_SEC = 45
-DRAW_INTERVAL_SEC = 2.0
-FINISHED_HOLD_SEC = 7.0
-WINNER_DISPLAY_SEC = 6.0
-MAX_CARTELAS = 200
-BINGO_STAKES = [10.0, 20.0, 30.0, 50.0, 100.0]
-COMMISSION_RATE = 0.20
-WELCOME_BONUS_ETB = 10.0
-REFERRAL_BONUS_ETB = 10.0
-MIN_DEPOSIT_ETB = 10.0
-MIN_WITHDRAW_ETB = 100.0
-ADMIN_USERNAME = "@ethio_keno_play_26"
-BOT_USERNAME = "ethio_keno_play_26_bot"
-DB_PATH = os.environ.get("SECURITY_DB_PATH", "ethio_bingo_security.db")
-
-# ==============================================================================
-# PERSISTENT SQLITE SECURITY LEDGER
-# ==============================================================================
-DB_LOCK = threading.Lock()
-
-
-def _init_security_db():
-    with DB_LOCK:
-        conn = sqlite3.connect(DB_PATH)
-        try:
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS used_receipts (
-                    proof_key TEXT PRIMARY KEY,
-                    user_id TEXT,
-                    bank TEXT,
-                    amount REAL,
-                    receipt_date TEXT,
-                    raw_ref TEXT,
-                    created_at REAL
-                )
-                """
-            )
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS used_images (
-                    img_hash TEXT PRIMARY KEY,
-                    phash TEXT,
-                    proof_key TEXT,
-                    user_id TEXT,
-                    created_at REAL
-                )
-                """
-            )
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS fraud_strikes (
-                    user_id TEXT PRIMARY KEY,
-                    strike_count INTEGER NOT NULL DEFAULT 0,
-                    banned INTEGER NOT NULL DEFAULT 0,
-                    last_reason TEXT,
-                    updated_at REAL
-                )
-                """
-            )
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS deposit_counter (
-                    id INTEGER PRIMARY KEY CHECK (id = 1),
-                    last_num INTEGER NOT NULL DEFAULT 0
-                )
-                """
-            )
-            conn.execute("INSERT OR IGNORE INTO deposit_counter (id, last_num) VALUES (1, 0)")
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS user_flows (
-                    user_id TEXT PRIMARY KEY,
-                    step TEXT,
-                    data_json TEXT,
-                    updated_at REAL
-                )
-                """
-            )
-            conn.commit()
-        finally:
-            conn.close()
-
-
-_init_security_db()
-
-
-def next_deposit_number() -> int:
-    with DB_LOCK:
-        conn = sqlite3.connect(DB_PATH)
-        try:
-            row = conn.execute("SELECT last_num FROM deposit_counter WHERE id = 1").fetchone()
-            nxt = (int(row[0]) if row else 0) + 1
-            conn.execute("UPDATE deposit_counter SET last_num = ? WHERE id = 1", (nxt,))
-            conn.commit()
-            return nxt
-        finally:
-            conn.close()
-
-
-def _db_is_receipt_used(proof_key: str) -> bool:
-    if not proof_key:
-        return False
-    with DB_LOCK:
-        conn = sqlite3.connect(DB_PATH)
-        try:
-            row = conn.execute(
-                "SELECT 1 FROM used_receipts WHERE proof_key = ? LIMIT 1",
-                (proof_key.upper(),),
-            ).fetchone()
-            return row is not None
-        finally:
-            conn.close()
-
-
-def _db_find_similar_image(sha_hex: str, phash_hex: str, max_hamming: int = 6) -> Optional[str]:
-    with DB_LOCK:
-        conn = sqlite3.connect(DB_PATH)
-        try:
-            if sha_hex:
-                row = conn.execute(
-                    "SELECT proof_key FROM used_images WHERE img_hash = ? LIMIT 1",
-                    (sha_hex,),
-                ).fetchone()
-                if row:
-                    return row[0]
-            if phash_hex and len(phash_hex) == 16:
-                target_int = int(phash_hex, 16)
-                rows = conn.execute("SELECT phash, proof_key FROM used_images WHERE phash != ''").fetchall()
-                for stored_phash, p_key in rows:
-                    if len(stored_phash) == 16:
-                        dist = bin(target_int ^ int(stored_phash, 16)).count("1")
-                        if dist <= max_hamming:
-                            return p_key
-            return None
-        finally:
-            conn.close()
-
-
-def db_record_verified_deposit(
-    proof_key: str,
-    user_id: str,
-    bank: str,
-    amount: float,
-    receipt_date: str,
-    raw_ref: str,
-    sha_hex: str = "",
-    phash_hex: str = "",
-):
-    with DB_LOCK:
-        conn = sqlite3.connect(DB_PATH)
-        try:
-            conn.execute(
-                """
-                INSERT OR IGNORE INTO used_receipts
-                (proof_key, user_id, bank, amount, receipt_date, raw_ref, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                (proof_key.upper(), str(user_id), bank, float(amount), receipt_date, raw_ref[:300], time.time()),
-            )
-            if sha_hex or phash_hex:
-                key_hash = sha_hex or f"PH{phash_hex}_{int(time.time()*1000)}"
-                conn.execute(
-                    """
-                    INSERT OR IGNORE INTO used_images
-                    (img_hash, phash, proof_key, user_id, created_at)
-                    VALUES (?, ?, ?, ?, ?)
-                    """,
-                    (key_hash, phash_hex, proof_key.upper(), str(user_id), time.time()),
-                )
-            conn.commit()
-        finally:
-            conn.close()
-
-
-
-
-def _db_get_fraud_status(user_id: str) -> Tuple[int, bool]:
-    with DB_LOCK:
-        conn = sqlite3.connect(DB_PATH)
-        try:
-            row = conn.execute(
-                "SELECT strike_count, banned FROM fraud_strikes WHERE user_id = ?",
-                (str(user_id),),
-            ).fetchone()
-            if not row:
-                return 0, False
-            return int(row[0] or 0), bool(row[1])
-        finally:
-            conn.close()
-
-
-def _db_record_fraud_strike(user_id: str, reason: str) -> Tuple[int, bool]:
-    uid = str(user_id)
-    now = time.time()
-    with DB_LOCK:
-        conn = sqlite3.connect(DB_PATH)
-        try:
-            row = conn.execute(
-                "SELECT strike_count, banned FROM fraud_strikes WHERE user_id = ?",
-                (uid,),
-            ).fetchone()
-            prev_cnt = int(row[0] or 0) if row else 0
-            new_cnt = prev_cnt + 1
-            # Exceeding 3 times (i.e. > 3 -> 4th strike) automatically bans/blocks the user from the bot
-            is_banned = 1 if new_cnt > 3 else 0
-            conn.execute(
-                """
-                INSERT INTO fraud_strikes (user_id, strike_count, banned, last_reason, updated_at)
-                VALUES (?, ?, ?, ?, ?)
-                ON CONFLICT(user_id) DO UPDATE SET
-                    strike_count = excluded.strike_count,
-                    banned = excluded.banned,
-                    last_reason = excluded.last_reason,
-                    updated_at = excluded.updated_at
-                """,
-                (uid, new_cnt, is_banned, reason[:300], now),
-            )
-            conn.commit()
-            return new_cnt, bool(is_banned)
-        finally:
-            conn.close()
+ADMIN_CHAT_IDS: set = set()
+TTS_CACHE: Dict[str, bytes] = {}
+PROCESSED_UPDATE_IDS: set = set()
+LAST_ANNOUNCE_ROUND = {"last_ts": 0.0}
+AUTO_NUDGE_INTERVAL_SEC = 180
+KEEP_ALIVE_INTERVAL_SEC = 180  # Every 3 minutes to keep free hosting awake
 
 
 def _is_admin_user(tg_uid: str = "", username: str = "") -> bool:
-    clean_admin = (ADMIN_USERNAME or "@ethio_keno_play_26").strip().lstrip("@").lower()
-    clean_u = (username or "").strip().lstrip("@").lower()
-    if clean_u and clean_u == clean_admin:
-        return True
-    if tg_uid:
-        u_obj = USERS.get(str(tg_uid))
-        if u_obj and (u_obj.get("username") or "").strip().lstrip("@").lower() == clean_admin:
-            return True
-    return False
-
-
-ADMIN_CHAT_IDS: set = set()
+    return is_admin_user(tg_uid=tg_uid, username=username, users_map=USERS)
 
 
 def _record_admin_chat_if_match(chat_id, tg_uid: str = "", username: str = ""):
@@ -275,441 +95,43 @@ def _get_admin_targets() -> list:
     return targets
 
 
-STAKE_SELECT_DURATIONS: Dict[float, int] = {
-    10.0: 45,
-    20.0: 50,
-    30.0: 55,
-    50.0: 60,
-    100.0: 70,
-}
-
-
-def get_select_duration_for_stake(bet_amount: float) -> int:
-    return STAKE_SELECT_DURATIONS.get(float(bet_amount), SELECT_DURATION_SEC)
-
-
-# ==============================================================================
-# 75-BALL CARTELA GENERATOR (1-200)
-# ==============================================================================
-def generate_cartela_board(cartela_id: int) -> List[List[Optional[int]]]:
-    rng = random.Random(cartela_id * 1009 + 77)
-    cols = [
-        rng.sample(range(1, 16), 5),
-        rng.sample(range(16, 31), 5),
-        rng.sample(range(31, 46), 5),
-        rng.sample(range(46, 61), 5),
-        rng.sample(range(61, 76), 5),
-    ]
-    cols[2][2] = None
-    return [[cols[c][r] for c in range(5)] for r in range(5)]
-
-
-CARTELAS: Dict[int, List[List[Optional[int]]]] = {
-    cid: generate_cartela_board(cid) for cid in range(1, MAX_CARTELAS + 1)
-}
-
-
-def check_bingo_win(board: List[List[Optional[int]]], marked_set: set) -> Tuple[bool, List[Tuple[int, int]]]:
-    def is_marked(r: int, c: int) -> bool:
-        val = board[r][c]
-        return val is None or val in marked_set
-
-    for r in range(5):
-        if all(is_marked(r, c) for c in range(5)):
-            return True, [(r, c) for c in range(5)]
-    for c in range(5):
-        if all(is_marked(r, c) for r in range(5)):
-            return True, [(r, c) for r in range(5)]
-    if all(is_marked(i, i) for i in range(5)):
-        return True, [(i, i) for i in range(5)]
-    if all(is_marked(i, 4 - i) for i in range(5)):
-        return True, [(i, 4 - i) for i in range(5)]
-    corners = [(0, 0), (0, 4), (4, 0), (4, 4)]
-    if all(is_marked(r, c) for r, c in corners):
-        return True, corners
-    cross = [(2, 0), (2, 1), (2, 2), (2, 3), (2, 4), (0, 2), (1, 2), (3, 2), (4, 2)]
-    if all(is_marked(r, c) for r, c in cross):
-        return True, cross
-    return False, []
-
-
-def format_call(num: int) -> str:
-    if 1 <= num <= 15:
-        return f"B-{num}"
-    elif 16 <= num <= 30:
-        return f"I-{num}"
-    elif 31 <= num <= 45:
-        return f"N-{num}"
-    elif 46 <= num <= 60:
-        return f"G-{num}"
-    else:
-        return f"O-{num}"
-
-
-# ==============================================================================
-# ACCOUNTS, REGISTRATION, REFERRALS, STRICT RECEIPT & QR CHECK
-# ==============================================================================
-PAYMENT_ACCOUNTS = {
-    "CBE": {
-        "bank": "CBE",
-        "account_number": "1000682528641",
-        "account_name": "Enyachew Amerga",
-    },
-    "Telebirr": {
-        "bank": "Telebirr",
-        "account_number": "0944123180",
-        "account_name": "Enyachew",
-    },
-}
-
-USERS: Dict[str, dict] = {
-    "user_demo": {
-        "user_id": "user_demo",
-        "name": "Enyachew Amerga",
-        "phone": "0944123180",
-        "wallet_balance": 100.0,
-        "started": True,
-        "registered": True,
-        "welcome_bonus_claimed": True,
-        "invited_by": None,
-        "referral_bonus_given": False,
-        "invited_users": [],
-        "history": [],
-    },
-}
-
-VERIFIED_RECEIPTS: Dict[str, dict] = {}
-USED_IMAGE_HASHES: Dict[str, dict] = {}
-PENDING_DEPOSITS: List[dict] = []
-WITHDRAW_REQUESTS: List[dict] = []
-USER_DEPOSIT_ATTEMPTS: Dict[str, List[float]] = {}
-
-
-def record_history(user_id: str, title: str, amount_delta: float, note: str = ""):
-    u = USERS.get(user_id)
-    if not u:
-        return
-    u.setdefault("history", []).append(
-        {
-            "time": time.strftime("%Y-%m-%d %H:%M:%S"),
-            "title": title,
-            "amount_delta": amount_delta,
-            "note": note,
-        }
+def _notify_admin_fraud_attempt(
+    user_id: str,
+    bank: str,
+    amount: float,
+    reason: str,
+    raw_text: str = "",
+    tx_id: str = "",
+    receipt_url: str = "",
+    tg_photo_fid: str = "",
+    strike_count: int = 0,
+    banned: bool = False,
+):
+    u = get_user(user_id)
+    uname = f"@{u['username']}" if u.get("username") else "N/A"
+    phone = u.get("phone") or "N/A"
+    status_line = "🚫 REMOVED / BANNED FROM BOT (>3 strikes)" if banned else f"⚠️ Fraud Strike: {strike_count}/3"
+    alert_text = (
+        f"🚨 FRAUD / DUPLICATE / REJECTED DEPOSIT ALERT\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"👤 Player: {u.get('name') or user_id} ({uname})\n"
+        f"🆔 User ID: {user_id}\n"
+        f"📞 Phone: {phone}\n"
+        f"🛡️ Status: {status_line}\n"
+        f"🏦 Bank: {bank} | 💰 Amount: {amount:.2f} ETB\n"
+        f"🧾 TX ID: {tx_id or 'N/A'}\n"
+        f"🔗 Link: {receipt_url or 'N/A'}\n"
+        f"📝 Details: {(raw_text or 'Text / Invalid Proof')[:220]}\n"
+        f"⚠️ Reason: {reason}\n"
+        f"🕒 Time: {time.strftime('%Y-%m-%d %H:%M:%S')}"
     )
+    _notify_admins_message(alert_text, photo_file_id=tg_photo_fid)
 
 
-def make_bingo_room(bet_amount: float, round_index: int = 0) -> dict:
-    rng = random.Random(int(bet_amount * 100) + round_index * 9973 + 13)
-    pool = list(range(1, 76))
-    rng.shuffle(pool)
-    return {
-        "bet_amount": bet_amount,
-        "round_index": round_index,
-        "mode": "automatic",
-        "phase": "selecting",
-        "taken_cartelas": {},
-        "called_numbers": [],
-        "remaining_pool": pool,
-        "winners": [],
-        "winners_paid": False,
-        "total_pot": 0.0,
-        "net_prize_pool": 0.0,
-        "phase_started_at": time.time(),
-        "draw_pool": pool,
-    }
+DEPOSIT_CONTROLLER = DepositController(notify_admin_fn=_notify_admin_fraud_attempt)
 
 
-BINGO_ROOMS: Dict[float, dict] = {
-    stake: make_bingo_room(stake, 0) for stake in BINGO_STAKES
-}
-BINGO_ACTIVE_BET = {"bet": 10.0}
-CURRENT_LANG = {"code": "am"}
-
-
-def get_current_bingo_room() -> dict:
-    bet = BINGO_ACTIVE_BET["bet"]
-    if bet not in BINGO_ROOMS:
-        BINGO_ROOMS[bet] = make_bingo_room(bet, 0)
-    return BINGO_ROOMS[bet]
-
-
-def get_user(user_id: str, name: Optional[str] = None, username: Optional[str] = None) -> dict:
-    if user_id not in USERS:
-        USERS[user_id] = {
-            "user_id": user_id,
-            "name": name or "",
-            "username": (username or "").lstrip("@").lower(),
-            "phone": "",
-            "wallet_balance": 0.0,
-            "started": False,
-            "registered": False,
-            "welcome_bonus_claimed": False,
-            "invited_by": None,
-            "referral_bonus_given": False,
-            "invited_users": [],
-            "history": [],
-        }
-    else:
-        if name:
-            USERS[user_id]["name"] = name
-        if username:
-            USERS[user_id]["username"] = username.lstrip("@").lower()
-    return USERS[user_id]
-
-
-def find_user_by_phone_or_username(target: str) -> Optional[dict]:
-    clean = (target or "").strip()
-    if not clean:
-        return None
-    norm = clean.replace(" ", "").replace("-", "").lstrip("+")
-    if norm.startswith("251") and len(norm) >= 12:
-        local_09 = "0" + norm[3:]
-    else:
-        local_09 = norm
-    uname_target = clean.lstrip("@").lower()
-    if uname_target and not uname_target.isdigit():
-        for u in USERS.values():
-            u_uname = (u.get("username") or "").lstrip("@").lower()
-            if u_uname and u_uname == uname_target:
-                return u
-    for u in USERS.values():
-        uphone = (u.get("phone") or "").replace(" ", "").replace("-", "").lstrip("+")
-        u_local = ("0" + uphone[3:]) if (uphone.startswith("251") and len(uphone) >= 12) else uphone
-        if uphone and (uphone == norm or uphone == local_09 or u_local == norm or u_local == local_09):
-            return u
-    return None
-
-
-def calculate_room_prize(room: dict) -> Tuple[float, float, int]:
-    cartela_count = len(room["taken_cartelas"])
-    bet = room["bet_amount"]
-    gross_pool = round(cartela_count * bet, 2)
-    if cartela_count == 0:
-        return 0.0, 0.0, 0
-    net_pool = round(gross_pool * (1.0 - COMMISSION_RATE), 2)
-    return gross_pool, net_pool, cartela_count
-
-
-def reset_room_for_round(room: dict, round_index: int):
-    rng = random.Random(int(room["bet_amount"] * 100) + round_index * 9973 + 13)
-    pool = list(range(1, 76))
-    rng.shuffle(pool)
-    room["round_index"] = round_index
-    room["phase"] = "selecting"
-    room["taken_cartelas"] = {}
-    room["called_numbers"] = []
-    room["remaining_pool"] = pool
-    room["winners"] = []
-    room["winners_paid"] = False
-    room["total_pot"] = 0.0
-    room["net_prize_pool"] = 0.0
-    room["phase_started_at"] = time.time()
-    room["draw_pool"] = pool
-
-
-def _finalize_winners(room: dict, winning_entries: List[dict]):
-    gross_pool, net_pool, _ = calculate_room_prize(room)
-    room["total_pot"] = gross_pool
-    room["net_prize_pool"] = net_pool
-    if winning_entries and not room["winners_paid"]:
-        share = round(net_pool / len(winning_entries), 2)
-        win_call = format_call(room["called_numbers"][-1]) if room["called_numbers"] else "-"
-        for entry in winning_entries:
-            entry["prize_won"] = share
-            entry["bet_amount"] = room["bet_amount"]
-            entry["winning_call"] = win_call
-            u = get_user(entry["user_id"], entry["user_name"])
-            u["wallet_balance"] = round(u["wallet_balance"] + share, 2)
-            record_history(
-                entry["user_id"],
-                f"ቢንጎ Win (#{entry['cartela_id']})",
-                share,
-                f"{room['bet_amount']} ETB",
-            )
-        room["winners"] = winning_entries
-        room["winners_paid"] = True
-    elif not winning_entries and not room["winners_paid"] and room["taken_cartelas"]:
-        for cid, holder in room["taken_cartelas"].items():
-            paid_bet = float(holder.get("paid_bet", room["bet_amount"]))
-            u = get_user(holder["user_id"], holder["user_name"])
-            u["wallet_balance"] = round(u["wallet_balance"] + paid_bet, 2)
-            record_history(holder["user_id"], f"Refund (#{cid})", paid_bet, "No winner in 75 balls")
-        room["winners_paid"] = True
-    room["phase"] = "finished"
-    room["finished_at"] = time.time()
-    room["remaining_pool"] = []
-
-
-def evaluate_auto_bingo(room: dict):
-    called_set = set(room["called_numbers"])
-    winning_entries = []
-    for cid, holder in room["taken_cartelas"].items():
-        won, line_coords = check_bingo_win(CARTELAS[cid], called_set)
-        if won:
-            winning_entries.append(
-                {
-                    "cartela_id": cid,
-                    "user_id": holder["user_id"],
-                    "user_name": holder["user_name"],
-                    "line_coords": line_coords,
-                    "board": CARTELAS[cid],
-                }
-            )
-    if winning_entries or not room["remaining_pool"]:
-        _finalize_winners(room, winning_entries)
-
-
-ROOM_LOCK = threading.RLock()
-
-
-def start_fresh_selection_round(room: dict, stake_amt: float, round_idx: Optional[int] = None):
-    with ROOM_LOCK:
-        sel_dur = get_select_duration_for_stake(stake_amt)
-        next_idx = int(room.get("round_index", 0)) + 1 if round_idx is None else int(round_idx)
-        reset_room_for_round(room, next_idx)
-        room["phase"] = "selecting"
-        room["select_duration"] = sel_dur
-        room["seconds_left"] = int(sel_dur)
-        room["phase_started_at"] = time.time()
-        room["finished_at"] = None
-
-
-def sync_all_rooms_to_clock() -> int:
-    with ROOM_LOCK:
-        now = time.time()
-        active_bet = BINGO_ACTIVE_BET.get("bet", 10.0)
-        active_seconds_left = 0
-        for stake_amt, room in BINGO_ROOMS.items():
-            sel_dur = int(get_select_duration_for_stake(stake_amt))
-            room["select_duration"] = sel_dur
-            if not room.get("phase_started_at"):
-                room["phase_started_at"] = now
-                room["phase"] = "selecting"
-                room["seconds_left"] = sel_dur
-
-            phase = room.get("phase", "selecting")
-            elapsed = max(0.0, now - float(room["phase_started_at"]))
-
-            if phase == "selecting":
-                if elapsed >= float(sel_dur):
-                    # Transition immediately from selecting -> drawing
-                    room["phase"] = "drawing"
-                    room["phase_started_at"] = now
-                    room["seconds_left"] = 0
-                    room["called_numbers"] = []
-                    room["winners"] = []
-                    room["winners_paid"] = False
-                    cartela_sig = tuple(sorted(int(k) for k in room.get("taken_cartelas", {}).keys()))
-                    seed_val = (
-                        int(round(stake_amt * 1000))
-                        + int(room.get("round_index", 1)) * 100003
-                        + sum(c * 131 for c in cartela_sig)
-                        + len(cartela_sig) * 7919
-                        + int(now) % 997
-                    )
-                    rng = random.Random(seed_val)
-                    pool = list(range(1, 76))
-                    rng.shuffle(pool)
-                    room["draw_pool"] = pool
-                    # Draw ball #1 immediately on transition and check instant bingo
-                    first_num = pool[0]
-                    room["called_numbers"] = [first_num]
-                    room["remaining_pool"] = pool[1:]
-                    evaluate_auto_bingo(room)
-                    if room.get("phase") == "finished":
-                        room["phase_started_at"] = now
-                else:
-                    room["seconds_left"] = max(1, int(math.ceil(float(sel_dur) - elapsed)))
-
-            elif phase == "drawing":
-                room["seconds_left"] = 0
-                pool = room.get("draw_pool")
-                if not pool or len(pool) != 75:
-                    cartela_sig = tuple(sorted(int(k) for k in room.get("taken_cartelas", {}).keys()))
-                    seed_val = (
-                        int(round(stake_amt * 1000))
-                        + int(room.get("round_index", 1)) * 100003
-                        + sum(c * 131 for c in cartela_sig)
-                        + len(cartela_sig) * 7919
-                    )
-                    rng = random.Random(seed_val)
-                    pool = list(range(1, 76))
-                    rng.shuffle(pool)
-                    room["draw_pool"] = pool
-
-                target_draws = min(75, int(elapsed // DRAW_INTERVAL_SEC) + 1)
-                current_count = len(room.get("called_numbers") or [])
-                if target_draws > current_count:
-                    called = list(room.get("called_numbers") or [])
-                    for idx_ball in range(current_count, target_draws):
-                        num = pool[idx_ball]
-                        called.append(num)
-                        called_set = set(called)
-                        winning_entries = []
-                        for cid, holder in room["taken_cartelas"].items():
-                            won, line_coords = check_bingo_win(CARTELAS[cid], called_set)
-                            if won:
-                                winning_entries.append(
-                                    {
-                                        "cartela_id": cid,
-                                        "user_id": holder["user_id"],
-                                        "user_name": holder["user_name"],
-                                        "line_coords": line_coords,
-                                        "board": CARTELAS[cid],
-                                    }
-                                )
-                        if winning_entries:
-                            # STOP IMMEDIATELY ON THIS EXACT BALL! Do not draw any further balls.
-                            room["called_numbers"] = called
-                            room["remaining_pool"] = pool[idx_ball + 1 :]
-                            _finalize_winners(room, winning_entries)
-                            room["phase"] = "finished"
-                            room["phase_started_at"] = now
-                            room["finished_at"] = now
-                            break
-                    if room.get("phase") == "drawing":
-                        room["called_numbers"] = called
-                        room["remaining_pool"] = pool[target_draws:]
-                        if target_draws >= 75:
-                            _finalize_winners(room, [])
-                            room["phase"] = "finished"
-                            room["phase_started_at"] = now
-                            room["finished_at"] = now
-
-            else:
-                # phase == "finished": show winner spotlight for WINNER_DISPLAY_SEC (6s), then immediately return to selecting
-                room["seconds_left"] = 0
-                if not room.get("winners_paid"):
-                    _finalize_winners(room, room.get("winners") or [])
-                if elapsed >= float(WINNER_DISPLAY_SEC):
-                    next_idx = int(room.get("round_index", 0)) + 1
-                    reset_room_for_round(room, next_idx)
-                    room["phase"] = "selecting"
-                    room["seconds_left"] = int(sel_dur)
-                    room["phase_started_at"] = now
-                    room["finished_at"] = None
-
-            gross_pool, net_pool, _ = calculate_room_prize(room)
-            room["total_pot"] = gross_pool
-            room["net_prize_pool"] = net_pool
-            if float(stake_amt) == float(active_bet):
-                active_seconds_left = int(room.get("seconds_left") or 0)
-        return active_seconds_left
-
-
-# ==============================================================================
-# STRICT ANTI-FRAUD DEPOSIT VERIFICATION ENGINE (CBE + TELEBIRR + DUPLICATE + ADMIN ALERT)
-# ==============================================================================
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "9035872179:AAFgRGORn5ghA5iI6OfmvgjtN2YCYUZ45-g").strip()
-WEBAPP_URL = (
-    os.environ.get("WEBAPP_URL", "").strip()
-    or os.environ.get("RENDER_EXTERNAL_URL", "").strip()
-    or "https://ethio-keno-exlm.onrender.com"
-).rstrip("/")
-
-
-def _download_telegram_file_bytes(file_id: str, timeout_sec: float = 2.5) -> bytes:
+def _download_telegram_file_bytes(file_id: str, timeout_sec: float = 4.0) -> bytes:
     if not BOT_TOKEN or not file_id:
         return b""
     for _ in range(2):
@@ -732,600 +154,28 @@ def _download_telegram_file_bytes(file_id: str, timeout_sec: float = 2.5) -> byt
     return b""
 
 
-def _compute_perceptual_hash(img_bytes: bytes) -> str:
-    if not img_bytes:
-        return ""
-    try:
-        from PIL import Image
-
-        im = Image.open(io.BytesIO(img_bytes)).convert("L").resize((9, 8), Image.Resampling.LANCZOS)
-        pixels = list(im.getdata())
-        bits = []
-        for row in range(8):
-            row_start = row * 9
-            for col in range(8):
-                bits.append("1" if pixels[row_start + col] > pixels[row_start + col + 1] else "0")
-        return f"{int(''.join(bits), 2):016x}"
-    except Exception:
-        return ""
+@app.before_request
+def _security_gateway():
+    client_ip = request.headers.get("X-Forwarded-For", request.remote_addr or "unknown").split(",")[0].strip()
+    if request.path.startswith("/api/"):
+        if not check_api_rate_limit(client_ip):
+            log_security_event("API_RATE_LIMIT", source=client_ip, details=request.path)
+            return jsonify({"ok": False, "message": "Too many requests"}), 429
+    if request.path == "/webhook/telegram":
+        secret_hdr = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
+        if not verify_telegram_webhook_secret(secret_hdr):
+            log_security_event("INVALID_WEBHOOK_SECRET", source=client_ip)
+            return jsonify({"ok": False, "error": "Unauthorized webhook"}), 403
 
 
-def _scan_qr_from_image_bytes(img_bytes: bytes) -> str:
-    if not img_bytes:
-        return ""
-    try:
-        import cv2
-        import numpy as np
-
-        arr = np.frombuffer(img_bytes, dtype=np.uint8)
-        img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-        if img is None:
-            return ""
-        detector = cv2.QRCodeDetector()
-        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-        h, w = gray.shape[:2]
-        candidates = [
-            img,
-            gray,
-            cv2.threshold(gray, 128, 255, cv2.THRESH_BINARY)[1],
-            cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 31, 5),
-        ]
-        if max(h, w) < 1800:
-            candidates.append(cv2.resize(img, (w * 2, h * 2), interpolation=cv2.INTER_CUBIC))
-        candidates.append(img[0 : int(h * 0.55), int(w * 0.4) : w])
-        candidates.append(img[int(h * 0.45) : h, 0:w])
-        for cand in candidates:
-            if cand is None or cand.size == 0:
-                continue
-            try:
-                data_val, _, _ = detector.detectAndDecode(cand)
-                if data_val and data_val.strip():
-                    return data_val.strip()
-            except Exception:
-                continue
-        return ""
-    except Exception:
-        return ""
+@app.after_request
+def _security_headers(resp):
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    resp.headers["X-Frame-Options"] = "SAMEORIGIN"
+    resp.headers["Referrer-Policy"] = "no-referrer"
+    return resp
 
 
-def _inspect_screenshot_authenticity(img_bytes: bytes) -> Tuple[bool, str, str]:
-    if not img_bytes:
-        return True, "NEEDS_REVIEW", ""
-    if len(img_bytes) < 1200:
-        return False, "የስክሪንሾት ፋይል በጣም ትንሽ ወይም የተበላሸ ነው።", ""
-    try:
-        from PIL import Image
-
-        im = Image.open(io.BytesIO(img_bytes))
-        im.load()
-        w, h = im.size
-        if w < 120 or h < 120:
-            return False, "የስክሪንሾት ፎቶ መጠን በጣም ትንሽ ነው።", ""
-        info_str = " ".join(f"{k}:{v}" for k, v in (im.info or {}).items()).lower()
-        for tool_tag in ("photoshop", "gimp", "picsart", "pixellab", "snapseed", "canva", "lightroom"):
-            if tool_tag in info_str:
-                return False, f"በፎቶ ኤዲተር ({tool_tag}) የተቀየረ ስክሪንሾት አይቀበልም።", ""
-        ocr_txt = ""
-        try:
-            import pytesseract  # type: ignore
-            ocr_txt = (pytesseract.image_to_string(im) or "").strip()
-        except Exception:
-            ocr_txt = ""
-        return True, "OK", ocr_txt
-    except Exception:
-        # Even if PIL raises an error on unusual encoding, allow QR/live check or admin review instead of false fraud strike
-        return True, "PARTIAL", ""
-
-
-def _is_valid_real_tx_id(tx_id: str, bank: str) -> Tuple[bool, str]:
-    tok = re.sub(r"[^A-Z0-9]", "", (tx_id or "").upper())
-    if not tok:
-        return False, "የTransaction ID / FT ቁጥር አልተገኘም።"
-    # Reject 18-digit or all-numeric fake numbers (e.g. 18 random digits)
-    if tok.isdigit():
-        return False, "ቁጥር ብቻ (ለምሳሌ 18 አሃዝ ቁጥር) ትክክለኛ የFT / Transaction ID አይደለም።"
-    if len(tok) > 16:
-        return False, "የTransaction ID ርዝመት ከመጠን በላይ ነው (የተሳሳተ/የውሸት ቁጥር)።"
-    if bank == "CBE":
-        # Real CBE reference numbers start with FT followed by 8 to 14 alphanumeric characters (mixed letters & digits)
-        if not re.fullmatch(r"FT[A-Z0-9]{8,14}", tok):
-            return False, "የCBE ትክክለኛ FT ቁጥር 'FT' ብሎ ይጀምራል (ከ10 እስከ 16 ፊደልና ቁጥር ያለው)።"
-        has_letter = any(ch.isalpha() for ch in tok[2:])
-        has_digit = any(ch.isdigit() for ch in tok[2:])
-        if not (has_letter and has_digit):
-            return False, "የFT ቁጥር ፊደል እና ቁጥር የተቀላቀለበት ትክክለኛ መለያ መሆን አለበት።"
-        # Reject repeated or sequential fake patterns like FT1111111111 or FT1234567890
-        body = tok[2:]
-        if len(set(body)) <= 2 or body in ("1234567890", "0123456789", "ABCDEFGH1234", "12345678"):
-            return False, "የውሸት ወይም ተደጋጋሚ የFT ቁጥር ተቀባይነት የለውም።"
-        return True, tok
-    # Telebirr transaction IDs are alphanumeric (typically 10-14 chars with letters and digits)
-    if not re.fullmatch(r"[A-Z0-9]{8,16}", tok):
-        return False, "የቴሌብር Transaction ID ቅርጸት ትክክል አይደለም።"
-    has_letter = any(ch.isalpha() for ch in tok)
-    has_digit = any(ch.isdigit() for ch in tok)
-    if not (has_letter and has_digit):
-        return False, "የቴሌብር Transaction ID ፊደልና ቁጥር ያለው መሆን አለበት።"
-    if len(set(tok)) <= 2 or tok in ("1234567890", "0123456789"):
-        return False, "የውሸት ወይም ተደጋጋሚ Transaction ID ተቀባይነት የለውም።"
-    return True, tok
-
-
-def _extract_transaction_id(raw_text: str, bank: str) -> str:
-    txt = (raw_text or "").strip()
-    if not txt:
-        return ""
-    up = txt.upper()
-    # If user typed a standalone 17-18+ digit fake number, return it so strict validator rejects it cleanly
-    standalone_long_digits = re.findall(r"\b\d{17,22}\b", up)
-    if standalone_long_digits:
-        return standalone_long_digits[0]
-    ft_matches = re.findall(r"\bFT[A-Z0-9]{8,14}\b", up)
-    if ft_matches:
-        return ft_matches[0]
-    ft_loose = re.findall(r"FT[\s:_-]*([A-Z0-9]{8,14})", up)
-    if ft_loose:
-        clean_ft = "FT" + re.sub(r"[^A-Z0-9]", "", ft_loose[0])
-        if 10 <= len(clean_ft) <= 16:
-            return clean_ft
-    url_id = re.search(r"(?:receipt|id|trx|txnid|ref)[=/:\s]+([A-Z0-9]{8,16})", txt, re.IGNORECASE)
-    if url_id:
-        return url_id.group(1).upper()
-    tb_matches = re.findall(r"\b[A-Z0-9]{8,16}\b", up)
-    for tok in tb_matches:
-        if any(c.isalpha() for c in tok) and any(c.isdigit() for c in tok):
-            if not tok.startswith("1000") and not tok.startswith("09"):
-                return tok
-    # If user sent a single token like FT... or fake code
-    stripped_tok = re.sub(r"[^A-Z0-9]", "", up)
-    if 8 <= len(stripped_tok) <= 22:
-        return stripped_tok
-    return ""
-
-
-def _extract_receipt_url(raw_text: str) -> str:
-    m = re.search(r"https?://\S+", raw_text or "")
-    if not m:
-        return ""
-    return m.group(0).strip().rstrip('.,;"\'<>')
-
-
-def _notify_admin_fraud_attempt(
-    user_id: str,
-    bank: str,
-    amount: float,
-    reason: str,
-    raw_text: str = "",
-    tx_id: str = "",
-    receipt_url: str = "",
-    tg_photo_fid: str = "",
-    strike_count: int = 0,
-    banned: bool = False,
-):
-    u = get_user(user_id)
-    uname = f"@{u['username']}" if u.get("username") else "N/A"
-    phone = u.get("phone") or "N/A"
-    status_line = "🚫 REMOVED / BANNED FROM BOT (>3 strikes)" if banned else f"⚠️ Fraud Strike: {strike_count}/3 (Max 3 allowed)"
-    alert_text = (
-        f"🚨 FRAUD / DUPLICATE / REJECTED DEPOSIT ALERT\n"
-        f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"👤 Player: {u.get('name') or user_id} ({uname})\n"
-        f"🆔 User ID: {user_id}\n"
-        f"📞 Phone: {phone}\n"
-        f"🛡️ Status: {status_line}\n"
-        f"🏦 Bank: {bank} | 💰 Amount: {amount:.2f} ETB\n"
-        f"🧾 TX ID: {tx_id or 'N/A'}\n"
-        f"🔗 Link: {receipt_url or 'N/A'}\n"
-        f"📝 Details: {(raw_text or 'Text / Invalid Proof')[:220]}\n"
-        f"⚠️ Reason: {reason}\n"
-        f"🕒 Time: {time.strftime('%Y-%m-%d %H:%M:%S')}"
-    )
-    _notify_admins_message(alert_text, photo_file_id=tg_photo_fid)
-
-
-def _check_amount_and_owner_in_text(text_blob: str, bank: str, expected_amount: float) -> Tuple[bool, str]:
-    acct_info = PAYMENT_ACCOUNTS[bank]
-    expected_acct = acct_info["account_number"]
-    owner_tokens = [t.lower() for t in acct_info["account_name"].split() if len(t) >= 3]
-    low = (text_blob or "").lower()
-    acct_or_name_ok = (expected_acct in text_blob) or (
-        expected_acct[-4:] in text_blob and any(tok in low for tok in owner_tokens)
-    ) or any(tok in low for tok in owner_tokens)
-    if not acct_or_name_ok:
-        return False, f"የተቀባዩ ስም ወይም አካውንት ({acct_info['account_name']} / {expected_acct}) በደረሰኙ ላይ አልተረጋገጠም።"
-    amt_candidates = [
-        f"{expected_amount:.2f}",
-        f"{expected_amount:,.2f}",
-        f"{int(expected_amount)}.00" if expected_amount.is_integer() else "",
-        f"{int(expected_amount)} etb" if expected_amount.is_integer() else "",
-        f"etb {expected_amount:.2f}",
-        f"etb {int(expected_amount)}" if expected_amount.is_integer() else "",
-        f"{expected_amount:g} etb",
-    ]
-    if not any(a and a in low for a in amt_candidates):
-        return False, f"የክፍያ መጠኑ ከ{expected_amount:.2f} ETB ጋር አይመሳሰልም።"
-    return True, "OK"
-
-
-def _query_bank_receipt_endpoints(bank: str, tx_valid: str, receipt_url: str = "") -> Tuple[bool, str, str]:
-    import ssl
-
-    ctx = ssl.create_default_context()
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
-
-    urls_to_try = []
-    if receipt_url:
-        urls_to_try.append(receipt_url)
-    if bank == "CBE" and tx_valid:
-        urls_to_try.extend([
-            f"https://apps.cbe.com.et:100/?id={urllib.parse.quote(tx_valid)}",
-            f"https://apps.cbe.com.et/?id={urllib.parse.quote(tx_valid)}",
-            f"https://www.cbe.com.et/?id={urllib.parse.quote(tx_valid)}",
-        ])
-    elif bank == "Telebirr" and tx_valid:
-        urls_to_try.extend([
-            f"https://transactioninfo.ethiotelecom.et/receipt/{urllib.parse.quote(tx_valid)}",
-            f"https://transactioninfo.ethiotelecom.et/receipt/{urllib.parse.quote(tx_valid)}/",
-        ])
-
-    headers_list = [
-        {
-            "User-Agent": "Mozilla/5.0 (Linux; Android 13; SM-G998B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36",
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            "Accept-Language": "en-US,en;q=0.9,am;q=0.8",
-        },
-        {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-            "Accept": "*/*",
-        },
-    ]
-
-    last_err = "No response from bank portal"
-    for u in urls_to_try:
-        for hdrs in headers_list:
-            for _ in range(2):
-                try:
-                    req = urllib.request.Request(u, headers=hdrs)
-                    with urllib.request.urlopen(req, timeout=8.0, context=ctx) as resp:
-                        raw_bytes = resp.read(262144)
-                        content_type = (resp.headers.get("Content-Type") or "").lower()
-                        # If PDF is returned by CBE receipt endpoint, extract text cleanly
-                        if b"%PDF" in raw_bytes[:16] or "pdf" in content_type:
-                            pdf_txt = _extract_text_from_pdf_bytes(raw_bytes)
-                            if len(pdf_txt.strip()) >= 25:
-                                return True, pdf_txt, u
-                        html_body = raw_bytes.decode("utf-8", errors="ignore")
-                        clean_page = re.sub(r"<script[^>]*>.*?</script>", " ", html_body, flags=re.DOTALL | re.IGNORECASE)
-                        clean_page = re.sub(r"<style[^>]*>.*?</style>", " ", clean_page, flags=re.DOTALL | re.IGNORECASE)
-                        clean_page = re.sub(r"<[^>]+>", " ", clean_page)
-                        clean_page = re.sub(r"\s+", " ", clean_page).strip()
-                        if len(clean_page) >= 35:
-                            return True, clean_page, u
-                except Exception as exc:
-                    last_err = str(exc)
-                    time.sleep(0.35)
-    return False, "", last_err
-
-
-def _extract_text_from_pdf_bytes(pdf_bytes: bytes) -> str:
-    if not pdf_bytes:
-        return ""
-    try:
-        import pypdf
-
-        reader = pypdf.PdfReader(io.BytesIO(pdf_bytes))
-        pages = [p.extract_text() or "" for p in reader.pages]
-        joined = " ".join(pages)
-        if len(joined.strip()) >= 20:
-            return joined
-    except Exception:
-        pass
-    # Fallback regex text extraction from PDF content streams
-    streams = re.findall(rb"\(([^()\\]{2,120})\)", pdf_bytes)
-    parts = []
-    for s in streams:
-        try:
-            parts.append(s.decode("latin-1", errors="ignore"))
-        except Exception:
-            pass
-    return " ".join(parts)
-
-
-def _fetch_and_verify_bank_receipt_live(
-    bank: str,
-    receipt_url: str,
-    tx_id: str,
-    expected_amount: float,
-    combined_context: str = "",
-) -> Tuple[str, str]:
-    acct_info = PAYMENT_ACCOUNTS[bank]
-    expected_acct = acct_info["account_number"]
-    expected_owner_tokens = [t.lower() for t in acct_info["account_name"].split() if len(t) >= 3]
-    today_iso = time.strftime("%Y-%m-%d")
-    today_slash = time.strftime("%d/%m/%Y")
-    today_alt = time.strftime("%d-%m-%Y")
-    today_mon = time.strftime("%b %d, %Y").lower()
-
-    tx_valid, tx_reason = _is_valid_real_tx_id(tx_id, bank)
-    if tx_id and not tx_valid:
-        return "REJECTED", tx_reason
-
-    target_url = receipt_url
-    if not target_url and bank == "CBE" and tx_valid:
-        target_url = f"https://apps.cbe.com.et:100/?id={urllib.parse.quote(tx_valid)}"
-    elif not target_url and bank == "Telebirr" and tx_valid:
-        target_url = f"https://transactioninfo.ethiotelecom.et/receipt/{urllib.parse.quote(tx_valid)}"
-    if not target_url:
-        return "REJECTED", "ትክክለኛ የFT / Transaction ID ወይም የባንክ ደረሰኝ ሊንክ አልተገኘም።"
-
-    url_low = target_url.lower()
-    if bank == "CBE" and ("ethiotelecom" in url_low or "telebirr" in url_low):
-        return "REJECTED", "የንግድ ባንክ (CBE) መርጠው የቴሌብር ደረሰኝ መላክ አይቻልም።"
-    if bank == "Telebirr" and ("cbe.com.et" in url_low or "combanketh" in url_low):
-        return "REJECTED", "ቴሌብር መርጠው የንግድ ባንክ (CBE) ደረሰኝ መላክ አይቻልም።"
-
-    # Strict pre-check if user pasted SMS text: if SMS explicitly shows another recipient or wrong amount, reject immediately
-    if combined_context and len(combined_context.strip()) > len(tx_valid or "") + 10:
-        ctx_ok, ctx_err = _check_amount_and_owner_in_text(combined_context, bank, expected_amount)
-        if not ctx_ok:
-            return "REJECTED", f"ደረሰኙ የእርስዎ አካውንት ({acct_info['account_name']} / {expected_acct}) ወይም የ{expected_amount:.2f} ETB ክፍያ አይደለም ({ctx_err})።"
-
-    # Give live bank lookup enough time (up to ~35s) to query CBE / Telebirr transaction check directly
-    ok_fetch, clean_page, fetch_detail = _query_bank_receipt_endpoints(bank, tx_valid, receipt_url)
-    if not ok_fetch:
-        return "REJECTED", f"በ{bank} Transaction Check ሲስተም ላይ '{tx_valid}' የተባለ ደረሰኝ ማረጋገጥ አልተቻለም ({fetch_detail})።"
-
-    page_low = clean_page.lower()
-    if len(clean_page) < 35 or "not found" in page_low or "invalid" in page_low or "no record" in page_low or "failed" in page_low:
-        return "REJECTED", f"በ{bank} ሲስተም ላይ '{tx_valid}' የተባለ ትክክለኛ የክፍያ ደረሰኝ አልተገኘም።"
-
-    # Must match YOUR account number or account holder name on the official bank receipt
-    acct_ok = (expected_acct in clean_page) or (
-        expected_acct[-4:] in clean_page and any(tok in page_low for tok in expected_owner_tokens)
-    )
-    if not acct_ok:
-        return "REJECTED", f"ይህ የFT / Transaction ID ({tx_valid}) የተላከው ወደ {acct_info['account_name']} ({expected_acct}) አይደለም (ለሌላ ሰው የተላከ ወይም የማይመለከት ቁጥር ነው)።"
-
-    date_ok = any(d in page_low for d in (today_iso, today_slash, today_alt, today_mon))
-    if not date_ok:
-        return "REJECTED", f"የደረሰኙ ቀን የዛሬ ({today_iso}) አይደለም። የቆየ ደረሰኝ አይሰራም።"
-
-    amt_candidates = [
-        f"{expected_amount:.2f}",
-        f"{expected_amount:,.2f}",
-        f"{int(expected_amount)} ETB".lower() if expected_amount.is_integer() else "",
-        f"ETB {expected_amount:.2f}".lower(),
-        f"ETB {int(expected_amount)}".lower() if expected_amount.is_integer() else "",
-    ]
-    amt_ok = any(a and a in page_low for a in amt_candidates)
-    if not amt_ok:
-        return "REJECTED", f"በባንክ ደረሰኙ ላይ ያለው የብር መጠን ከ{expected_amount:.2f} ETB ጋር አይመሳሰልም።"
-
-    page_tx = _extract_transaction_id(clean_page, bank) or tx_valid
-    page_ok, _ = _is_valid_real_tx_id(page_tx, bank)
-    if not page_ok:
-        return "REJECTED", "የተገኘው Transaction ID ትክክለኛ አይደለም።"
-    return "VERIFIED", page_tx
-
-
-def _flag_fraud(
-    user_id: str,
-    bank: str,
-    amount: float,
-    customer_msg: str,
-    admin_reason: str,
-    raw_text: str = "",
-    tx_id: str = "",
-    receipt_url: str = "",
-    tg_photo_fid: str = "",
-) -> Tuple[str, str, dict]:
-    strikes, banned = _db_record_fraud_strike(user_id, admin_reason or customer_msg)
-    if banned:
-        _notify_admin_fraud_attempt(
-            user_id=user_id,
-            bank=bank,
-            amount=amount,
-            reason=admin_reason or customer_msg,
-            raw_text=raw_text,
-            tx_id=tx_id,
-            receipt_url=receipt_url,
-            tg_photo_fid=tg_photo_fid,
-            strike_count=strikes,
-            banned=banned,
-        )
-        return (
-            "REJECTED",
-            f"🚫 በተደጋጋሚ የተሳሳተ ደረሰኝ በማቅረብዎ ከቦቱ ተወግደዋል። ድጋፍ ለማግኘት {ADMIN_USERNAME} ያነጋግሩ።",
-            {"banned": True, "strikes": strikes},
-        )
-    return (
-        "REJECTED",
-        f"❌ {customer_msg} (ትክክል ካልሆነ ወይም ችግር ካለ {ADMIN_USERNAME} ያነጋግሩ)",
-        {"banned": False, "strikes": strikes},
-    )
-
-
-def verify_deposit_strict(
-    user_id: str,
-    bank: str,
-    receipt_text: str,
-    raw_img_bytes: bytes,
-    screenshot_name: str,
-    amount: float,
-    tg_photo_fid: str = "",
-) -> Tuple[str, str, dict]:
-    _, already_banned = _db_get_fraud_status(user_id)
-    if already_banned:
-        return (
-            "REJECTED",
-            f"🚫 በተደጋጋሚ ማጭበርበር/ስህተት ሙከራ ስላደረጉ ከቦቱ ተወግደዋል። {ADMIN_USERNAME} ያነጋግሩ።",
-            {"banned": True},
-        )
-
-    now = time.time()
-    attempts = [t for t in USER_DEPOSIT_ATTEMPTS.get(user_id, []) if (now - t) < 300]
-    if len(attempts) >= 6:
-        return _flag_fraud(
-            user_id, bank, amount,
-            "በአጭር ጊዜ ውስጥ ብዙ ሙከራ አድርገዋል፤ እባክዎ ትንሽ ቆይተው ይሞክሩ።",
-            "Rate limit exceeded (>6 attempts in 5 min)",
-            receipt_text, tg_photo_fid=tg_photo_fid,
-        )
-    attempts.append(now)
-    USER_DEPOSIT_ATTEMPTS[user_id] = attempts
-
-    if bank not in PAYMENT_ACCOUNTS:
-        return _flag_fraud(user_id, bank, amount, "የተሳሳተ የባንክ ምርጫ።", "Invalid bank selection", receipt_text, tg_photo_fid=tg_photo_fid)
-
-    if amount < MIN_DEPOSIT_ETB:
-        return ("REJECTED", f"ዝቅተኛው የተቀማጭ ገንዘብ {int(MIN_DEPOSIT_ETB)} ETB ነው።", {})
-
-    raw_text = (receipt_text or "").strip()
-    raw_lower = raw_text.lower()
-    has_image = bool(raw_img_bytes)
-
-    if not raw_text and not has_image:
-        return _flag_fraud(
-            user_id, bank, amount,
-            "ባዶ ወይም ያልተሟላ የክፍያ መረጃ ተልኳል። የCBE ወይም የቴሌብር ሊንክ/Transaction ID ወይም ስክሪንሾት ይላኩ።",
-            "Empty deposit submission",
-            raw_text, tg_photo_fid=tg_photo_fid,
-        )
-
-    # Cross-bank mismatch check (CBE vs Telebirr)
-    if bank == "CBE":
-        if any(k in raw_lower for k in ("telebirr", "ethiotelecom", "0944123180")):
-            return _flag_fraud(
-                user_id, bank, amount,
-                "CBE መርጠው የቴሌብር ደረሰኝ/ሊንክ ልከዋል። እባክዎ የCBE ደረሰኝ ወይም Transaction ID (FT...) ይላኩ።",
-                "Cross-bank mismatch: CBE selected with Telebirr proof",
-                raw_text, receipt_url=_extract_receipt_url(raw_text), tg_photo_fid=tg_photo_fid,
-            )
-    elif bank == "Telebirr":
-        if any(k in raw_lower for k in ("cbe", "commercial bank", "1000682528641", "combanketh")):
-            return _flag_fraud(
-                user_id, bank, amount,
-                "ቴሌብር መርጠው የCBE ደረሰኝ/ሊንክ ልከዋል። እባክዎ የቴሌብር ደረሰኝ ወይም Transaction ID ይላኩ።",
-                "Cross-bank mismatch: Telebirr selected with CBE proof",
-                raw_text, receipt_url=_extract_receipt_url(raw_text), tg_photo_fid=tg_photo_fid,
-            )
-
-    if any(w in raw_lower for w in ("yesterday", "ትላንት", "ትናንት", "fake", "photoshop", "edited")):
-        return _flag_fraud(
-            user_id, bank, amount,
-            "የቆየ ወይም የተቀየረ/ፎቶሾፕ ደረሰኝ ተቀባይነት የለውም። የዛሬውን ትክክለኛ ደረሰኝ ይላኩ።",
-            "Suspicious/edited/old receipt keyword detected",
-            raw_text, receipt_url=_extract_receipt_url(raw_text), tg_photo_fid=tg_photo_fid,
-        )
-
-    sha_hex = ""
-    phash_hex = ""
-    decoded_qr = ""
-    ocr_text = ""
-    if has_image:
-        img_ok, img_reason, ocr_text = _inspect_screenshot_authenticity(raw_img_bytes)
-        if not img_ok:
-            return _flag_fraud(
-                user_id, bank, amount,
-                img_reason,
-                f"Screenshot check failed: {img_reason}",
-                raw_text, tg_photo_fid=tg_photo_fid,
-            )
-        sha_hex = hashlib.sha256(raw_img_bytes).hexdigest()
-        phash_hex = _compute_perceptual_hash(raw_img_bytes)
-        dup_proof = _db_find_similar_image(sha_hex, phash_hex, max_hamming=6)
-        if dup_proof or sha_hex in USED_IMAGE_HASHES:
-            dup_ref = dup_proof or "USED"
-            return _flag_fraud(
-                user_id, bank, amount,
-                f"ይህ ስክሪንሾት ቀደም ሲል ጥቅም ላይ ውሏል (Duplicate — Ref: {dup_ref})። በድጋሚ መጠቀም አይቻልም።",
-                f"Duplicate screenshot in DB (Ref: {dup_ref})",
-                raw_text, tx_id=dup_ref, tg_photo_fid=tg_photo_fid,
-            )
-        decoded_qr = _scan_qr_from_image_bytes(raw_img_bytes)
-        if decoded_qr:
-            qr_low = decoded_qr.lower()
-            if bank == "CBE" and ("telebirr" in qr_low or "ethiotelecom" in qr_low):
-                return _flag_fraud(
-                    user_id, bank, amount,
-                    "ስክሪንሾቱ ላይ ያለው QR ኮድ የቴሌብር ነው፤ የመረጡት ግን CBE ነው።",
-                    "QR code bank mismatch (Telebirr QR under CBE)",
-                    raw_text, receipt_url=_extract_receipt_url(decoded_qr), tg_photo_fid=tg_photo_fid,
-                )
-            if bank == "Telebirr" and ("cbe" in qr_low or "combanketh" in qr_low):
-                return _flag_fraud(
-                    user_id, bank, amount,
-                    "ስክሪንሾቱ ላይ ያለው QR ኮድ የCBE ነው፤ የመረጡት ግን ቴሌብር ነው።",
-                    "QR code bank mismatch (CBE QR under Telebirr)",
-                    raw_text, receipt_url=_extract_receipt_url(decoded_qr), tg_photo_fid=tg_photo_fid,
-                )
-
-    combined_text = " | ".join(x for x in [decoded_qr, ocr_text, raw_text] if x)
-    receipt_url = _extract_receipt_url(combined_text)
-    tx_id = _extract_transaction_id(combined_text, bank)
-
-    # Check Database & in-memory ledger for already-used Transaction ID / link
-    if tx_id:
-        if _db_is_receipt_used(tx_id) or tx_id in VERIFIED_RECEIPTS:
-            return _flag_fraud(
-                user_id, bank, amount,
-                f"ይህ Transaction ID ({tx_id}) ቀደም ሲል በዳታቤዝ ተመዝግቦ ጥቅም ላይ ውሏል (Duplicate)።",
-                f"Duplicate Transaction ID in DB: {tx_id}",
-                raw_text, tx_id=tx_id, receipt_url=receipt_url, tg_photo_fid=tg_photo_fid,
-            )
-    if receipt_url:
-        url_key = hashlib.sha256(receipt_url.encode("utf-8")).hexdigest()[:20].upper()
-        url_proof_key = f"URL_{url_key}"
-        if _db_is_receipt_used(url_proof_key) or _db_is_receipt_used(receipt_url):
-            return _flag_fraud(
-                user_id, bank, amount,
-                "ይህ የደረሰኝ ሊንክ ቀደም ሲል በዳታቤዝ ተመዝግቦ ጥቅም ላይ ውሏል (Duplicate Link)።",
-                f"Duplicate receipt link in DB: {receipt_url}",
-                raw_text, tx_id=tx_id, receipt_url=receipt_url, tg_photo_fid=tg_photo_fid,
-            )
-
-    meta = {
-        "tx_id": tx_id,
-        "qr_data": decoded_qr,
-        "receipt_url": receipt_url,
-        "sha_hex": sha_hex,
-        "phash_hex": phash_hex,
-    }
-
-    if tx_id or receipt_url:
-        status, info = _fetch_and_verify_bank_receipt_live(bank, receipt_url, tx_id, amount, combined_context=combined_text)
-        if status == "REJECTED":
-            return _flag_fraud(
-                user_id, bank, amount,
-                info,
-                f"Bank/TX verification rejected: {info}",
-                raw_text, tx_id=tx_id, receipt_url=receipt_url, tg_photo_fid=tg_photo_fid,
-            )
-        if status == "VERIFIED":
-            final_tx = info.upper()
-            if _db_is_receipt_used(final_tx) or final_tx in VERIFIED_RECEIPTS:
-                return _flag_fraud(
-                    user_id, bank, amount,
-                    f"ይህ Transaction ID ({final_tx}) ቀደም ሲል በዳታቤዝ ተመዝግቧል (Duplicate)።",
-                    f"Duplicate verified Transaction ID: {final_tx}",
-                    raw_text, tx_id=final_tx, receipt_url=receipt_url, tg_photo_fid=tg_photo_fid,
-                )
-            meta["tx_id"] = final_tx
-            return "VERIFIED", final_tx, meta
-        return "PENDING", info, meta
-
-    return _flag_fraud(
-        user_id, bank, amount,
-        "የደረሰዎትን የባንክ SMS ጽሁፍ ሙሉውን Copy አድርገው ይላኩ ወይም ትክክለኛ የFT / Transaction ID ያስገቡ።",
-        "Missing valid SMS / FT / Transaction ID",
-        raw_text, tg_photo_fid=tg_photo_fid,
-    )
-
-
-# ==============================================================================
-# MINI-APP HTML / CSS / JS TEMPLATE
-# ==============================================================================
 HTML_TEMPLATE = """
 <!DOCTYPE html>
 <html lang="am">
@@ -1440,7 +290,7 @@ body { margin: 0; background: var(--bg); color: var(--ink); min-height: 100vh; }
 <option value="10">10 ETB</option><option value="20">20 ETB</option><option value="30">30 ETB</option><option value="50">50 ETB</option><option value="100">100 ETB</option>
 </select>
 </div>
-<div class="stat-card"><div class="stat-lbl" id="lblTimer">Timer</div><div class="stat-val" id="timerVal">45s</div></div>
+<div class="stat-card"><div class="stat-lbl" id="lblTimer">Timer</div><div class="stat-val" id="timerVal">60s</div></div>
 </div>
 <div id="selectPanel" class="card-box" style="margin-top:12px;">
 <div class="card-hdr">
@@ -1581,7 +431,6 @@ isPlayingVoice = false;
 
 function enqueueMaleVoice(phrase, langTag = "am-ET") {
 if (!voiceEnabled || !phrase) return;
-// Cancel any previous speaking call immediately so voice never lags behind the current ball
 _stopCurrentVoiceImmediately();
 const token = currentVoiceToken;
 isPlayingVoice = true;
@@ -1622,14 +471,6 @@ return;
 _playAudioInstant(phrase, langPrefix, token);
 }
 
-function speakAnnouncement(enText, amText) {
-if (!voiceEnabled) return;
-const isEn = (currentLang === "en");
-const phrase = isEn ? (enText || amText) : (amText || enText);
-if (!phrase) return;
-enqueueMaleVoice(phrase, isEn ? "en-US" : "am-ET");
-}
-
 function speakCall(callCode) {
 if (!voiceEnabled || !callCode || callCode === "-" || callCode === lastSpokenCall) return;
 lastSpokenCall = callCode;
@@ -1645,10 +486,7 @@ const btn = document.getElementById("voiceToggleBtn");
 btn.textContent = voiceEnabled ? "🔊 ድምፅ ON" : "🔇 ድምፅ OFF";
 btn.classList.toggle("on", voiceEnabled);
 if (!voiceEnabled) {
-voiceQueue = [];
-isPlayingVoice = false;
-if (activeVoiceAudio) { try { activeVoiceAudio.pause(); } catch (e) {} }
-try { if ("speechSynthesis" in window) window.speechSynthesis.cancel(); } catch (e) {}
+_stopCurrentVoiceImmediately();
 } else if (latestState && latestState.bingo) {
 const calls = latestState.bingo.called_formatted || [];
 if (calls.length) {
@@ -1766,7 +604,8 @@ const selP = document.getElementById("selectPanel");
 const actP = document.getElementById("activeBoardPanel");
 if (selP) selP.classList.remove("hidden");
 if (actP) actP.classList.add("hidden");
-}, 6000);
+pollState();
+}, 7000);
 }
 function render(state) {
 latestState = state;
@@ -1778,7 +617,7 @@ const maxC = b.max_cartelas || 200;
 document.getElementById("playersVal").textContent = String(b.cartela_count);
 document.getElementById("prizeVal").textContent = `${b.net_prize_pool.toFixed(2)} ETB`;
 document.getElementById("betSelect").value = String(Math.round(b.bet_amount));
-const hasWinners = (b.phase === "finished" && b.winners && b.winners.length > 0);
+const hasWinners = (b.phase === "bingo_celebration" && b.winners && b.winners.length > 0);
 document.getElementById("timerVal").textContent = b.phase === "selecting" ? `${b.seconds_left}s` : (hasWinners ? "BINGO!" : "LIVE");
 const selPanel = document.getElementById("selectPanel");
 const activeBoardPanel = document.getElementById("activeBoardPanel");
@@ -1787,23 +626,26 @@ const calledSet = new Set(calledArr);
 const calls = b.called_formatted || [];
 const latestCall = calls.length ? calls[calls.length - 1] : "-";
 document.getElementById("calledCountVal").textContent = String(calledArr.length);
-if (hasWinners) {
+if (b.phase === "selecting") {
+shownWinnerRoundKey = "";
+if (winnerHideTimer) { clearTimeout(winnerHideTimer); winnerHideTimer = null; }
+document.getElementById("winnerSpotlight")?.classList.remove("open");
+selPanel.classList.remove("hidden");
+activeBoardPanel.classList.add("hidden");
+lastSpokenCall = "";
+} else if (hasWinners) {
 _stopCurrentVoiceImmediately();
 const roundKey = `${b.bet_amount}_${b.round_index}_${b.winners.map(w => w.cartela_id).join(",")}`;
 if (roundKey !== shownWinnerRoundKey) {
 shownWinnerRoundKey = roundKey;
 showMultiWinnerSpotlight(b.winners, calledSet, b.bet_amount, latestCall);
 }
-} else if (b.phase === "selecting") {
+selPanel.classList.add("hidden");
+activeBoardPanel.classList.add("hidden");
+} else if (b.phase === "bingo_celebration") {
 shownWinnerRoundKey = "";
 document.getElementById("winnerSpotlight")?.classList.remove("open");
-}
-if (b.phase === "selecting" || (b.phase === "finished" && !hasWinners)) {
 selPanel.classList.remove("hidden");
-activeBoardPanel.classList.add("hidden");
-lastSpokenCall = "";
-} else if (hasWinners) {
-selPanel.classList.add("hidden");
 activeBoardPanel.classList.add("hidden");
 } else {
 selPanel.classList.add("hidden");
@@ -1851,9 +693,6 @@ setInterval(pollState, 400);
 """
 
 
-# ==============================================================================
-# CONVERSATIONAL BOT FLOW & ADMIN APPROVALS
-# ==============================================================================
 def _clean_tg_handle(raw: str) -> str:
     s = (raw or "").strip()
     if "t.me/" in s:
@@ -1876,54 +715,10 @@ def _get_bot_handle() -> str:
 USER_BOT_FLOW: Dict[str, dict] = {}
 
 
-def _load_flow_db(tg_uid: str) -> dict:
-    uid = str(tg_uid)
-    with DB_LOCK:
-        conn = sqlite3.connect(DB_PATH)
-        try:
-            row = conn.execute(
-                "SELECT step, data_json, updated_at FROM user_flows WHERE user_id = ?",
-                (uid,),
-            ).fetchone()
-            if not row:
-                return {"step": None, "data": {}}
-            step, data_json, updated_at = row
-            if updated_at and (time.time() - float(updated_at)) > 3600:
-                return {"step": None, "data": {}}
-            try:
-                data = json.loads(data_json) if data_json else {}
-            except Exception:
-                data = {}
-            return {"step": step, "data": data if isinstance(data, dict) else {}}
-        finally:
-            conn.close()
-
-
-def _save_flow_db(tg_uid: str, flow: dict):
-    uid = str(tg_uid)
-    with DB_LOCK:
-        conn = sqlite3.connect(DB_PATH)
-        try:
-            conn.execute(
-                """
-                INSERT INTO user_flows (user_id, step, data_json, updated_at)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(user_id) DO UPDATE SET
-                    step = excluded.step,
-                    data_json = excluded.data_json,
-                    updated_at = excluded.updated_at
-                """,
-                (uid, flow.get("step"), json.dumps(flow.get("data") or {}), time.time()),
-            )
-            conn.commit()
-        finally:
-            conn.close()
-
-
 def _get_flow(tg_uid: str) -> dict:
     uid = str(tg_uid)
     if uid not in USER_BOT_FLOW or not USER_BOT_FLOW[uid].get("step"):
-        USER_BOT_FLOW[uid] = _load_flow_db(uid)
+        USER_BOT_FLOW[uid] = load_flow_db(uid)
     return USER_BOT_FLOW[uid]
 
 
@@ -2043,26 +838,20 @@ def build_language_inline(current_code: str = "am") -> dict:
 
 def tg_api_call(method: str, payload: dict, timeout_sec: float = 3.5):
     if not BOT_TOKEN:
-        print(f"[TG WARN] BOT_TOKEN missing when calling {method}")
         return {"ok": False, "error": "BOT_TOKEN not set"}
     clean_payload = dict(payload)
     clean_payload.pop("parse_mode", None)
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/{method}"
     body_bytes = json.dumps(clean_payload, ensure_ascii=False).encode("utf-8")
-    headers = {
-        "Content-Type": "application/json; charset=utf-8",
-    }
+    headers = {"Content-Type": "application/json; charset=utf-8"}
     for attempt in range(2):
         try:
             req = urllib.request.Request(url, data=body_bytes, headers=headers, method="POST")
             with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
                 raw = resp.read().decode("utf-8", errors="replace")
                 parsed = json.loads(raw)
-                if not parsed.get("ok"):
-                    print(f"[TG API ERR] {method}: {parsed}")
                 return parsed
         except Exception as exc:
-            print(f"[TG EXC] {method} attempt={attempt+1}: {exc}")
             if attempt == 1:
                 return {"ok": False, "error": str(exc)}
     return {"ok": False, "error": "unknown"}
@@ -2098,32 +887,21 @@ def _notify_admins_message(text: str, reply_markup: Optional[dict] = None, photo
             resolved_id = (info_chat.get("result") or {}).get("id")
             if resolved_id:
                 ADMIN_CHAT_IDS.add(resolved_id)
-                if photo_file_id:
-                    tg_api_call(
-                        "sendPhoto",
-                        {
-                            "chat_id": resolved_id,
-                            "photo": photo_file_id,
-                            "caption": text,
-                            "reply_markup": reply_markup,
-                        },
-                    )
-                else:
-                    tg_api_call(
-                        "sendMessage",
-                        {
-                            "chat_id": resolved_id,
-                            "text": text,
-                            "reply_markup": reply_markup,
-                        },
-                    )
+                tg_api_call(
+                    "sendMessage",
+                    {
+                        "chat_id": resolved_id,
+                        "text": text,
+                        "reply_markup": reply_markup,
+                    },
+                )
 
 
 def _send_deposit_bank_details(chat_id, flow: dict, bank: str):
     acct = PAYMENT_ACCOUNTS[bank]
     flow["data"] = {"bank": bank}
     flow["step"] = "deposit_enter_amount"
-    _save_flow_db(str(chat_id), flow)
+    save_flow_db(str(chat_id), flow)
     icon = "🏦" if bank == "CBE" else "📱"
     tg_api_call(
         "sendMessage",
@@ -2136,7 +914,6 @@ def _send_deposit_bank_details(chat_id, flow: dict, bank: str):
                 f"👤 Account Name: {acct['account_name']}\n\n"
                 f"After sending, select or enter the exact amount you transferred (min {int(MIN_DEPOSIT_ETB)} ETB):"
             ),
-            "parse_mode": "Markdown",
             "reply_markup": build_amount_presets_inline("dep_amt"),
         },
     )
@@ -2146,14 +923,15 @@ def send_deposit_amount_confirmed(chat_id, flow: dict, amt: float):
     bank = flow["data"].get("bank", "Telebirr")
     flow["data"]["amount"] = amt
     flow["step"] = "deposit_await_proof"
-    _save_flow_db(str(chat_id), flow)
+    save_flow_db(str(chat_id), flow)
     tg_api_call(
         "sendMessage",
         {
             "chat_id": chat_id,
             "text": (
-                f"✅ {amt:.2f} ETB ({bank})\n"
-                f"የባንክ SMS ጽሁፍ ሙሉውን ወይም FT / Transaction ID / ሊንክ ያስገቡ፦"
+                f"✅ {amt:.2f} ETB — {bank}\n"
+                f"👉 Send the official receipt link (full SMS) or a clear Receipt Screenshot / QR Code below:\n"
+                f"(Note: Plain text without a receipt link or screenshot is not accepted.)"
             ),
             "reply_markup": build_cancel_inline(),
         },
@@ -2165,6 +943,7 @@ def _dispatch_withdraw_to_admin_and_user(chat_id, tg_uid: str, user: dict, flow:
     raw_acct = (flow["data"].get("account") or "").strip()
     flow["step"] = None
     flow["data"] = {}
+    save_flow_db(tg_uid, flow)
     if amt < MIN_WITHDRAW_ETB:
         tg_api_call(
             "sendMessage",
@@ -2211,7 +990,6 @@ def _dispatch_withdraw_to_admin_and_user(chat_id, tg_uid: str, user: dict, flow:
                 f"• Account: {raw_acct}\n"
                 f"• User ID: {tg_uid}"
             ),
-            "parse_mode": "Markdown",
             "reply_markup": build_tg_reply_keyboard(lang, user_app_url),
         },
     )
@@ -2235,6 +1013,7 @@ def _dispatch_withdraw_to_admin_and_user(chat_id, tg_uid: str, user: dict, flow:
 def _send_withdraw_bank_selected(chat_id, user: dict, flow: dict, method: str):
     flow["data"] = {"method": method}
     flow["step"] = "withdraw_enter_account"
+    save_flow_db(str(chat_id), flow)
     acct_prompt = (
         "📱 የቴሌብር ስልክ ቁጥር (09...) እና ሙሉ ስም ያስገቡ (ለምሳሌ: 0944123180 - ሙሉ ስም):"
         if method == "Telebirr"
@@ -2245,7 +1024,6 @@ def _send_withdraw_bank_selected(chat_id, user: dict, flow: dict, method: str):
         {
             "chat_id": chat_id,
             "text": f"✅ የተመረጠው አማራጭ: {method}\n\n{acct_prompt}",
-            "parse_mode": "Markdown",
             "reply_markup": build_cancel_inline(),
         },
     )
@@ -2273,7 +1051,7 @@ def _send_invite_card(chat_id, tg_uid: str, user: dict):
         f"👥 የተጋበዙ: {total_invited} | 💰 የተገኘ ቦነስ: {earned_etb:.2f} ETB\n\n"
         f"🔗 የእርስዎ ኢንቫይት ሊንክ (Copy & Share):\n{link}"
     )
-    res = tg_api_call(
+    tg_api_call(
         "sendMessage",
         {
             "chat_id": chat_id,
@@ -2288,8 +1066,6 @@ def _send_invite_card(chat_id, tg_uid: str, user: dict):
             },
         },
     )
-    if not (isinstance(res, dict) and res.get("ok")):
-        tg_api_call("sendMessage", {"chat_id": chat_id, "text": guide_msg})
 
 
 def _send_supporter_team_and_rule(chat_id):
@@ -2309,7 +1085,7 @@ def _send_supporter_team_and_rule(chat_id):
         f"5️⃣ ሽልማት: ከ10 በላይ ካርቴላ 80% ለአሸናፊ / 20% አገልግሎት ክፍያ፤ ከ10 እና በታች ከሆነ አነስተኛ የካርቴላ ክፍያ ተቀንሶ ቀሪው ለአሸናፊ ይሰጣል።\n"
         f"6️⃣ ዊዝድሮ: ከ{int(MIN_WITHDRAW_ETB)} ETB ጀምሮ።"
     )
-    res = tg_api_call(
+    tg_api_call(
         "sendMessage",
         {
             "chat_id": chat_id,
@@ -2322,12 +1098,9 @@ def _send_supporter_team_and_rule(chat_id):
             },
         },
     )
-    if not (isinstance(res, dict) and res.get("ok")):
-        tg_api_call("sendMessage", {"chat_id": chat_id, "text": supporter_msg})
 
 
 def handle_telegram_update(update: dict):
-    # Enforce automatic removal/ban for users who exceeded 3 fraud/duplicate attempts
     _actor_uid = ""
     if update.get("callback_query"):
         _actor_uid = str(((update["callback_query"].get("from") or {}).get("id")) or "")
@@ -2335,9 +1108,10 @@ def handle_telegram_update(update: dict):
         _m = update.get("message") or update.get("edited_message") or {}
         _actor_uid = str(((_m.get("from") or {}).get("id")) or "")
     if _actor_uid:
-        _, _is_ban = _db_get_fraud_status(_actor_uid)
-        if _is_ban:
+        _st_cnt, _is_ban = get_fraud_status_db(_actor_uid)
+        if _is_ban or _st_cnt >= 3:
             return
+
     cb = update.get("callback_query")
     if cb:
         cb_id = cb.get("id")
@@ -2358,10 +1132,15 @@ def handle_telegram_update(update: dict):
         user_app_url = _user_webapp_url(tg_uid)
         flow = _get_flow(tg_uid)
         if cb_id:
-            threading.Thread(target=tg_api_call, args=("answerCallbackQuery", {"callback_query_id": cb_id}, 1.2), daemon=True).start()
+            threading.Thread(
+                target=tg_api_call,
+                args=("answerCallbackQuery", {"callback_query_id": cb_id}, 1.2),
+                daemon=True,
+            ).start()
         if cb_data == "cancel_action":
             flow["step"] = None
             flow["data"] = {}
+            save_flow_db(tg_uid, flow)
             tg_api_call(
                 "sendMessage",
                 {
@@ -2374,12 +1153,12 @@ def handle_telegram_update(update: dict):
         if cb_data == "main_menu":
             flow["step"] = None
             flow["data"] = {}
+            save_flow_db(tg_uid, flow)
             tg_api_call(
                 "sendMessage",
                 {
                     "chat_id": chat_id,
                     "text": f"🏠 Main Menu — Balance: {user['wallet_balance']:.2f} ETB",
-                    "parse_mode": "Markdown",
                     "reply_markup": build_tg_reply_keyboard(lang, user_app_url),
                 },
             )
@@ -2393,6 +1172,7 @@ def handle_telegram_update(update: dict):
             val = cb_data.split(":", 1)[1]
             if val == "other":
                 flow["step"] = "deposit_enter_amount"
+                save_flow_db(tg_uid, flow)
                 tg_api_call(
                     "sendMessage",
                     {
@@ -2404,104 +1184,6 @@ def handle_telegram_update(update: dict):
             else:
                 send_deposit_amount_confirmed(chat_id, flow, float(val))
             return
-        if cb_data.startswith("adm_dep_ok:"):
-            if not _is_admin_user(tg_uid, tg_username):
-                tg_api_call("sendMessage", {"chat_id": chat_id, "text": f"⛔ ይህንን ማጽደቅ የሚችለው {ADMIN_USERNAME} ብቻ ነው።"})
-                return
-            dep_id = cb_data.split(":", 1)[1]
-            target_dep = next((d for d in PENDING_DEPOSITS if d["id"] == dep_id), None)
-            if not target_dep:
-                tg_api_call("sendMessage", {"chat_id": chat_id, "text": "⚠️ Deposit request not found."})
-                return
-            if target_dep["status"] != "pending":
-                tg_api_call(
-                    "sendMessage",
-                    {"chat_id": chat_id, "text": f"ℹ️ Deposit {dep_id} already {target_dep['status'].upper()}."},
-                )
-                return
-            proof_key = target_dep.get("tx_id") or f"ADM_{dep_id.upper()}"
-            if _db_is_receipt_used(proof_key) or proof_key in VERIFIED_RECEIPTS:
-                target_dep["status"] = "rejected"
-                tg_api_call("sendMessage", {"chat_id": chat_id, "text": f"⛔ Duplicate! ይህ ደረሰኝ ({proof_key}) ቀድሞ ጥቅም ላይ ውሏል።"})
-                return
-            target_dep["status"] = "approved"
-            VERIFIED_RECEIPTS[proof_key] = {
-                "user_id": target_dep["user_id"],
-                "bank": target_dep["bank"],
-                "amount": target_dep["amount"],
-                "date": time.strftime("%Y-%m-%d"),
-                "verified_at": time.time(),
-            }
-            if target_dep.get("sha_hex"):
-                USED_IMAGE_HASHES[target_dep["sha_hex"]] = {"proof_key": proof_key, "verified_at": time.time()}
-            db_record_verified_deposit(
-                proof_key=proof_key,
-                user_id=target_dep["user_id"],
-                bank=target_dep["bank"],
-                amount=target_dep["amount"],
-                receipt_date=time.strftime("%Y-%m-%d"),
-                raw_ref=target_dep.get("raw_text", ""),
-                sha_hex=target_dep.get("sha_hex", ""),
-                phash_hex=target_dep.get("phash_hex", ""),
-            )
-            cust_u = get_user(target_dep["user_id"])
-            cust_u["wallet_balance"] = round(cust_u["wallet_balance"] + target_dep["amount"], 2)
-            record_history(target_dep["user_id"], f"DEPOSIT — {target_dep['bank']}", target_dep["amount"], proof_key)
-            dep_num = target_dep.get("dep_num", 1)
-            ref_disp = target_dep.get("tx_id") or f"DEP-{dep_num}"
-            tg_api_call(
-                "sendMessage",
-                {
-                    "chat_id": chat_id,
-                    "text": f"✅ Deposit #{dep_num} Approved: +{target_dep['amount']:.2f} ETB ({target_dep['bank']}) for {target_dep['user_name']}.",
-                },
-            )
-            cust_uid = str(target_dep["user_id"])
-            tg_api_call(
-                "sendMessage",
-                {
-                    "chat_id": int(cust_uid) if cust_uid.isdigit() else cust_uid,
-                    "text": (
-                        f"✅ Deposit #{dep_num} Successful (Complete)\n"
-                        f"💰 Amount: +{target_dep['amount']:.2f} ETB\n"
-                        f"🏦 Method: {target_dep['bank']}\n"
-                        f"🧾 Ref: {ref_disp}\n"
-                        f"💵 New Balance: {cust_u['wallet_balance']:.2f} ETB"
-                    ),
-                },
-            )
-            return
-        if cb_data.startswith("adm_dep_no:"):
-            if not _is_admin_user(tg_uid, tg_username):
-                tg_api_call("sendMessage", {"chat_id": chat_id, "text": f"⛔ ይህንን ማስተዳደር የሚችለው {ADMIN_USERNAME} ብቻ ነው።"})
-                return
-            dep_id = cb_data.split(":", 1)[1]
-            target_dep = next((d for d in PENDING_DEPOSITS if d["id"] == dep_id), None)
-            if not target_dep or target_dep["status"] != "pending":
-                return
-            target_dep["status"] = "rejected"
-            dep_num = target_dep.get("dep_num", 1)
-            raw_admin = (ADMIN_USERNAME or "@ethio_keno_play_26").strip()
-            supporter_handle = raw_admin if raw_admin.startswith("@") else f"@{raw_admin}"
-            tg_api_call(
-                "sendMessage",
-                {
-                    "chat_id": chat_id,
-                    "text": f"❌ Deposit #{dep_num} Rejected ({dep_id}) for {target_dep['user_name']}.",
-                },
-            )
-            cust_uid = str(target_dep["user_id"])
-            tg_api_call(
-                "sendMessage",
-                {
-                    "chat_id": int(cust_uid) if cust_uid.isdigit() else cust_uid,
-                    "text": (
-                        f"❌ Deposit (#{dep_num}) was rejected. Please verify your receipt or contact Support.\n"
-                        f"📩 Support: {supporter_handle}"
-                    ),
-                },
-            )
-            return
         if cb_data.startswith("wd_bank:"):
             method = cb_data.split(":", 1)[1]
             if method in ("Telebirr", "CBE"):
@@ -2511,6 +1193,7 @@ def handle_telegram_update(update: dict):
             val = cb_data.split(":", 1)[1]
             if val == "other":
                 flow["step"] = "withdraw_enter_amount"
+                save_flow_db(tg_uid, flow)
                 tg_api_call(
                     "sendMessage",
                     {
@@ -2527,6 +1210,7 @@ def handle_telegram_update(update: dict):
             if chosen in ("am", "sid", "en", "om", "ti"):
                 CURRENT_LANG["code"] = chosen
                 flow["step"] = None
+                save_flow_db(tg_uid, flow)
                 lang_names = {
                     "am": "አማርኛ",
                     "sid": "Sidaama (ሲዳምኛ)",
@@ -2539,7 +1223,6 @@ def handle_telegram_update(update: dict):
                     {
                         "chat_id": chat_id,
                         "text": f"🌐 Language updated: {lang_names[chosen]}",
-                        "parse_mode": "Markdown",
                         "reply_markup": build_tg_reply_keyboard(chosen, _user_webapp_url(tg_uid)),
                     },
                 )
@@ -2550,26 +1233,7 @@ def handle_telegram_update(update: dict):
                 return
             req_id = cb_data.split(":", 1)[1]
             target_req = next((r for r in WITHDRAW_REQUESTS if r["id"] == req_id), None)
-            if not target_req:
-                tg_api_call(
-                    "editMessageText",
-                    {
-                        "chat_id": chat_id,
-                        "message_id": cb_msg.get("message_id"),
-                        "text": "⚠️ Withdrawal request not found or server restarted.",
-                    },
-                )
-                return
-            if target_req["status"] != "pending":
-                tg_api_call(
-                    "editMessageText",
-                    {
-                        "chat_id": chat_id,
-                        "message_id": cb_msg.get("message_id"),
-                        "text": f"ℹ️ Request {req_id} already {target_req['status'].upper()}.",
-                        "parse_mode": "Markdown",
-                    },
-                )
+            if not target_req or target_req["status"] != "pending":
                 return
             target_req["status"] = "approved"
             record_history(
@@ -2590,7 +1254,6 @@ def handle_telegram_update(update: dict):
                         f"• Account: {target_req['account_number']}\n"
                         f"• Player: {target_req['user_name']}"
                     ),
-                    "parse_mode": "Markdown",
                 },
             )
             cust_uid = str(target_req["user_id"])
@@ -2605,7 +1268,6 @@ def handle_telegram_update(update: dict):
                         f"• Account: {target_req['account_number']}\n"
                         f"• User ID: {cust_uid}"
                     ),
-                    "parse_mode": "Markdown",
                 },
             )
             return
@@ -2632,7 +1294,6 @@ def handle_telegram_update(update: dict):
                     "chat_id": chat_id,
                     "message_id": cb_msg.get("message_id"),
                     "text": f"❌ REJECTED & REFUNDED ({req_id}) — {target_req['amount']:.2f} ETB returned to {target_req['user_name']}.",
-                    "parse_mode": "Markdown",
                 },
             )
             cust_uid = str(target_req["user_id"])
@@ -2645,7 +1306,6 @@ def handle_telegram_update(update: dict):
                         f"• Amount: {target_req['amount']:.2f} ETB ({target_req['method']})\n"
                         f"ገንዘብዎ ({target_req['amount']:.2f} ETB) ወደ ባላንስዎ ተመልሷል።"
                     ),
-                    "parse_mode": "Markdown",
                 },
             )
             return
@@ -2734,62 +1394,11 @@ def handle_telegram_update(update: dict):
     text = (msg.get("text") or "").strip()
     low = text.lower()
 
-    if text.startswith("/post") or low.startswith("post:") or text.startswith("ፖስት:"):
-        if not _is_admin_user(tg_uid, tg_username):
-            tg_api_call(
-                "sendMessage",
-                {
-                    "chat_id": chat_id,
-                    "text": f"⛔ ፖስት ማድረግ የሚችለው የአድሚኑ አካውንት ({ADMIN_USERNAME}) ብቻ ነው።",
-                    "reply_markup": build_tg_reply_keyboard(lang, user_app_url),
-                },
-            )
-            return
-        if ":" in text:
-            post_body = text.split(":", 1)[1].strip()
-        elif text.startswith("/post"):
-            post_body = text[5:].strip()
-        else:
-            post_body = ""
-        if not post_body:
-            tg_api_call(
-                "sendMessage",
-                {
-                    "chat_id": chat_id,
-                    "text": "⚠️ እባክዎ የሚላከውን ፖስት ጽሁፍ አብረው ያስገቡ (ለምሳሌ: /post ሰላም ለሁሉም)።",
-                    "parse_mode": "Markdown",
-                    "reply_markup": build_tg_reply_keyboard(lang, user_app_url),
-                },
-            )
-            return
-        sent_count = 0
-        for uid, u in list(USERS.items()):
-            if not str(uid).isdigit():
-                continue
-            res_p = tg_api_call(
-                "sendMessage",
-                {
-                    "chat_id": int(uid),
-                    "text": post_body,
-                    "reply_markup": build_tg_reply_keyboard(lang, _user_webapp_url(str(uid))),
-                },
-            )
-            if isinstance(res_p, dict) and res_p.get("ok"):
-                sent_count += 1
-        tg_api_call(
-            "sendMessage",
-            {
-                "chat_id": chat_id,
-                "text": f"✅ ፖስቱ በ {ADMIN_USERNAME} በቀጥታ ተልኳል ({sent_count} ተጠቃሚዎች ደርሷቸዋል)።",
-                "reply_markup": build_tg_reply_keyboard(lang, user_app_url),
-            },
-        )
-        return
-
     if text.startswith("/start") or low == "start":
         user["started"] = True
         flow["step"] = None
         flow["data"] = {}
+        save_flow_db(tg_uid, flow)
         parts = text.split(maxsplit=1)
         if len(parts) > 1 and (parts[1].startswith("inv_") or parts[1].startswith("ref_")) and not user.get("registered"):
             inviter_id = parts[1][4:].strip()
@@ -2805,7 +1414,6 @@ def handle_telegram_update(update: dict):
                         "🟢 ቦቱ አየር ላይ ነው (LIVE & ONLINE)!\n"
                         "🎉 እንኳን ደህና መጡ ወደ Ethio-Bingo! (Welcome!)\n"
                         "━━━━━━━━━━━━━━━━━━━━\n"
-                        f"✨ በፍጥነት ይጫወቱ፣ ያሸንፉ እና ሽልማት ያግኙ!\n"
                         f"🎁 ሲመዘገቡ አንድ ጊዜ +{int(WELCOME_BONUS_ETB)} ETB ቦነስ ያገኛሉ።\n\n"
                         "ለመመዝገብ ከታች ያለውን 📱 Share Contact አዝራር ይንኩ፦"
                     ),
@@ -2842,6 +1450,7 @@ def handle_telegram_update(update: dict):
     if text == "❌ Cancel":
         flow["step"] = None
         flow["data"] = {}
+        save_flow_db(tg_uid, flow)
         tg_api_call(
             "sendMessage",
             {
@@ -2855,12 +1464,12 @@ def handle_telegram_update(update: dict):
     if "balance" in low or "ባላንስ" in low:
         flow["step"] = None
         flow["data"] = {}
+        save_flow_db(tg_uid, flow)
         tg_api_call(
             "sendMessage",
             {
                 "chat_id": chat_id,
                 "text": f"💰 Available Balance: {user['wallet_balance']:.2f} ETB",
-                "parse_mode": "Markdown",
                 "reply_markup": build_tg_reply_keyboard(lang, user_app_url),
             },
         )
@@ -2868,12 +1477,12 @@ def handle_telegram_update(update: dict):
     elif "deposit" in low or "ዲፖዚት" in low:
         flow["step"] = "deposit_choose_bank"
         flow["data"] = {}
+        save_flow_db(tg_uid, flow)
         tg_api_call(
             "sendMessage",
             {
                 "chat_id": chat_id,
                 "text": "💳 Deposit Funds\nSelect a payment method:",
-                "parse_mode": "Markdown",
                 "reply_markup": build_deposit_method_inline(),
             },
         )
@@ -2881,12 +1490,12 @@ def handle_telegram_update(update: dict):
     elif "withdraw" in low or "ዊዝድሮ" in low:
         flow["step"] = "withdraw_choose_bank"
         flow["data"] = {}
+        save_flow_db(tg_uid, flow)
         tg_api_call(
             "sendMessage",
             {
                 "chat_id": chat_id,
                 "text": "💸 Withdraw Funds\nChoose your payout method:",
-                "parse_mode": "Markdown",
                 "reply_markup": build_withdraw_method_inline(),
             },
         )
@@ -2894,12 +1503,12 @@ def handle_telegram_update(update: dict):
     elif "transfer" in low or "ትራንስፈር" in low:
         flow["step"] = "transfer_enter_recipient"
         flow["data"] = {}
+        save_flow_db(tg_uid, flow)
         tg_api_call(
             "sendMessage",
             {
                 "chat_id": chat_id,
                 "text": "🔁 P2P Transfer\nEnter recipient phone number or @username:",
-                "parse_mode": "Markdown",
                 "reply_markup": build_cancel_inline(),
             },
         )
@@ -2907,6 +1516,7 @@ def handle_telegram_update(update: dict):
     elif "history" in low or "ታሪክ" in low:
         flow["step"] = None
         flow["data"] = {}
+        save_flow_db(tg_uid, flow)
         hist = user.get("history") or []
         if not hist:
             htxt = "📜 Recent 10 Transactions\nNo transactions yet."
@@ -2923,7 +1533,6 @@ def handle_telegram_update(update: dict):
             {
                 "chat_id": chat_id,
                 "text": htxt,
-                "parse_mode": "Markdown",
                 "reply_markup": build_main_menu_inline(),
             },
         )
@@ -2931,18 +1540,18 @@ def handle_telegram_update(update: dict):
     elif any(k in low for k in ("invite", "ጋብዝ", "👥", "/invite")):
         flow["step"] = None
         flow["data"] = {}
-        print(f"[TG] Handling Invite for uid={tg_uid} chat={chat_id}")
+        save_flow_db(tg_uid, flow)
         _send_invite_card(chat_id, tg_uid, user)
         return
     elif any(k in low for k in ("language", "ቋንቋ", "🌐", "/language")):
         flow["step"] = "choose_language"
         flow["data"] = {}
+        save_flow_db(tg_uid, flow)
         tg_api_call(
             "sendMessage",
             {
                 "chat_id": chat_id,
                 "text": "🌐 Choose Language / ቋንቋ ይምረጡ\nPlease select your preferred language below:",
-                "parse_mode": "Markdown",
                 "reply_markup": build_language_inline(lang),
             },
         )
@@ -2950,6 +1559,7 @@ def handle_telegram_update(update: dict):
     elif any(k in low for k in ("help", "rules", "rule", "supporter", "ህግ", "🆘", "🛡️", "/help", "/rules")):
         flow["step"] = None
         flow["data"] = {}
+        save_flow_db(tg_uid, flow)
         _send_supporter_team_and_rule(chat_id)
         return
 
@@ -2966,7 +1576,6 @@ def handle_telegram_update(update: dict):
                 {
                     "chat_id": chat_id,
                     "text": "Please select Telebirr or CBE (Bank):",
-                    "parse_mode": "Markdown",
                     "reply_markup": build_deposit_method_inline(),
                 },
             )
@@ -3008,7 +1617,7 @@ def handle_telegram_update(update: dict):
         screenshot_name = ""
         tg_photo_fid = ""
         if photos:
-            best_photo = photos[-2] if len(photos) >= 2 else photos[-1]
+            best_photo = photos[-1]
             tg_photo_fid = str(best_photo.get("file_id") or "")
             uid_part = str(best_photo.get("file_unique_id") or tg_photo_fid)
             screenshot_name = f"photo_{uid_part}.jpg"
@@ -3017,24 +1626,21 @@ def handle_telegram_update(update: dict):
             tg_photo_fid = str(doc.get("file_id") or "")
             uid_part = str(doc.get("file_unique_id") or tg_photo_fid or fname)
             screenshot_name = f"doc_{uid_part}_{fname}"
+
         receipt_text = (text or msg.get("caption") or "").strip()
         dep_num = next_deposit_number()
 
         flow["step"] = None
         flow["data"] = {}
-        _save_flow_db(tg_uid, flow)
+        save_flow_db(tg_uid, flow)
 
         raw_img_bytes = b""
         if tg_photo_fid:
             raw_img_bytes = _download_telegram_file_bytes(tg_photo_fid, timeout_sec=5.0)
 
-        raw_admin = (ADMIN_USERNAME or "@ethio_keno_play_26").strip()
-        supporter_handle = raw_admin if raw_admin.startswith("@") else f"@{raw_admin}"
-        extracted_tx = _extract_transaction_id(receipt_text, bank)
-        extracted_url = _extract_receipt_url(receipt_text)
-
+        # Single unified verification pipeline: checks QR/image, SMS/FT/link, and polls CBE/Telebirr verification
         try:
-            status, info, meta = verify_deposit_strict(
+            status, info, meta = DEPOSIT_CONTROLLER.verify_and_commit_deposit(
                 user_id=tg_uid,
                 bank=bank,
                 receipt_text=receipt_text,
@@ -3043,62 +1649,60 @@ def handle_telegram_update(update: dict):
                 amount=amt,
                 tg_photo_fid=tg_photo_fid,
             )
-        except Exception as ver_err:
-            print(f"[DEP VERIFY EXC] dep_num={dep_num}: {ver_err}")
-            status, info, meta = "REJECTED", f"ማረጋገጥ አልተቻለም። ችግር ካለ {supporter_handle} ያነጋግሩ።", {}
+        except Exception as exc:
+            status = "REJECTED"
+            info = f"በማጣራት ሂደት ችግር አጋጥሟል ({exc})። እባክዎ ትክክለኛ ስክሪንሾት/QR፣ ሙሉ SMS ወይም FT / Transaction ID ያስገቡ።"
+            meta = {}
 
         if status == "VERIFIED":
             proof_key = info
-            VERIFIED_RECEIPTS[proof_key] = {
-                "user_id": tg_uid,
-                "bank": bank,
-                "amount": amt,
-                "qr_data": meta.get("qr_data", ""),
-                "date": time.strftime("%Y-%m-%d"),
-                "verified_at": time.time(),
-            }
-            if meta.get("sha_hex"):
-                USED_IMAGE_HASHES[meta["sha_hex"]] = {"proof_key": proof_key, "verified_at": time.time()}
-            db_record_verified_deposit(
-                proof_key=proof_key,
-                user_id=tg_uid,
-                bank=bank,
-                amount=amt,
-                receipt_date=time.strftime("%Y-%m-%d"),
-                raw_ref=receipt_text,
-                sha_hex=meta.get("sha_hex", ""),
-                phash_hex=meta.get("phash_hex", ""),
-            )
-            user["wallet_balance"] = round(user["wallet_balance"] + amt, 2)
-            record_history(tg_uid, f"DEPOSIT #{dep_num} — {bank}", amt, proof_key)
+            with WALLET_LOCK:
+                user["wallet_balance"] = round(user["wallet_balance"] + amt, 2)
+                VERIFIED_RECEIPTS[proof_key] = {
+                    "user_id": tg_uid,
+                    "bank": bank,
+                    "amount": amt,
+                    "qr_data": meta.get("qr_data", ""),
+                    "date": time.strftime("%Y-%m-%d"),
+                    "verified_at": time.time(),
+                }
+                if meta.get("sha_hex"):
+                    USED_IMAGE_HASHES[meta["sha_hex"]] = {"proof_key": proof_key, "verified_at": time.time()}
+                record_verified_deposit_db(
+                    proof_key=proof_key,
+                    user_id=tg_uid,
+                    bank=bank,
+                    amount=amt,
+                    receipt_date=time.strftime("%Y-%m-%d"),
+                    raw_ref=receipt_text,
+                    sha_hex=meta.get("sha_hex", ""),
+                    phash_hex=meta.get("phash_hex", ""),
+                )
+                record_history(tg_uid, f"DEPOSIT #{dep_num} — {bank}", amt, proof_key)
             tg_api_call(
                 "sendMessage",
                 {
                     "chat_id": chat_id,
                     "text": (
-                        f"✅ +{amt:.2f} ETB ተጨምሯል ({bank})\n"
-                        f"Ref: {proof_key}\n"
-                        f"Balance: {user['wallet_balance']:.2f} ETB"
+                        f"✅ ትክክል ነው! ይህንን (+{amt:.2f} ETB) ወደ ባላንስህ ገብቷል።\n"
+                        f"🏦 ዘዴ: {bank}\n"
+                        f"🧾 Ref: {proof_key}\n"
+                        f"💰 አዲስ ባላንስ: {user['wallet_balance']:.2f} ETB"
                     ),
                     "reply_markup": build_tg_reply_keyboard(lang, user_app_url),
                 },
             )
             return
 
-        # For FT / TX / link or invalid/unverified proof: tell user directly without sending to admin or stalling
-        if extracted_tx or extracted_url:
-            msg_out = (
-                f"❌ {info}\n"
-                f"ትክክል መሆኑን ካረጋገጡ ወይም ችግር ካለ {supporter_handle} ያነጋግሩ።"
-            )
-        else:
-            msg_out = f"❌ {info}\n📩 Support: {supporter_handle}"
-
+        # Explicit clear reason (and warning if applicable) when rejected
         tg_api_call(
             "sendMessage",
             {
                 "chat_id": chat_id,
-                "text": msg_out,
+                "text": (
+                    f"❌ ትክክል አይደለም! ይህ ክፍያ አልጸደቀም።\n"
+                    f"📌 ምክንያት: {info}"
+                ),
                 "reply_markup": build_tg_reply_keyboard(lang, user_app_url),
             },
         )
@@ -3116,7 +1720,6 @@ def handle_telegram_update(update: dict):
                 {
                     "chat_id": chat_id,
                     "text": "Please choose Telebirr or CBE:",
-                    "parse_mode": "Markdown",
                     "reply_markup": build_withdraw_method_inline(),
                 },
             )
@@ -3136,6 +1739,7 @@ def handle_telegram_update(update: dict):
             return
         flow["data"]["account"] = raw_acct
         flow["step"] = "withdraw_enter_amount"
+        save_flow_db(tg_uid, flow)
         tg_api_call(
             "sendMessage",
             {
@@ -3145,7 +1749,6 @@ def handle_telegram_update(update: dict):
                     f"💰 ያለዎት ባላንስ: {user['wallet_balance']:.2f} ETB\n\n"
                     f"ማውጣት የሚፈልጉትን ባላንስ (መጠን) ይምረጡ ወይም ይጻፉ (ዝቅተኛ {int(MIN_WITHDRAW_ETB)} ETB):"
                 ),
-                "parse_mode": "Markdown",
                 "reply_markup": build_amount_presets_inline("wd_amt"),
             },
         )
@@ -3183,19 +1786,18 @@ def handle_telegram_update(update: dict):
                 {
                     "chat_id": chat_id,
                     "text": "❌ Transfer is only allowed via phone number (e.g. 09...) or @username. Please enter a valid recipient:",
-                    "parse_mode": "Markdown",
                     "reply_markup": build_cancel_inline(),
                 },
             )
             return
         flow["data"] = {"recipient": target_raw}
         flow["step"] = "transfer_enter_amount"
+        save_flow_db(tg_uid, flow)
         tg_api_call(
             "sendMessage",
             {
                 "chat_id": chat_id,
                 "text": f"Recipient: {target_raw}\n💰 Available: {user['wallet_balance']:.2f} ETB\nEnter amount to transfer:",
-                "parse_mode": "Markdown",
                 "reply_markup": build_cancel_inline(),
             },
         )
@@ -3217,13 +1819,13 @@ def handle_telegram_update(update: dict):
         target_raw = flow["data"].get("recipient", "")
         flow["step"] = None
         flow["data"] = {}
+        save_flow_db(tg_uid, flow)
         if amt <= 0 or user["wallet_balance"] < amt:
             tg_api_call(
                 "sendMessage",
                 {
                     "chat_id": chat_id,
                     "text": f"❌ Insufficient balance! Available: {user['wallet_balance']:.2f} ETB (በቂ ባላንስ የለህም)",
-                    "parse_mode": "Markdown",
                     "reply_markup": build_tg_reply_keyboard(lang, user_app_url),
                 },
             )
@@ -3239,8 +1841,9 @@ def handle_telegram_update(update: dict):
                 clean_u = target_raw.lstrip("@").lower()
                 rec_id = f"u_{clean_u}"
                 receiver = get_user(rec_id, f"@{clean_u}", clean_u)
-        user["wallet_balance"] = round(user["wallet_balance"] - amt, 2)
-        receiver["wallet_balance"] = round(receiver["wallet_balance"] + amt, 2)
+        with WALLET_LOCK:
+            user["wallet_balance"] = round(user["wallet_balance"] - amt, 2)
+            receiver["wallet_balance"] = round(receiver["wallet_balance"] + amt, 2)
         record_history(tg_uid, f"TRANSFER → {target_raw}", -amt)
         record_history(receiver["user_id"], f"TRANSFER ← {user['name'] or tg_uid}", amt)
         tg_api_call(
@@ -3248,7 +1851,6 @@ def handle_telegram_update(update: dict):
             {
                 "chat_id": chat_id,
                 "text": f"✅ Transferred {amt:.2f} ETB to {target_raw}.\n💰 New Balance: {user['wallet_balance']:.2f} ETB",
-                "parse_mode": "Markdown",
                 "reply_markup": build_tg_reply_keyboard(lang, user_app_url),
             },
         )
@@ -3305,9 +1907,6 @@ def _safe_handle_update(payload: dict):
         handle_telegram_update(payload)
     except Exception as exc:
         print("Webhook error:", exc)
-
-
-PROCESSED_UPDATE_IDS: set = set()
 
 
 @app.route("/webhook/telegram", methods=["POST"])
@@ -3415,7 +2014,7 @@ def _handle_pick_cartela_locked():
     cid = int(data.get("cartela_id", 0))
     user = get_user(user_id)
     if room["phase"] != "selecting":
-        return jsonify({"ok": False, "message": "45s"})
+        return jsonify({"ok": False, "message": "60s"})
     if cid < 1 or cid > MAX_CARTELAS:
         return jsonify({"ok": False, "message": f"1–{MAX_CARTELAS}"})
     bet = room["bet_amount"]
@@ -3445,13 +2044,20 @@ def _handle_pick_cartela_locked():
 
 @app.route("/api/deposit", methods=["POST"])
 def api_deposit():
-    data = request.get_json(force=True)
-    user_id = str(data.get("user_id", "user_demo"))
+    data = request.get_json(silent=True) or {}
+    user_id = sanitize_user_id(data.get("user_id", "user_demo"))
+    _, is_banned = get_fraud_status_db(user_id)
+    if is_banned:
+        return jsonify({"ok": False, "message": "🚫 Account banned due to repeated invalid deposit attempts."}), 403
     user = get_user(user_id)
-    bank = data.get("bank", "Telebirr")
-    amount = float(data.get("amount", 0))
+    bank = str(data.get("bank", "Telebirr")).strip()
+    try:
+        amount = float(data.get("amount", 0))
+    except Exception:
+        return jsonify({"ok": False, "message": "Invalid amount"}), 400
     receipt_ref = str(data.get("receipt_ref", "")).strip()
-    status, info, meta = verify_deposit_strict(
+
+    status, info, meta = DEPOSIT_CONTROLLER.verify_and_commit_deposit(
         user_id=user_id,
         bank=bank,
         receipt_text=receipt_ref,
@@ -3459,31 +2065,35 @@ def api_deposit():
         screenshot_name="",
         amount=amount,
     )
-    if status == "REJECTED":
+    if status != "VERIFIED":
         return jsonify({"ok": False, "message": info})
-    if status == "PENDING":
-        return jsonify({"ok": True, "pending": True, "message": f"Pending: {info}"})
-    db_record_verified_deposit(
-        proof_key=info,
-        user_id=user_id,
-        bank=bank,
-        amount=amount,
-        receipt_date=time.strftime("%Y-%m-%d"),
-        raw_ref=receipt_ref,
-    )
-    user["wallet_balance"] = round(user["wallet_balance"] + amount, 2)
-    record_history(user_id, f"+ {bank}", amount, info)
+
+    with WALLET_LOCK:
+        user["wallet_balance"] = round(user["wallet_balance"] + amount, 2)
+        VERIFIED_RECEIPTS[info] = {
+            "user_id": user_id,
+            "bank": bank,
+            "amount": amount,
+            "date": time.strftime("%Y-%m-%d"),
+            "verified_at": time.time(),
+        }
+        record_verified_deposit_db(
+            proof_key=info,
+            user_id=user_id,
+            bank=bank,
+            amount=amount,
+            receipt_date=time.strftime("%Y-%m-%d"),
+            raw_ref=receipt_ref,
+            sha_hex=meta.get("sha_hex", ""),
+        )
+        record_history(user_id, f"+ {bank}", amount, info)
     return jsonify(
         {
             "ok": True,
             "wallet_balance": user["wallet_balance"],
-            "message": f"ደረሰኙ ተረጋግጧል! +{amount:.2f} ETB ተጨምሯል።",
+            "message": f"✅ ትክክል ነው! +{amount:.2f} ETB ወደ ባላንስህ ገብቷል።",
         }
     )
-
-
-LAST_ANNOUNCE_ROUND = {"round": -1, "last_ts": 0.0}
-AUTO_NUDGE_INTERVAL_SEC = 1800.0
 
 
 def _broadcast_game_started_nudge():
@@ -3518,19 +2128,20 @@ def _ensure_webhook_once():
 
 threading.Thread(target=_ensure_webhook_once, daemon=True).start()
 
-TTS_CACHE: Dict[str, bytes] = {}
-
-
 
 def _keep_alive_and_webhook_loop():
     base_url = (WEBAPP_URL or "https://ethio-keno-exlm.onrender.com").replace("http://", "https://")
     while True:
-        time.sleep(45)
+        time.sleep(KEEP_ALIVE_INTERVAL_SEC)
         try:
             sync_all_rooms_to_clock()
             _broadcast_game_started_nudge()
-            req = urllib.request.Request(f"{base_url}/api/state", method="GET")
-            with urllib.request.urlopen(req, timeout=8) as resp:
+            req = urllib.request.Request(
+                f"{base_url}/api/state",
+                headers={"User-Agent": "KeepAliveBot/1.0"},
+                method="GET",
+            )
+            with urllib.request.urlopen(req, timeout=20) as resp:
                 resp.read()
         except Exception:
             pass
