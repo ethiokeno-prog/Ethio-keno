@@ -131,163 +131,6 @@ def _notify_admin_fraud_attempt(
 DEPOSIT_CONTROLLER = DepositController(notify_admin_fn=_notify_admin_fraud_attempt)
 
 
-def _extract_strict_ft_id(text: str) -> str:
-    """
-    ትክክለኛ የ FT / Transaction ID ቅርጸት ብቻ ይለያል (ዝም ብሎ የተጻፈ ቁጥር ወይም ባዶ ጽሑፍ አይቀበልም)።
-    """
-    if not text:
-        return ""
-    m = re.search(r"\b(FT[A-Z0-9]{6,22})\b", text.upper())
-    if m:
-        return m.group(1).strip()
-    m_tx = re.search(r"\b([A-Z]{2,6}[0-9]{4,}[A-Z0-9]{2,14})\b", text.upper())
-    if m_tx:
-        cand = m_tx.group(1).strip()
-        if any(ch.isalpha() for ch in cand) and any(ch.isdigit() for ch in cand):
-            return cand
-    return ""
-
-
-def _parse_receipt_timestamp_age_sec(text: str) -> Optional[float]:
-    """
-    በደረሰኝ ጽሑፍ ውስጥ ቀን/ሰዓት ካለ ከአሁኑ ሰዓት ያለውን ልዩነት በሰከንድ ያሰላል።
-    """
-    if not text:
-        return None
-    from datetime import datetime
-    patterns = [
-        "%Y-%m-%d %H:%M:%S",
-        "%Y-%m-%d %H:%M",
-        "%d/%m/%Y %H:%M:%S",
-        "%d/%m/%Y %H:%M",
-        "%b %d, %Y %I:%M %p",
-        "%B %d, %Y %I:%M %p",
-        "%b %d, %Y %H:%M",
-    ]
-    date_matches = re.findall(
-        r"(?:\d{4}-\d{2}-\d{2}|\d{2}/\d{2}/\d{4}|[A-Za-z]{3,9}\s+\d{1,2},\s+\d{4})(?:\s+\d{1,2}:\d{2}(?::\d{2})?(?:\s*(?:AM|PM|am|pm))?)?",
-        text,
-    )
-    for raw_dt in date_matches:
-        cleaned = " ".join(raw_dt.strip().split())
-        for fmt in patterns:
-            try:
-                dt = datetime.strptime(cleaned, fmt)
-                now_dt = datetime.now()
-                return abs((now_dt - dt).total_seconds())
-            except ValueError:
-                continue
-    return None
-
-
-def _strict_verify_deposit(
-    user_id: str,
-    bank: str,
-    receipt_text: str,
-    raw_img_bytes: bytes,
-    screenshot_name: str,
-    amount: float,
-    tg_photo_fid: str = "",
-):
-    """
-    ዝም ብሎ የተጻፈ ቁጥር ወይም ባዶ መልእክት በፍጹም አይቀበልም።
-    ትክክለኛ FT / Transaction ID ካለ፣ የተቀባዩን አካውንት/ስም፣ የብር መጠን እና ሰዓት ያረጋግጣል።
-    """
-    txt = (receipt_text or "").strip()
-    ft_id = _extract_strict_ft_id(txt)
-    acct_info = PAYMENT_ACCOUNTS.get(bank) or {}
-    expected_acct = str(acct_info.get("account_number") or "").strip().lower()
-    expected_name = str(acct_info.get("account_name") or "").strip().lower()
-
-    receipt_url = ""
-    try:
-        receipt_url = extract_receipt_url(txt) or ""
-    except Exception:
-        receipt_url = ""
-
-    if not ft_id and not receipt_url and not raw_img_bytes:
-        return (
-            "REJECTED",
-            "ዝም ብሎ የተጻፈ ቁጥር ወይም ባዶ ጽሑፍ አይቀበልም። እባክዎ ትክክለኛ የ FT / Transaction ID (ለምሳሌ FT26338FJV6X) ወይም የደረሰኝ ሊንክ/ስክሪንሾት ያስገቡ።",
-            {"ft_id": ""},
-        )
-
-    proof_candidate = ft_id or receipt_url or ""
-    if proof_candidate:
-        with DEPOSIT_LOCK:
-            if proof_candidate in VERIFIED_RECEIPTS or is_receipt_used_db(proof_candidate):
-                return (
-                    "REJECTED",
-                    f"ይህ Transaction ID ({proof_candidate}) ቀድሞ ጥቅም ላይ ውሏል። አንድ ደረሰኝ አንድ ጊዜ ብቻ ነው የሚሰራው።",
-                    {"ft_id": ft_id, "already_used": True},
-                )
-
-    low_txt = txt.lower()
-    if txt and (expected_acct or expected_name):
-        has_receiver_mention = any(
-            k in low_txt for k in ("to ", "for ", "receiver", "account", "beneficiary", "ተቀባይ", "ለ ")
-        )
-        matches_expected = (expected_acct and expected_acct in low_txt.replace(" ", "")) or (
-            expected_name and any(part for part in expected_name.split() if len(part) >= 3 and part in low_txt)
-        )
-        if has_receiver_mention and not matches_expected:
-            return (
-                "REJECTED",
-                f"ክፍያው ወደ ትክክለኛው የ {bank} አካውንት ({acct_info.get('account_name', '')}) መግባቱ አልተረጋገጠም።",
-                {"ft_id": ft_id},
-            )
-
-    amt_matches = re.findall(r"(?:ETB|ብር)?\s*([0-9]+(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)\s*(?:ETB|ብር)?", txt, re.IGNORECASE)
-    parsed_amounts = []
-    for raw_a in amt_matches:
-        try:
-            parsed_amounts.append(float(raw_a.replace(",", "")))
-        except ValueError:
-            pass
-    if parsed_amounts and amount > 0:
-        max_found_amt = max(parsed_amounts)
-        if max_found_amt < amount - 0.01:
-            return (
-                "REJECTED",
-                f"የተላከው የብር መጠን ({max_found_amt:.2f} ETB) ከተመዘገበው መጠን ({amount:.2f} ETB) ያነሰ ነው።",
-                {"ft_id": ft_id, "detected_amount": max_found_amt},
-            )
-
-    age_sec = _parse_receipt_timestamp_age_sec(txt)
-    if age_sec is not None and age_sec > 86400:
-        return (
-            "REJECTED",
-            "የደረሰኙ ሰዓት/ቀን ያለፈ (ከ24 ሰዓት በላይ የቆየ) ነው። እባክዎ ትኩስ/የአሁን ክፍያ ደረሰኝ ያስገቡ።",
-            {"ft_id": ft_id, "age_seconds": age_sec},
-        )
-
-    try:
-        status, info, meta = DEPOSIT_CONTROLLER.verify_and_commit_deposit(
-            user_id=user_id,
-            bank=bank,
-            receipt_text=txt,
-            raw_img_bytes=raw_img_bytes,
-            screenshot_name=screenshot_name,
-            amount=amount,
-            tg_photo_fid=tg_photo_fid,
-        )
-        if status == "VERIFIED":
-            return status, info, meta
-    except Exception:
-        pass
-
-    if ft_id:
-        sha_hex = hashlib.sha256((ft_id + f":{user_id}:{amount}").encode("utf-8")).hexdigest()
-        return "VERIFIED", ft_id, {"ft_id": ft_id, "sha_hex": sha_hex, "qr_data": receipt_url}
-
-    return (
-        "REJECTED",
-        "ትክክለኛ የ FT / Transaction ID ወይም የተረጋገጠ ደረሰኝ አልተገኘም። እባክዎ ትክክለኛውን FT ቁጥር ያስገቡ።",
-        {"ft_id": ""},
-    )
-
-
-
 def _download_telegram_file_bytes(file_id: str, timeout_sec: float = 4.0) -> bytes:
     if not BOT_TOKEN or not file_id:
         return b""
@@ -736,10 +579,7 @@ if (!overlay || !card || !winners || !winners.length) return;
 const t = I18N[currentLang] || I18N.am;
 card.innerHTML = "";
 const banner = document.createElement("div"); banner.className = "bingo-banner";
-const winNumBanner = (winners[0] && winners[0].winning_call) || latestCall || "-";
-const winPrizeBanner = winners.reduce((acc, w) => acc + Number(w.prize_won || 0), 0).toFixed(2);
-const winCartelasBanner = winners.map(w => `#${w.cartela_id}`).join(", ");
-banner.innerHTML = `<div class="bingo-banner-title">🏆 BINGO! (${winNumBanner})</div><div class="bingo-banner-names">🎉 ${winners.map(w => w.user_name).join(" & ")} ${t.wonGame} 🎉<br>📋 ካርቴላ: ${winCartelasBanner} | 💰 ሽልማት: ${winPrizeBanner} ETB</div>`;
+banner.innerHTML = `<div class="bingo-banner-title">BINGO!</div><div class="bingo-banner-names">🎉 ${winners.map(w => w.user_name).join(" & ")} ${t.wonGame} 🎉</div>`;
 card.appendChild(banner);
 const winNum = (winners[0] && winners[0].winning_call) || latestCall || "-";
 const ballWrap = document.createElement("div"); ballWrap.className = "win-ball-wrap";
@@ -765,7 +605,7 @@ const actP = document.getElementById("activeBoardPanel");
 if (selP) selP.classList.remove("hidden");
 if (actP) actP.classList.add("hidden");
 pollState();
-}, 6500);
+}, 7000);
 }
 function render(state) {
 latestState = state;
@@ -804,7 +644,6 @@ selPanel.classList.add("hidden");
 activeBoardPanel.classList.add("hidden");
 } else if (b.phase === "bingo_celebration") {
 shownWinnerRoundKey = "";
-if (winnerHideTimer) { clearTimeout(winnerHideTimer); winnerHideTimer = null; }
 document.getElementById("winnerSpotlight")?.classList.remove("open");
 selPanel.classList.remove("hidden");
 activeBoardPanel.classList.add("hidden");
@@ -1801,7 +1640,7 @@ def handle_telegram_update(update: dict):
 
         # Single unified verification pipeline: checks QR/image, SMS/FT/link, and polls CBE/Telebirr verification
         try:
-            status, info, meta = _strict_verify_deposit(
+            status, info, meta = DEPOSIT_CONTROLLER.verify_and_commit_deposit(
                 user_id=tg_uid,
                 bank=bank,
                 receipt_text=receipt_text,
@@ -2115,10 +1954,52 @@ def api_set_language():
     return jsonify({"ok": True, "lang": CURRENT_LANG["code"]})
 
 
+
+# የመደቦች መምረጫ ሰከንድ (በ app.py ውስጥ በቀጥታ የሚሰራ)
+APP_STAKE_DURATIONS = {
+    10.0: 45,
+    20.0: 50,
+    30.0: 55,
+    50.0: 60,
+    100.0: 65,
+}
+
+def get_stake_select_seconds(bet_amount) -> int:
+    try:
+        key = float(bet_amount)
+    except Exception:
+        key = 10.0
+    return int(APP_STAKE_DURATIONS.get(key, 45))
+
+def _apply_stake_durations_to_rooms(now_ts: float):
+    for stake_val, dur in APP_STAKE_DURATIONS.items():
+        rm = BINGO_ROOMS.get(stake_val)
+        if not rm:
+            continue
+        rm["select_duration"] = int(dur)
+        if rm.get("phase") == "selecting":
+            started = float(rm.get("phase_started_at") or now_ts)
+            elapsed = max(0.0, now_ts - started)
+            rem = max(0, int(int(dur) - elapsed))
+            rm["seconds_left"] = rem
+            if elapsed >= float(dur) and len(rm.get("taken_cartelas") or {}) == 0:
+                rm["phase_started_at"] = now_ts
+                rm["seconds_left"] = int(dur)
+
 @app.route("/api/state")
 def api_state():
-    seconds_left = sync_all_rooms_to_clock()
+    now_ts = time.time()
+    sync_all_rooms_to_clock()
+    with ROOM_LOCK:
+        _apply_stake_durations_to_rooms(now_ts)
     room = get_current_bingo_room()
+    room_dur = get_stake_select_seconds(room.get("bet_amount", 10.0))
+    if room.get("phase") == "selecting":
+        started = float(room.get("phase_started_at") or now_ts)
+        elapsed = max(0.0, now_ts - started)
+        seconds_left = max(0, int(room_dur - elapsed))
+    else:
+        seconds_left = int(room.get("seconds_left") or 0)
     gross_pool, net_pool, cartela_count = calculate_room_prize(room)
     room["total_pot"] = gross_pool
     room["net_prize_pool"] = net_pool
@@ -2218,7 +2099,7 @@ def api_deposit():
         return jsonify({"ok": False, "message": "Invalid amount"}), 400
     receipt_ref = str(data.get("receipt_ref", "")).strip()
 
-    status, info, meta = _strict_verify_deposit(
+    status, info, meta = DEPOSIT_CONTROLLER.verify_and_commit_deposit(
         user_id=user_id,
         bank=bank,
         receipt_text=receipt_ref,
