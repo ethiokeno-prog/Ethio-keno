@@ -753,8 +753,17 @@ def _get_flow(tg_uid: str) -> dict:
     return USER_BOT_FLOW[uid]
 
 
+def _get_main_app_base_url() -> str:
+    env_url = (os.environ.get("WEBAPP_URL") or os.environ.get("RENDER_EXTERNAL_URL") or WEBAPP_URL or "").strip()
+    if env_url:
+        return env_url.rstrip("/")
+    return ""
+
+
 def _user_webapp_url(tg_uid: str) -> str:
-    base = WEBAPP_URL or "https://ethio-keno-exlm.onrender.com"
+    base = _get_main_app_base_url()
+    if not base:
+        return ""
     sep = "&" if "?" in base else "?"
     return f"{base}{sep}uid={urllib.parse.quote(str(tg_uid))}"
 
@@ -1685,6 +1694,24 @@ def handle_telegram_update(update: dict):
             info = f"በማጣራት ሂደት ችግር አጋጥሟል ({exc})። እባክዎ ትክክለኛ ስክሪንሾት/QR፣ ሙሉ SMS ወይም FT / Transaction ID ያስገቡ።"
             meta = {}
 
+        if status == "PENDING":
+            record_history(tg_uid, f"DEPOSIT #{dep_num} — {bank} (Pending)", 0.0, info)
+            tg_api_call(
+                "sendMessage",
+                {
+                    "chat_id": chat_id,
+                    "text": (
+                        f"⏳ Pending Verification\n"
+                        f"• ዘዴ: {bank}\n"
+                        f"• መጠን: {amt:.2f} ETB\n"
+                        f"• ሁኔታ: {info}\n"
+                        f"ባንክ ፖርታል ሲመልስ ወይም ሲረጋገጥ ወደ ባላንስህ ይገባል።"
+                    ),
+                    "reply_markup": build_tg_reply_keyboard(lang, user_app_url),
+                },
+            )
+            return
+
         if status == "VERIFIED":
             proof_key = info
             with WALLET_LOCK:
@@ -2304,8 +2331,8 @@ def _broadcast_game_started_nudge():
 
 
 def _ensure_webhook_once():
-    base_url = (WEBAPP_URL or "https://ethio-keno-exlm.onrender.com").replace("http://", "https://")
-    if BOT_TOKEN:
+    base_url = _get_main_app_base_url().replace("http://", "https://")
+    if BOT_TOKEN and base_url:
         tg_api_call("setWebhook", {"url": f"{base_url}/webhook/telegram", "drop_pending_updates": False})
 
 
@@ -2313,19 +2340,20 @@ threading.Thread(target=_ensure_webhook_once, daemon=True).start()
 
 
 def _keep_alive_and_webhook_loop():
-    base_url = (WEBAPP_URL or "https://ethio-keno-exlm.onrender.com").replace("http://", "https://")
     while True:
         time.sleep(KEEP_ALIVE_INTERVAL_SEC)
         try:
             sync_all_rooms_to_clock()
             _broadcast_game_started_nudge()
-            req = urllib.request.Request(
-                f"{base_url}/api/state",
-                headers={"User-Agent": "KeepAliveBot/1.0"},
-                method="GET",
-            )
-            with urllib.request.urlopen(req, timeout=20) as resp:
-                resp.read()
+            base_url = _get_main_app_base_url().replace("http://", "https://")
+            if base_url:
+                req = urllib.request.Request(
+                    f"{base_url}/api/state",
+                    headers={"User-Agent": "KeepAliveBot/1.0"},
+                    method="GET",
+                )
+                with urllib.request.urlopen(req, timeout=20) as resp:
+                    resp.read()
         except Exception:
             pass
 
