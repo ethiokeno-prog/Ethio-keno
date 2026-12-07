@@ -1,0 +1,1170 @@
+import datetime
+import hashlib
+import html
+import inspect
+import ipaddress
+import json
+import os
+import re
+import socket
+import sqlite3
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import zlib
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+import security as _security_mod
+from config import ADMIN_USERNAME, PAYMENT_ACCOUNTS
+from security import (
+    is_receipt_used_db,
+    log_security_event,
+    record_fraud_strike_db,
+)
+
+DEPOSIT_LOCK = threading.Lock()
+PENDING_DEPOSITS: Dict[str, dict] = {}
+USED_IMAGE_HASHES: Dict[str, dict] = {}
+VERIFIED_RECEIPTS: Dict[str, dict] = {}
+
+_DB_INIT_LOCK = threading.Lock()
+_DB_INITIALIZED_PATH: Optional[str] = None
+
+# Strict receipt host allowlist to block SSRF & fake-receipt-server spoofing.
+_ALLOWED_RECEIPT_HOSTS: Dict[str, Tuple[int, ...]] = {
+    "apps.cbe.com.et": (100, 443),
+    "transactioninfo.ethiotelecom.et": (443,),
+}
+
+_STOP_WORDS = {
+    "TELEBIRR",
+    "ETHIOTELECOM",
+    "TRANSACTION",
+    "CONFIRMED",
+    "COMPLETED",
+    "SUCCESSFUL",
+    "REFERENCE",
+    "RECEIPT",
+    "ACCOUNT",
+    "BALANCE",
+    "TRANSFER",
+    "TRANSFERRED",
+    "PAYMENT",
+    "COMMERCIAL",
+    "ETHIOPIA",
+    "SERVICE",
+    "CUSTOMER",
+    "MESSAGE",
+    "DETAILS",
+    "INVOICE",
+    "AMOUNT",
+    "NUMBER",
+    "STATUS",
+    "MOBILE",
+    "BANKING",
+}
+
+_RECEIVER_KEYWORDS = (
+    "to",
+    "receiver",
+    "recipient",
+    "beneficiary",
+    "credited",
+    "credit account",
+    "credited account",
+    "receiver account",
+    "receiver no",
+    "payee",
+    "ወደ",
+    "ተቀባይ",
+)
+
+_MAX_RESPONSE_BYTES = 2 * 1024 * 1024  # 2 MB cap against memory exhaustion
+
+
+def _get_guard_db_path() -> str:
+    env_path = (os.environ.get("DEPOSIT_GUARD_DB_PATH") or "").strip()
+    if env_path:
+        return env_path
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "deposit_guard.sqlite3")
+
+
+def _ensure_guard_db() -> sqlite3.Connection:
+    global _DB_INITIALIZED_PATH
+    db_path = _get_guard_db_path()
+    parent = os.path.dirname(os.path.abspath(db_path))
+    if parent and not os.path.exists(parent):
+        os.makedirs(parent, exist_ok=True)
+    conn = sqlite3.connect(db_path, timeout=15.0, isolation_level=None)
+    with _DB_INIT_LOCK:
+        if _DB_INITIALIZED_PATH != db_path:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS used_receipts (
+                    proof_key TEXT PRIMARY KEY,
+                    tx_id TEXT NOT NULL,
+                    user_id TEXT NOT NULL,
+                    bank TEXT NOT NULL,
+                    amount REAL NOT NULL,
+                    created_at REAL NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_used_receipts_tx_id ON used_receipts(tx_id)"
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS used_image_hashes (
+                    img_hash TEXT PRIMARY KEY,
+                    proof_key TEXT NOT NULL,
+                    user_id TEXT NOT NULL,
+                    created_at REAL NOT NULL
+                )
+                """
+            )
+            _DB_INITIALIZED_PATH = db_path
+    return conn
+
+
+def _call_optional_security(func_name: str, *args, **kwargs):
+    fn = getattr(_security_mod, func_name, None)
+    if not callable(fn):
+        return None
+    try:
+        sig = inspect.signature(fn)
+        params = list(sig.parameters.values())
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
+        has_var_pos = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params)
+        if has_var_kw:
+            return fn(*args, **kwargs)
+        filtered_kw = {k: v for k, v in kwargs.items() if k in sig.parameters}
+        if has_var_pos:
+            return fn(*args, **filtered_kw)
+        pos_cap = sum(
+            1
+            for p in params
+            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        )
+        return fn(*args[:pos_cap], **filtered_kw)
+    except Exception:
+        return None
+
+
+def _canonical_proof_key(tx_id: str) -> str:
+    clean = re.sub(r"[^A-Z0-9]", "", (tx_id or "").strip().upper())
+    if not clean:
+        return ""
+    # CBE receipt URLs often append an 8-digit branch/account suffix to a 12-char FT ID (total >= 18 chars).
+    if clean.startswith("FT") and len(clean) >= 18:
+        return clean[:12]
+    return clean
+
+
+def _normalize_eth_phone_or_acct(digits: str) -> str:
+    d = re.sub(r"\D", "", digits or "")
+    if len(d) == 12 and d.startswith("2519"):
+        return "0" + d[3:]
+    if len(d) == 9 and d.startswith("9"):
+        return "0" + d
+    return d
+
+
+def _assert_public_host(host: str) -> None:
+    if not host:
+        raise ValueError("Untrusted receipt host")
+    clean_host = host.strip("[]")
+    try:
+        ip_obj = ipaddress.ip_address(clean_host)
+    except ValueError:
+        ip_obj = None
+
+    if ip_obj is not None:
+        if (
+            ip_obj.is_private
+            or ip_obj.is_loopback
+            or ip_obj.is_link_local
+            or ip_obj.is_multicast
+            or ip_obj.is_reserved
+            or ip_obj.is_unspecified
+        ):
+            raise ValueError("Blocked non-public IP")
+        return
+
+    try:
+        infos = socket.getaddrinfo(clean_host, None)
+    except OSError as exc:
+        raise urllib.error.URLError(f"DNS resolution failed: {exc}") from exc
+
+    if not infos:
+        raise urllib.error.URLError("Empty DNS response")
+
+    for info in infos:
+        addr = info[4][0].split("%")[0]
+        resolved_ip = ipaddress.ip_address(addr)
+        if (
+            resolved_ip.is_private
+            or resolved_ip.is_loopback
+            or resolved_ip.is_link_local
+            or resolved_ip.is_multicast
+            or resolved_ip.is_reserved
+            or resolved_ip.is_unspecified
+        ):
+            raise ValueError("Blocked non-public resolved IP")
+
+
+def _is_allowed_receipt_url(url: str, allow_custom_api: bool = False) -> bool:
+    if not url:
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(url.strip())
+    except Exception:
+        return False
+
+    if parsed.scheme.lower() != "https":
+        if allow_custom_api:
+            custom_api = (os.environ.get("TX_VERIFY_API_URL") or "").strip()
+            if custom_api and url.startswith(custom_api):
+                return parsed.scheme.lower() in ("http", "https")
+        return False
+
+    if parsed.username or parsed.password:
+        return False
+
+    host = (parsed.hostname or "").lower()
+    if not host:
+        return False
+
+    if allow_custom_api:
+        custom_api = (os.environ.get("TX_VERIFY_API_URL") or "").strip()
+        if custom_api:
+            c_parsed = urllib.parse.urlsplit(custom_api)
+            if (
+                host == (c_parsed.hostname or "").lower()
+                and parsed.port == c_parsed.port
+                and parsed.path.startswith(c_parsed.path or "/")
+            ):
+                return True
+
+    allowed_ports = _ALLOWED_RECEIPT_HOSTS.get(host)
+    if not allowed_ports:
+        return False
+
+    port = parsed.port or 443
+    if port not in allowed_ports:
+        return False
+
+    if host == "transactioninfo.ethiotelecom.et" and "/receipt/" not in (parsed.path or "").lower():
+        return False
+
+    return True
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        abs_url = urllib.parse.urljoin(req.full_url, newurl)
+        if not _is_allowed_receipt_url(abs_url, allow_custom_api=False):
+            raise ValueError(f"Blocked unsafe redirect: {abs_url}")
+        parsed = urllib.parse.urlsplit(abs_url)
+        _assert_public_host(parsed.hostname or "")
+        return super().redirect_request(req, fp, code, msg, headers, abs_url)
+
+
+def _fetch_safe_url(target: str, timeout: float = 10.0) -> Tuple[int, bytes, str]:
+    is_custom = False
+    custom_api = (os.environ.get("TX_VERIFY_API_URL") or "").strip()
+    if custom_api and target.startswith(custom_api):
+        is_custom = True
+
+    if not _is_allowed_receipt_url(target, allow_custom_api=True):
+        raise ValueError("Untrusted receipt URL")
+
+    parsed = urllib.parse.urlsplit(target)
+    if not is_custom:
+        _assert_public_host(parsed.hostname or "")
+
+    opener = urllib.request.build_opener(_SafeRedirectHandler())
+    req = urllib.request.Request(
+        target,
+        headers={
+            "User-Agent": "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36",
+            "Accept": "application/pdf,text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
+        },
+    )
+    with opener.open(req, timeout=timeout) as resp:
+        code = getattr(resp, "status", 200)
+        ctype = (resp.headers.get("Content-Type") or "").lower()
+        chunks: List[bytes] = []
+        total = 0
+        while True:
+            chunk = resp.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > _MAX_RESPONSE_BYTES:
+                raise ValueError("Receipt response too large")
+            chunks.append(chunk)
+        return code, b"".join(chunks), ctype
+
+
+def extract_receipt_url(text: str) -> str:
+    if not text:
+        return ""
+    for match in re.finditer(r"https?://[^\s<>\"']+", text, flags=re.IGNORECASE):
+        candidate = match.group(0).strip().rstrip(".,;)]}>")
+        if _is_allowed_receipt_url(candidate, allow_custom_api=False):
+            return candidate
+    return ""
+
+
+def _is_valid_tx_candidate(token: str) -> bool:
+    clean = (token or "").strip().upper()
+    if len(clean) < 7 or len(clean) > 22:
+        return False
+    if clean in _STOP_WORDS:
+        return False
+    if not any(ch.isalpha() for ch in clean) or not any(ch.isdigit() for ch in clean):
+        return False
+    if re.fullmatch(r"(?:09|2519)\d+", clean):
+        return False
+    return True
+
+
+def extract_transaction_id(text: str, bank: str = "CBE") -> str:
+    if not text:
+        return ""
+    up = text.upper()
+
+    m_url_id = re.search(r"[?&]ID=(FT[A-Z0-9]{6,22})\b", up)
+    if m_url_id and _is_valid_tx_candidate(m_url_id.group(1)):
+        return m_url_id.group(1)
+
+    m_tb_url = re.search(r"TRANSACTIONINFO\.ETHIOTELECOM\.ET/RECEIPT/([A-Z0-9]{6,20})", up)
+    if m_tb_url and _is_valid_tx_candidate(m_tb_url.group(1)):
+        return m_tb_url.group(1)
+
+    m_ft = re.search(r"\b(FT[A-Z0-9]{8,20})\b", up)
+    if m_ft and _is_valid_tx_candidate(m_ft.group(1)):
+        return m_ft.group(1)
+
+    m_lbl = re.search(
+        r"(?:TRANSACTION\s*(?:ID|NO|NUMBER)|RECEIPT\s*(?:ID|NO|NUMBER)|TX\s*ID|REF(?:ERENCE)?\s*(?:ID|NO|NUMBER)?|INVOICE\s*(?:ID|NO)|የግብይት\s*መለያ)[:\s#-]*([A-Z0-9]{7,22})\b",
+        up,
+    )
+    if m_lbl and _is_valid_tx_candidate(m_lbl.group(1)):
+        return m_lbl.group(1)
+
+    if (bank or "").upper() != "CBE":
+        for m_alnum in re.finditer(r"\b([A-Z0-9]{8,16})\b", up):
+            cand = m_alnum.group(1)
+            if _is_valid_tx_candidate(cand):
+                return cand
+
+    return ""
+
+
+def decode_qr_from_image_bytes(img_bytes: bytes) -> str:
+    if not img_bytes:
+        return ""
+    try:
+        import io
+        from PIL import Image, ImageOps
+
+        base_img = Image.open(io.BytesIO(img_bytes))
+        variants = [base_img]
+        try:
+            gray = ImageOps.grayscale(base_img)
+            variants.append(gray)
+            w, h = gray.size
+            if w < 900 or h < 900:
+                variants.append(gray.resize((w * 2, h * 2)))
+        except Exception:
+            pass
+
+        try:
+            from pyzbar.pyzbar import decode as pyzbar_decode
+
+            for variant in variants:
+                for obj in pyzbar_decode(variant):
+                    raw_data = (obj.data or b"").decode("utf-8", errors="ignore").strip()
+                    if raw_data:
+                        return raw_data
+        except Exception:
+            pass
+
+        try:
+            import cv2
+            import numpy as np
+
+            arr = np.frombuffer(img_bytes, dtype=np.uint8)
+            cv_img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+            if cv_img is not None:
+                detector = cv2.QRCodeDetector()
+                data, _, _ = detector.detectAndDecode(cv_img)
+                if data and data.strip():
+                    return data.strip()
+        except Exception:
+            pass
+    except Exception:
+        pass
+    return ""
+
+
+def extract_ocr_text_from_image_bytes(img_bytes: bytes) -> str:
+    if not img_bytes:
+        return ""
+    try:
+        import io
+        from PIL import Image, ImageOps
+        import pytesseract
+
+        img = Image.open(io.BytesIO(img_bytes))
+        try:
+            img = ImageOps.grayscale(img)
+            w, h = img.size
+            if w < 1000:
+                scale = max(2, min(3, 1200 // max(1, w)))
+                img = img.resize((w * scale, h * scale))
+        except Exception:
+            pass
+        txt = pytesseract.image_to_string(img) or ""
+        return txt.strip()
+    except Exception:
+        return ""
+
+
+def _extract_pdf_text_stdlib(raw_bytes: bytes) -> str:
+    pieces: List[str] = []
+    for mod_name in ("pypdf", "PyPDF2"):
+        try:
+            import io
+            mod = __import__(mod_name)
+            reader = mod.PdfReader(io.BytesIO(raw_bytes))
+            extracted = "\n".join((p.extract_text() or "") for p in reader.pages)
+            if extracted.strip():
+                return extracted
+        except Exception:
+            pass
+
+    for stream_match in re.finditer(rb"stream[\r\n]+(.*?)[\r\n]+endstream", raw_bytes, flags=re.DOTALL):
+        chunk = stream_match.group(1)
+        data = chunk
+        try:
+            data = zlib.decompress(chunk)
+        except Exception:
+            pass
+        text_chunk = data.decode("latin-1", errors="ignore")
+        for lit in re.findall(r"\(([^()\\]*(?:\\.[^()\\]*)*)\)", text_chunk):
+            cleaned = (
+                lit.replace(r"\(", "(")
+                .replace(r"\)", ")")
+                .replace(r"\\", "\\")
+                .replace(r"\n", " ")
+                .replace(r"\r", " ")
+            )
+            if cleaned.strip():
+                pieces.append(cleaned)
+    return " ".join(pieces)
+
+
+def _extract_text_from_response(raw_bytes: bytes, content_type: str = "") -> Tuple[str, Optional[dict]]:
+    if not raw_bytes:
+        return "", None
+
+    if raw_bytes.lstrip().startswith(b"%PDF-") or "application/pdf" in (content_type or "").lower():
+        pdf_text = _extract_pdf_text_stdlib(raw_bytes)
+        return re.sub(r"\s+", " ", pdf_text).strip(), None
+
+    text = raw_bytes.decode("utf-8", errors="ignore")
+    stripped = text.strip()
+
+    if stripped.startswith("{") or "application/json" in (content_type or "").lower():
+        try:
+            data = json.loads(stripped)
+            if isinstance(data, dict):
+                flat = json.dumps(data, ensure_ascii=False)
+                return flat, data
+        except Exception:
+            pass
+
+    no_scripts = re.sub(r"<(script|style)\b[^>]*>.*?</\1>", " ", text, flags=re.IGNORECASE | re.DOTALL)
+    no_tags = re.sub(r"<[^>]+>", " ", no_scripts)
+    unescaped = html.unescape(no_tags)
+    normalized = re.sub(r"\s+", " ", unescaped).strip()
+    return normalized, None
+
+
+def _expected_account(bank: str) -> str:
+    acct_info = (PAYMENT_ACCOUNTS or {}).get(bank) or {}
+    return str(acct_info.get("account_number") or "").strip()
+
+
+def _expected_account_name(bank: str) -> str:
+    acct_info = (PAYMENT_ACCOUNTS or {}).get(bank) or {}
+    return str(acct_info.get("account_name") or acct_info.get("name") or "").strip()
+
+
+def _detect_receiver_accounts_in_text(text: str) -> List[str]:
+    if not text:
+        return []
+    found: List[str] = []
+
+    kw_pattern = "|".join(re.escape(k) for k in _RECEIVER_KEYWORDS)
+    ctx_regex = re.compile(
+        rf"(?:{kw_pattern})\s*[:\-]?\s*[^\d\n]{{0,45}}?(\b\d[\d*]{{3,16}}\d\b|\b(?:1000\d{{6,10}}|09\d{{8}}|2519\d{{8}})\b)",
+        flags=re.IGNORECASE,
+    )
+    for m in ctx_regex.finditer(text):
+        val = m.group(1).strip()
+        if val and val not in found:
+            found.append(val)
+
+    if found:
+        return found
+
+    for m_masked in re.finditer(r"\b(\d[\d*]{3,16}\d)\b", text):
+        val = m_masked.group(1)
+        if "*" in val and val not in found:
+            found.append(val)
+    return found
+
+
+def _account_matches_expected(found_acct: str, expected_acct: str) -> bool:
+    exp_digits = re.sub(r"\D", "", expected_acct or "")
+    if not exp_digits or not found_acct:
+        return False
+
+    exp_norm = _normalize_eth_phone_or_acct(exp_digits)
+
+    if "*" in found_acct:
+        parts = [p for p in found_acct.split("*") if p.isdigit()]
+        if not parts:
+            return False
+        prefix = parts[0]
+        suffix = parts[-1] if len(parts) > 1 else ""
+        candidates = [exp_digits]
+        if exp_norm and exp_norm != exp_digits:
+            candidates.append(exp_norm)
+        if exp_digits.startswith("09") and len(exp_digits) == 10:
+            candidates.append("251" + exp_digits[1:])
+        for cand in candidates:
+            if len(parts) == 1:
+                if cand.startswith(prefix) or cand.endswith(prefix):
+                    return True
+            else:
+                if cand.startswith(prefix) and cand.endswith(suffix):
+                    return True
+        return False
+
+    found_digits = re.sub(r"\D", "", found_acct)
+    if not found_digits:
+        return False
+    return found_digits == exp_digits or _normalize_eth_phone_or_acct(found_digits) == exp_norm
+
+
+def _verify_receiver_in_text(text: str, bank: str, strict_require_presence: bool = False) -> Tuple[bool, str]:
+    expected_acct = _expected_account(bank)
+    if not expected_acct:
+        return True, ""
+
+    candidates = _detect_receiver_accounts_in_text(text)
+    if candidates:
+        for cand in candidates:
+            if _account_matches_expected(cand, expected_acct):
+                return True, ""
+        return (
+            False,
+            f"የተቀባይ አካውንት አልተመሳሰለም! የተላከው ወደ {candidates[0]} ነው እንጂ ወደ {expected_acct} አይደለም።",
+        )
+
+    if strict_require_presence:
+        exp_name = _expected_account_name(bank).lower()
+        if exp_name and exp_name in (text or "").lower():
+            return True, ""
+        return (
+            False,
+            "በደረሰኙ ላይ የተቀባይ አካውንት ማረጋገጥ አልተቻለም። እባክዎ ትክክለኛውን የደረሰኝ ሊንክ ወይም QR ስክሪንሾት ይላኩ።",
+        )
+
+    return True, ""
+
+
+def _parse_amount_token(token: str) -> Optional[float]:
+    if not token:
+        return None
+    cleaned = token.replace(",", "").strip()
+    try:
+        val = float(cleaned)
+        if val <= 0:
+            return None
+        return val
+    except ValueError:
+        return None
+
+
+def _amount_matches_text(text: str, expected_amount: float) -> bool:
+    if expected_amount <= 0 or not text:
+        return False
+
+    # 1) Strict priority: explicitly transferred/settled net amount (before fees/totals).
+    primary_regex = re.compile(
+        r"(?:transferred\s*amount|settled\s*amount|amount\s*transferred|የተላከው\s*መጠን)"
+        r"\s*[:\-]?\s*(?:ETB|BIRR|ብር)?\s*(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d{1,2}))?\s*(?:ETB|BIRR|ብር)?",
+        flags=re.IGNORECASE,
+    )
+    primary_values: List[float] = []
+    for m in primary_regex.finditer(text):
+        num_str = m.group(1) + ("." + m.group(2) if m.group(2) else "")
+        val = _parse_amount_token(num_str)
+        if val is not None:
+            primary_values.append(val)
+    if primary_values:
+        return any(abs(v - expected_amount) <= 0.01 for v in primary_values)
+
+    # 2) General labeled amount (excluding fees/balances).
+    labeled_regex = re.compile(
+        r"(?<!service\s)(?<!vat\s)(?<!commission\s)(?<!current\s)(?<!available\s)"
+        r"(?:paid\s*amount|total\s*paid|amount|total|መጠን)"
+        r"\s*[:\-]?\s*(?:ETB|BIRR|ብር)?\s*(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d{1,2}))?\s*(?:ETB|BIRR|ብር)?",
+        flags=re.IGNORECASE,
+    )
+    labeled_values: List[float] = []
+    for m in labeled_regex.finditer(text):
+        num_str = m.group(1) + ("." + m.group(2) if m.group(2) else "")
+        val = _parse_amount_token(num_str)
+        if val is not None:
+            labeled_values.append(val)
+    if labeled_values:
+        return any(abs(v - expected_amount) <= 0.01 for v in labeled_values)
+
+    # 3) Currency-tagged amounts (e.g. "1,000.00 ETB", "ETB 50.00", "50 Birr").
+    currency_regex = re.compile(
+        r"(?:(?:ETB|BIRR|ብር)\s*(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d{1,2}))?|(?<![\d.,:/-])(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d{1,2}))?\s*(?:ETB|BIRR|ብር)\b)",
+        flags=re.IGNORECASE,
+    )
+    currency_values: List[float] = []
+    for m in currency_regex.finditer(text):
+        int_part = m.group(1) or m.group(3)
+        dec_part = m.group(2) or m.group(4)
+        num_str = int_part + ("." + dec_part if dec_part else "")
+        val = _parse_amount_token(num_str)
+        if val is not None:
+            currency_values.append(val)
+    if currency_values:
+        return any(abs(v - expected_amount) <= 0.01 for v in currency_values)
+
+    return False
+
+
+def _receipt_date_is_fresh(text: str) -> bool:
+    try:
+        max_age_hours = float(os.environ.get("MAX_RECEIPT_AGE_HOURS") or "72")
+    except ValueError:
+        max_age_hours = 72.0
+    if max_age_hours <= 0 or not text:
+        return True
+
+    now = datetime.datetime.now()
+    parsed_dates: List[datetime.datetime] = []
+
+    for m in re.finditer(r"\b(20\d{2})[-/](\d{1,2})[-/](\d{1,2})\b", text):
+        try:
+            parsed_dates.append(datetime.datetime(int(m.group(1)), int(m.group(2)), int(m.group(3))))
+        except ValueError:
+            pass
+
+    for m in re.finditer(r"\b(\d{1,2})[-/](\d{1,2})[-/](20\d{2})\b", text):
+        d1, d2, yr = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        if d1 > 12:
+            day, mon = d1, d2
+        elif d2 > 12:
+            mon, day = d1, d2
+        else:
+            day, mon = d1, d2
+        try:
+            parsed_dates.append(datetime.datetime(yr, mon, day))
+        except ValueError:
+            pass
+
+    if not parsed_dates:
+        return True
+
+    newest = max(parsed_dates)
+    age_hours = (now - newest).total_seconds() / 3600.0
+    if age_hours > (max_age_hours + 24.0):
+        return False
+    return True
+
+
+def _build_lookup_urls(clean_tx: str, bank: str, receipt_url: str) -> List[str]:
+    targets: List[str] = []
+    custom_api = (os.environ.get("TX_VERIFY_API_URL") or "").strip()
+    if custom_api and clean_tx:
+        sep = "&" if "?" in custom_api else "?"
+        targets.append(
+            f"{custom_api}{sep}tx_id={urllib.parse.quote(clean_tx)}&bank={urllib.parse.quote(bank or 'CBE')}"
+        )
+    if receipt_url and _is_allowed_receipt_url(receipt_url, allow_custom_api=False):
+        targets.append(receipt_url)
+    if clean_tx:
+        cbe_url = f"https://apps.cbe.com.et:100/?id={urllib.parse.quote(clean_tx)}"
+        tb_url = f"https://transactioninfo.ethiotelecom.et/receipt/{urllib.parse.quote(clean_tx)}"
+        if clean_tx.startswith("FT") or (bank or "").upper() == "CBE":
+            for u in (cbe_url, tb_url):
+                if u not in targets:
+                    targets.append(u)
+        else:
+            for u in (tb_url, cbe_url):
+                if u not in targets:
+                    targets.append(u)
+    return targets
+
+
+def _is_receipt_used_persistent(tx_id: str, proof_key: str = "", img_hash: str = "") -> bool:
+    for key in {k for k in (tx_id, proof_key) if k}:
+        if key in VERIFIED_RECEIPTS:
+            return True
+        if is_receipt_used_db(key):
+            return True
+    if img_hash and img_hash in USED_IMAGE_HASHES:
+        return True
+
+    conn = _ensure_guard_db()
+    try:
+        keys = [k for k in (proof_key, tx_id) if k]
+        if keys:
+            placeholders = ",".join("?" for _ in keys)
+            cur = conn.execute(
+                f"SELECT 1 FROM used_receipts WHERE proof_key IN ({placeholders}) OR tx_id IN ({placeholders}) LIMIT 1",
+                keys + keys,
+            )
+            if cur.fetchone():
+                return True
+        if img_hash:
+            cur = conn.execute(
+                "SELECT 1 FROM used_image_hashes WHERE img_hash = ? LIMIT 1",
+                (img_hash,),
+            )
+            if cur.fetchone():
+                return True
+    finally:
+        conn.close()
+    return False
+
+
+def _commit_receipt_persistent(
+    proof_key: str,
+    tx_id: str,
+    user_id: str,
+    bank: str,
+    amount: float,
+    img_hash: str = "",
+) -> bool:
+    now = time.time()
+    conn = _ensure_guard_db()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        keys = [k for k in (proof_key, tx_id) if k]
+        if keys:
+            placeholders = ",".join("?" for _ in keys)
+            row = conn.execute(
+                f"SELECT 1 FROM used_receipts WHERE proof_key IN ({placeholders}) OR tx_id IN ({placeholders}) LIMIT 1",
+                keys + keys,
+            ).fetchone()
+            if row:
+                conn.execute("ROLLBACK")
+                return False
+        if img_hash:
+            row = conn.execute(
+                "SELECT 1 FROM used_image_hashes WHERE img_hash = ? LIMIT 1",
+                (img_hash,),
+            ).fetchone()
+            if row:
+                conn.execute("ROLLBACK")
+                return False
+
+        canonical = proof_key or tx_id
+        conn.execute(
+            "INSERT INTO used_receipts (proof_key, tx_id, user_id, bank, amount, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (canonical, tx_id or canonical, str(user_id), bank, float(amount), now),
+        )
+        if img_hash:
+            conn.execute(
+                "INSERT INTO used_image_hashes (img_hash, proof_key, user_id, created_at) VALUES (?, ?, ?, ?)",
+                (img_hash, canonical, str(user_id), now),
+            )
+        conn.execute("COMMIT")
+    except sqlite3.IntegrityError:
+        try:
+            conn.execute("ROLLBACK")
+        except Exception:
+            pass
+        return False
+    finally:
+        conn.close()
+
+    _call_optional_security("mark_receipt_used_db", proof_key or tx_id, user_id=user_id, bank=bank, amount=amount)
+    if tx_id and tx_id != proof_key:
+        _call_optional_security("mark_receipt_used_db", tx_id, user_id=user_id, bank=bank, amount=amount)
+
+    record = {
+        "tx_id": tx_id,
+        "proof_key": proof_key,
+        "user_id": str(user_id),
+        "bank": bank,
+        "amount": float(amount),
+        "ts": now,
+    }
+    if proof_key:
+        VERIFIED_RECEIPTS[proof_key] = record
+    if tx_id:
+        VERIFIED_RECEIPTS[tx_id] = record
+    if img_hash:
+        USED_IMAGE_HASHES[img_hash] = {"proof_key": proof_key or tx_id, "user_id": str(user_id), "ts": now}
+    return True
+
+
+def verify_receipt_with_retry(
+    tx_id: str,
+    bank: str,
+    receipt_url: str = "",
+    combined_text: str = "",
+    expected_amount: float = 0.0,
+    max_wait_sec: float = 90.0,
+) -> Tuple[bool, str, bool]:
+    clean_tx = (tx_id or "").strip().upper()
+    url_to_check = (receipt_url or "").strip()
+
+    if expected_amount <= 0:
+        return False, "የክፍያ መጠን ከዜሮ መብለጥ አለበት።", True
+
+    if url_to_check and not _is_allowed_receipt_url(url_to_check, allow_custom_api=False):
+        return (
+            False,
+            "ያልተፈቀደ የደረሰኝ ሊንክ ተልኳል! ትክክለኛ የCBE ወይም የTelebirr ኦፊሴላዊ ደረሰኝ ብቻ ይላኩ።",
+            True,
+        )
+
+    if not clean_tx and url_to_check:
+        clean_tx = extract_transaction_id(url_to_check, bank)
+
+    ok_user_acct, acct_err = _verify_receiver_in_text(combined_text, bank, strict_require_presence=False)
+    if not ok_user_acct:
+        return False, acct_err, True
+
+    targets = _build_lookup_urls(clean_tx, bank, url_to_check)
+    if not targets:
+        return (
+            False,
+            "ትክክለኛ የትራንዛክሽን መረጃ አልተገኘም። እባክዎ የደረሰኝ ስክሪንሾት (QR ያለበት)፣ ሙሉ SMS ኮፒ፣ FT / Transaction ID ወይም የደረሰኝ ሊንክ ይላኩ።",
+            True,
+        )
+
+    deadline = time.monotonic() + max(5.0, min(max_wait_sec, 120.0))
+    last_reason = f"በCBE እና በTelebirr ትራንዛክሽን ቼክ ላይ ({clean_tx or 'Receipt'}) ማረጋገጥ አልተቻለም።"
+    last_should_warn = False
+
+    neg_status_re = re.compile(
+        r"\bstatus\s*[:\-]?\s*(?:failed|cancelled|canceled|reversed|rejected|declined|pending|unpaid)\b",
+        flags=re.IGNORECASE,
+    )
+    not_found_phrases = (
+        "not found",
+        "no record",
+        "does not exist",
+        "invalid transaction",
+        "invalid receipt",
+        "transaction failed",
+        "payment failed",
+        "transaction cancelled",
+        "transaction reversed",
+    )
+    pos_status_markers = (
+        "completed",
+        "success",
+        "successful",
+        "confirmed",
+        "settled",
+        "transferred",
+        "receipt",
+        "payment",
+        "telebirr",
+        "commercial bank of ethiopia",
+    )
+
+    attempt = 0
+    while True:
+        attempt += 1
+        transient_error_seen = False
+
+        for target in targets:
+            try:
+                code, raw_bytes, ctype = _fetch_safe_url(target, timeout=10.0)
+                if code != 200 or not raw_bytes:
+                    transient_error_seen = True
+                    continue
+
+                body_text, json_data = _extract_text_from_response(raw_bytes, ctype)
+                low = body_text.lower()
+
+                if len(body_text.strip()) < 25:
+                    transient_error_seen = True
+                    continue
+
+                if json_data is not None:
+                    verified_flag = json_data.get("verified")
+                    status_val = str(json_data.get("status") or "").strip().lower()
+                    if verified_flag is False or status_val in ("failed", "rejected", "cancelled", "reversed", "pending", "not_found"):
+                        return False, f"ትራንዛክሽን ({clean_tx}) አልተረጋገጠም ወይም አልተሳካም።", True
+
+                if neg_status_re.search(body_text) or any(p in low for p in not_found_phrases):
+                    last_reason = f"ትራንዛክሽን ({clean_tx or 'Receipt'}) በባንኩ ሲስተም አልተገኘም ወይም አልተሳካም።"
+                    last_should_warn = True
+                    continue
+
+                canonical_tx = _canonical_proof_key(clean_tx)
+                has_tx_match = True
+                if canonical_tx:
+                    norm_body = re.sub(r"[^A-Z0-9]", "", body_text.upper())
+                    has_tx_match = (clean_tx in body_text.upper()) or (canonical_tx in norm_body)
+                if not has_tx_match:
+                    last_reason = f"በደረሰኙ ላይ የተጠቀሰው Transaction ID ({clean_tx}) አልተገኘም።"
+                    last_should_warn = True
+                    continue
+
+                if not any(m in low for m in pos_status_markers):
+                    last_reason = "ደረሰኙ የተጠናቀቀ የባንክ ክፍያ መሆኑን ማረጋገጥ አልተቻለም።"
+                    last_should_warn = True
+                    continue
+
+                if not _receipt_date_is_fresh(body_text):
+                    return (
+                        False,
+                        "ይህ ደረሰኝ ጊዜው ያለፈበት የቆየ ደረሰኝ ነው። እባክዎ አዲስ ክፍያ ፈጽመው ይላኩ።",
+                        True,
+                    )
+
+                ok_acct, acct_msg = _verify_receiver_in_text(body_text, bank, strict_require_presence=True)
+                if not ok_acct:
+                    return False, acct_msg, True
+
+                if not _amount_matches_text(body_text, expected_amount):
+                    return (
+                        False,
+                        f"የክፍያ መጠን አልተመሳሰለም! የጠየቁት {expected_amount:g} ብር በደረሰኙ ላይ አልተገኘም።",
+                        True,
+                    )
+
+                return True, "OK", False
+
+            except urllib.error.HTTPError as e:
+                if 500 <= getattr(e, "code", 500) < 600 or getattr(e, "code", 0) in (408, 429):
+                    transient_error_seen = True
+                    last_reason = "የባንኩ ሰርቨር በጊዜያዊነት ስራ በዝቶበታል። እባክዎ ከጥቂት ሰከንዶች በኋላ እንደገና ይሞክሩ።"
+                    last_should_warn = False
+                elif getattr(e, "code", 0) == 404:
+                    last_reason = f"ትራንዛክሽን ({clean_tx}) በባንኩ አልተገኘም።"
+                    last_should_warn = True
+            except (urllib.error.URLError, TimeoutError, socket.timeout, OSError):
+                transient_error_seen = True
+                last_reason = "ከባንኩ ሰርቨር ጋር መገናኘት አልተቻለም። እባክዎ ከጥቂት ጊዜ በኋላ እንደገና ይሞክሩ።"
+                last_should_warn = False
+            except ValueError as e:
+                return False, str(e), True
+            except Exception:
+                transient_error_seen = True
+
+        now = time.monotonic()
+        if now >= deadline:
+            break
+
+        if not transient_error_seen and last_should_warn and attempt >= 2:
+            break
+
+        time.sleep(min(4.0, max(0.5, deadline - now)))
+
+    return False, last_reason, last_should_warn
+
+
+class DepositController:
+    def __init__(self, credit_callback: Optional[Callable[..., Any]] = None, **kwargs):
+        self.credit_callback = credit_callback
+
+    def _invoke_credit(self, cb: Optional[Callable[..., Any]], user_id: Any, amount: float, tx_id: str, bank: str):
+        if not callable(cb):
+            return
+        try:
+            sig = inspect.signature(cb)
+            params = list(sig.parameters.values())
+            if len(params) == 2:
+                cb(user_id, amount)
+            elif len(params) == 3:
+                cb(user_id, amount, tx_id)
+            else:
+                cb(user_id, amount, tx_id, bank)
+        except Exception:
+            cb(user_id, amount)
+
+    def verify_and_commit_deposit(
+        self,
+        user_id: Any,
+        amount: float = 0.0,
+        bank: str = "CBE",
+        text: str = "",
+        image_bytes: Optional[bytes] = None,
+        username: str = "",
+        credit_callback: Optional[Callable[..., Any]] = None,
+        max_wait_sec: float = 90.0,
+        **kwargs,
+    ) -> Tuple[bool, str, bool]:
+        if amount <= 0 and "expected_amount" in kwargs:
+            amount = float(kwargs["expected_amount"])
+        if image_bytes is None and "img_bytes" in kwargs:
+            image_bytes = kwargs["img_bytes"]
+        if not text:
+            text = str(kwargs.get("receipt_text") or kwargs.get("caption") or "")
+        cb = credit_callback or kwargs.get("commit_fn") or kwargs.get("on_verified") or self.credit_callback
+
+        try:
+            expected_amount = float(amount)
+        except (TypeError, ValueError):
+            return False, "የክፍያ መጠን ትክክል አይደለም።", True
+
+        if expected_amount <= 0:
+            return False, "የክፍያ መጠን ከዜሮ መብለጥ አለበት።", True
+
+        img_hash = hashlib.sha256(image_bytes).hexdigest() if image_bytes else ""
+
+        qr_text = decode_qr_from_image_bytes(image_bytes) if image_bytes else ""
+        ocr_text = extract_ocr_text_from_image_bytes(image_bytes) if image_bytes else ""
+        combined_text = "\n".join(part for part in (text, qr_text, ocr_text) if part).strip()
+
+        raw_urls = re.findall(r"https?://[^\s<>\"']+", combined_text, flags=re.IGNORECASE)
+        receipt_url = extract_receipt_url(combined_text)
+        if raw_urls and not receipt_url:
+            _call_optional_security(
+                "log_security_event",
+                user_id,
+                "untrusted_receipt_url",
+                f"Blocked untrusted URLs: {raw_urls[:2]}",
+                username=username,
+            )
+            _call_optional_security(
+                "record_fraud_strike_db",
+                user_id,
+                "untrusted_receipt_url",
+                username=username,
+            )
+            return (
+                False,
+                f"ያልተፈቀደ የደረሰኝ ሊንክ ተልኳል! ኦፊሴላዊ የCBE ወይም Telebirr ደረሰኝ ብቻ ይላኩ። እርዳታ ከፈለጉ @{ADMIN_USERNAME} ያነጋግሩ።",
+                True,
+            )
+
+        tx_id = extract_transaction_id(combined_text, bank)
+        proof_key = _canonical_proof_key(tx_id) or (
+            hashlib.sha256(receipt_url.encode("utf-8")).hexdigest()[:24] if receipt_url else ""
+        )
+
+        if not tx_id and not receipt_url:
+            return (
+                False,
+                "ትክክለኛ የደረሰኝ ሊንክ፣ QR ወይም Transaction ID አልተገኘም። እባክዎ ግልጽ ስክሪንሾት ወይም ሙሉ SMS ይላኩ።",
+                True,
+            )
+
+        user_key = f"user:{user_id}"
+        proof_lock_key = f"proof:{proof_key}" if proof_key else ""
+        img_lock_key = f"img:{img_hash}" if img_hash else ""
+
+        # Short critical section ONLY — never hold DEPOSIT_LOCK over network calls!
+        with DEPOSIT_LOCK:
+            if (
+                user_key in PENDING_DEPOSITS
+                or (proof_lock_key and proof_lock_key in PENDING_DEPOSITS)
+                or (img_lock_key and img_lock_key in PENDING_DEPOSITS)
+            ):
+                return False, "የቀደመው ደረሰኝዎ በመረጋገጥ ላይ ነው። እባክዎ ትንሽ ይጠብቁ።", False
+
+            if _is_receipt_used_persistent(tx_id, proof_key, img_hash):
+                _call_optional_security(
+                    "log_security_event",
+                    user_id,
+                    "duplicate_receipt",
+                    f"tx={tx_id} proof={proof_key}",
+                    username=username,
+                )
+                _call_optional_security(
+                    "record_fraud_strike_db",
+                    user_id,
+                    "duplicate_receipt",
+                    username=username,
+                )
+                return (
+                    False,
+                    f"ይህ ደረሰኝ (ወይም ስክሪንሾት) ከዚህ በፊት ጥቅም ላይ ውሏል! ተደጋጋሚ ሙከራ አካውንትዎን ያሳግዳል። @{ADMIN_USERNAME}",
+                    True,
+                )
+
+            pending_entry = {"user_id": str(user_id), "proof_key": proof_key, "ts": time.time()}
+            PENDING_DEPOSITS[user_key] = pending_entry
+            if proof_lock_key:
+                PENDING_DEPOSITS[proof_lock_key] = pending_entry
+            if img_lock_key:
+                PENDING_DEPOSITS[img_lock_key] = pending_entry
+
+        try:
+            ok, reason, should_warn = verify_receipt_with_retry(
+                tx_id=tx_id,
+                bank=bank,
+                receipt_url=receipt_url,
+                combined_text=combined_text,
+                expected_amount=expected_amount,
+                max_wait_sec=max_wait_sec,
+            )
+
+            if not ok:
+                if should_warn:
+                    _call_optional_security(
+                        "log_security_event",
+                        user_id,
+                        "deposit_verification_failed",
+                        f"tx={tx_id} bank={bank} reason={reason}",
+                        username=username,
+                    )
+                    _call_optional_security(
+                        "record_fraud_strike_db",
+                        user_id,
+                        "deposit_verification_failed",
+                        username=username,
+                    )
+                return False, reason, should_warn
+
+            with DEPOSIT_LOCK:
+                if _is_receipt_used_persistent(tx_id, proof_key, img_hash):
+                    return False, "ይህ ደረሰኝ አስቀድሞ ጥቅም ላይ ውሏል።", True
+                committed = _commit_receipt_persistent(
+                    proof_key=proof_key or tx_id,
+                    tx_id=tx_id or proof_key,
+                    user_id=str(user_id),
+                    bank=bank,
+                    amount=expected_amount,
+                    img_hash=img_hash,
+                )
+                if not committed:
+                    return False, "ይህ ደረሰኝ አስቀድሞ ጥቅም ላይ ውሏል።", True
+
+            self._invoke_credit(cb, user_id, expected_amount, tx_id or proof_key, bank)
+            return True, f"{expected_amount:g} ብር ክፍያዎ በተሳካ ሁኔታ ተረጋግጦ ገቢ ሆኗል!", False
+
+        finally:
+            with DEPOSIT_LOCK:
+                PENDING_DEPOSITS.pop(user_key, None)
+                if proof_lock_key:
+                    PENDING_DEPOSITS.pop(proof_lock_key, None)
+                if img_lock_key:
+                    PENDING_DEPOSITS.pop(img_lock_key, None)
