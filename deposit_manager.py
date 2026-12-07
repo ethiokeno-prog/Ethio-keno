@@ -19,6 +19,8 @@ PENDING_DEPOSITS: Dict[str, dict] = {}
 USED_IMAGE_HASHES: Dict[str, dict] = {}
 VERIFIED_RECEIPTS: Dict[str, dict] = {}
 
+CBE_FT_PATTERN = re.compile(r"^FT[A-Z0-9]{10}$")
+
 
 def extract_receipt_url(text: str) -> str:
     if not text:
@@ -30,7 +32,7 @@ def extract_receipt_url(text: str) -> str:
 def extract_transaction_id(text: str, bank: str = "CBE") -> str:
     if not text:
         return ""
-    up = text.upper()
+    up = text.upper().strip()
 
     m_url_id = re.search(r"[?&]id=(FT[A-Z0-9]{6,20})", up)
     if m_url_id:
@@ -40,7 +42,7 @@ def extract_transaction_id(text: str, bank: str = "CBE") -> str:
     if m_tb_url:
         return m_tb_url.group(1)
 
-    m_ft = re.search(r"\b(FT[A-Z0-9]{8,18})\b", up)
+    m_ft = re.search(r"\b(FT[A-Z0-9]{6,20})\b", up)
     if m_ft:
         return m_ft.group(1)
 
@@ -137,17 +139,11 @@ def _build_lookup_urls(clean_tx: str, bank: str, receipt_url: str) -> list:
         )
     if receipt_url:
         targets.append(receipt_url)
-    if clean_tx:
-        cbe_url = f"https://apps.cbe.com.et:100/?id={urllib.parse.quote(clean_tx)}"
-        tb_url = f"https://transactioninfo.ethiotelecom.et/receipt/{urllib.parse.quote(clean_tx)}"
-        if clean_tx.startswith("FT") or (bank or "").upper() == "CBE":
-            for u in (cbe_url, tb_url):
-                if u not in targets:
-                    targets.append(u)
+    if clean_tx and not custom_api and not receipt_url:
+        if (bank or "").upper() == "CBE" or clean_tx.startswith("FT"):
+            targets.append(f"https://apps.cbe.com.et:100/?id={urllib.parse.quote(clean_tx)}")
         else:
-            for u in (tb_url, cbe_url):
-                if u not in targets:
-                    targets.append(u)
+            targets.append(f"https://transactioninfo.ethiotelecom.et/receipt/{urllib.parse.quote(clean_tx)}")
     return targets
 
 
@@ -157,12 +153,22 @@ def verify_receipt_with_retry(
     receipt_url: str = "",
     combined_text: str = "",
     expected_amount: float = 0.0,
-    max_wait_sec: float = 90.0,
+    max_wait_sec: float = 2.0,
 ) -> Tuple[bool, str, bool]:
     clean_tx = (tx_id or "").strip().upper()
     url_to_check = (receipt_url or "").strip()
     expected_acct = _expected_account(bank)
 
+    # 1. Instant format check for CBE FT numbers (FT + 10 alphanumeric chars)
+    if ((bank or "").upper() == "CBE" or clean_tx.startswith("FT")) and not url_to_check:
+        if not CBE_FT_PATTERN.match(clean_tx):
+            return (
+                False,
+                f"የCBE ትራንዛክሽን ቁጥር ({clean_tx}) ቅርጸት ትክክል አይደለም (ትክክለኛው FT + 10 ፊደል/ቁጥር ነው)።",
+                True,
+            )
+
+    # 2. Receiver account check if present in text/OCR/QR
     found_acct = _detect_receiver_account_in_text(combined_text)
     if expected_acct and found_acct:
         exp_digits = "".join(ch for ch in expected_acct if ch.isdigit())
@@ -192,101 +198,101 @@ def verify_receipt_with_retry(
     if not targets:
         return (
             False,
-            "ትክክለኛ የትራንዛክሽን መረጃ አልተገኘም። እባክዎ የደረሰኝ ስክሪንሾት (QR ያለበት)፣ ሙሉ SMS ኮፒ፣ FT / Transaction ID ወይም የደረሰኝ ሊንክ ይላኩ።",
+            "ትክክለኛ የትራንዛክሽን መረጃ አልተገኘም። እባክዎ የFT / Transaction ID፣ የደረሰኝ ሊንክ ወይም ስክሪንሾት ይላኩ።",
             True,
         )
 
-    deadline = time.monotonic() + max_wait_sec
-    last_reason = f"በCBE እና በTelebirr ትራንዛክሽን ቼክ ላይ ({clean_tx}) ማረጋገጥ አልተቻለም።"
-    last_should_warn = True
+    start_ts = time.monotonic()
+    for target in targets:
+        if (time.monotonic() - start_ts) >= max_wait_sec:
+            break
+        try:
+            req = urllib.request.Request(
+                target,
+                headers={
+                    "User-Agent": "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36",
+                    "Accept": "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
+                },
+            )
+            with urllib.request.urlopen(req, timeout=1.5) as resp:
+                code = getattr(resp, "status", 200)
+                body = resp.read().decode("utf-8", errors="ignore")
+                low = body.lower()
 
-    while True:
-        for target in targets:
-            try:
-                req = urllib.request.Request(
-                    target,
-                    headers={
-                        "User-Agent": "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36",
-                        "Accept": "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
-                    },
-                )
-                with urllib.request.urlopen(req, timeout=10.0) as resp:
-                    code = getattr(resp, "status", 200)
-                    body = resp.read().decode("utf-8", errors="ignore")
-                    low = body.lower()
-
-                    if code == 200 and len(body.strip()) > 20:
-                        not_found_markers = [
-                            "not found",
-                            "no record",
-                            "does not exist",
-                            "invalid transaction",
-                            "invalid receipt",
-                            "failed",
-                            "error",
-                        ]
-                        if any(m in low for m in not_found_markers) and (
-                            not clean_tx or clean_tx.lower() not in low
-                        ):
-                            last_reason = f"ትራንዛክሽን ({clean_tx}) በባንክ/ትራንዛክሽን ቼክ ላይ አልተገኘም ወይም የተሳሳተ ነው።"
-                            last_should_warn = True
-                            continue
-
-                        has_tx_match = bool(clean_tx and clean_tx.lower() in low)
-                        has_receipt_signals = any(
-                            k in low
-                            for k in [
-                                "receipt",
-                                "transaction",
-                                "etb",
-                                "birr",
-                                "credited",
-                                "paid",
-                                "status",
-                                "receiver",
-                                "sender",
-                            ]
+                if code == 200 and len(body.strip()) > 20:
+                    not_found_markers = [
+                        "not found",
+                        "no record",
+                        "does not exist",
+                        "invalid transaction",
+                        "invalid receipt",
+                        "failed",
+                        "error",
+                    ]
+                    if any(m in low for m in not_found_markers) and (
+                        not clean_tx or clean_tx.lower() not in low
+                    ):
+                        return (
+                            False,
+                            f"ትራንዛክሽን ({clean_tx}) በባንክ/ትራንዛክሽን ቼክ ላይ አልተገኘም ወይም የተሳሳተ ነው።",
+                            True,
                         )
 
-                        # Fake/invalid FT IDs must never pass unless explicitly verified with genuine receipt details
-                        if clean_tx and not has_tx_match:
-                            last_reason = f"ትራንዛክሽን ({clean_tx}) በባንክ ደረሰኝ ቼክ ላይ አልተረጋገጠም።"
-                            last_should_warn = True
-                            continue
+                    has_tx_match = bool(clean_tx and clean_tx.lower() in low)
+                    has_receipt_signals = any(
+                        k in low
+                        for k in [
+                            "receipt",
+                            "transaction",
+                            "etb",
+                            "birr",
+                            "credited",
+                            "paid",
+                            "status",
+                            "receiver",
+                            "sender",
+                        ]
+                    )
 
-                        if has_tx_match and has_receipt_signals:
-                            if expected_acct:
-                                acct_low = expected_acct.lower()
-                                digits_only = "".join(ch for ch in expected_acct if ch.isdigit())
-                                if (acct_low not in low) and not (
-                                    len(digits_only) >= 6 and digits_only in low
-                                ):
-                                    return (
-                                        False,
-                                        f"ትራንዛክሽን ({clean_tx}) ተገኝቷል፤ ነገር ግን የተቀባይ አካውንት ከ ({expected_acct}) ጋር አይመሳሰልም።",
-                                        True,
-                                    )
+                    if clean_tx and not has_tx_match:
+                        return (
+                            False,
+                            f"ትራንዛክሽን ({clean_tx}) በባንክ ደረሰኝ ቼክ ላይ አልተረጋገጠም።",
+                            True,
+                        )
 
-                            if expected_amount > 0:
-                                amt_str_plain = f"{expected_amount:.0f}"
-                                amt_str_dec = f"{expected_amount:.2f}"
-                                if (amt_str_plain not in low) and (amt_str_dec not in low):
-                                    return (
-                                        False,
-                                        f"የተላከው የገንዘብ መጠን ከገቡት {expected_amount:.2f} ETB ጋር አይመሳሰልም።",
-                                        False,
-                                    )
+                    if has_tx_match and has_receipt_signals:
+                        if expected_acct:
+                            acct_low = expected_acct.lower()
+                            digits_only = "".join(ch for ch in expected_acct if ch.isdigit())
+                            if (acct_low not in low) and not (
+                                len(digits_only) >= 6 and digits_only in low
+                            ):
+                                return (
+                                    False,
+                                    f"ትራንዛክሽን ({clean_tx}) ተገኝቷል፤ ነገር ግን የተቀባይ አካውንት ከ ({expected_acct}) ጋር አይመሳሰልም።",
+                                    True,
+                                )
 
-                            return True, f"Verified via {target}", False
-            except Exception as exc:
-                last_reason = f"የትራንዛክሽን ቼክ ላይ ማረጋገጥ አልተቻለም ({exc})።"
-                last_should_warn = True
+                        if expected_amount > 0:
+                            amt_str_plain = f"{expected_amount:.0f}"
+                            amt_str_dec = f"{expected_amount:.2f}"
+                            if (amt_str_plain not in low) and (amt_str_dec not in low):
+                                return (
+                                    False,
+                                    f"የተላከው የገንዘብ መጠን ከገቡት {expected_amount:.2f} ETB ጋር አይመሳሰልም።",
+                                    False,
+                                )
 
-        if time.monotonic() >= deadline:
-            break
-        time.sleep(min(5.0, max(1.0, deadline - time.monotonic())))
+                        return True, f"Verified via {target}", False
+        except Exception:
+            continue
 
-    return False, f"ትራንዛክሽን ({clean_tx}) በጥልቅ ተጣርቷል፤ ነገር ግን አልተረጋገጠም — {last_reason}", last_should_warn
+    return (
+        False,
+        f"ትራንዛክሽን ({clean_tx or url_to_check}) በቀጥታ ማረጋገጥ ባለመቻሉ ለአድሚን ማጽደቂያ ተልኳል። እባክዎ ትንሽ ይጠብቁ።",
+        False,
+    )
 
 
 class DepositController:
@@ -403,7 +409,7 @@ class DepositController:
                 receipt_url=receipt_url,
                 combined_text=combined_text,
                 expected_amount=amount,
-                max_wait_sec=90.0,
+                max_wait_sec=2.0,
             )
             if not ok:
                 strikes = 0
