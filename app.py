@@ -418,6 +418,8 @@ let voiceEnabled = true;
 let lastSpokenCall = "";
 let shownWinnerRoundKey = "";
 let winnerHideTimer = null;
+let isChangingBet = false;
+
 const I18N = {
 am: { players: "ተጫዋቾች", prize: "ሽልማት", bet: "መደብ", timer: "ሰዓት", cartela: "ካርቴላ (1–200)", boardTitle: "የካርቴላ ቦርድ", currentCall: "የአሁኑ ጥሪ", liveBingo: "🎮 Ethio-Bingo", wonGame: "ጨዋታውን አሸንፈዋል!", winNumLbl: "🏆 የማሸነፊያ ቁጥር (WINNING NUMBER!)" },
 ti: { players: "ተጻወትቲ", prize: "ሽልማት", bet: "መደብ", timer: "ሰዓት", cartela: "ካርቴላ (1–200)", boardTitle: "ቦርድ ካርቴላ", currentCall: "ሕጂ ዝተጸውዐ", liveBingo: "🎮 Ethio-Bingo", wonGame: "ጸወታ ተዓዊቶም!", winNumLbl: "🏆 ናይ ምዕዋት ቁጽሪ (WINNING NUMBER!)" },
@@ -425,6 +427,7 @@ en: { players: "Players", prize: "Prize", bet: "Stake", timer: "Timer", cartela:
 om: { players: "Taphattoota", prize: "Badhaasa", bet: "Qooda", timer: "Yeroo", cartela: "Kaartelaa (1–200)", boardTitle: "Gabatee Kaartelaa", currentCall: "WAAMICHA AMMAA", liveBingo: "🎮 Ethio-Bingo", wonGame: "tapha mo'ataniiru!", winNumLbl: "🏆 LAKKOOFSAA MO'ICHAA (WINNING NUMBER!)" },
 sid: { players: "Taphattoota", prize: "Badhaasa", bet: "Qooda", timer: "Yanna", cartela: "Kaartela Board", boardTitle: "Kaartela Board", currentCall: "XA'MINO", liveBingo: "🎮 Ethio-Bingo", wonGame: "qooxeessite!", winNumLbl: "🏆 KIROO KIIRO!" }
 };
+
 function numberToAmharicSpoken(n) {
 const ones = ["", "አንድ", "ሁለት", "ሶስት", "አራት", "አምስት", "ስድስት", "ሰባት", "ስምንት", "ዘጠኝ"];
 const tens = { 10: "አስር", 20: "ሃያ", 30: "ሰላሳ", 40: "አርባ", 50: "ሃምሳ", 60: "ስልሳ", 70: "ሰባ" };
@@ -436,6 +439,7 @@ const r = n % 10;
 const tWord = tens[t] || "";
 return r === 0 ? tWord : `${tWord} ${ones[r]}`;
 }
+
 function formatAmharicCall(callCode) {
 if (!callCode || !callCode.includes("-")) return callCode;
 const parts = callCode.split("-");
@@ -445,8 +449,8 @@ const numVal = parseInt(parts[1], 10);
 const numSpoken = isNaN(numVal) ? parts[1] : numberToAmharicSpoken(numVal);
 return `${prefix} ${numSpoken}`;
 }
+
 let activeVoiceAudio = null;
-let voiceQueue = [];
 let isPlayingVoice = false;
 let voiceStuckWatchdog = null;
 let currentVoiceToken = 0;
@@ -469,7 +473,6 @@ return maleHints.some(good => n.includes(good));
 
 function _stopCurrentVoiceImmediately() {
 currentVoiceToken += 1;
-voiceQueue = [];
 isPlayingVoice = false;
 if (voiceStuckWatchdog) { clearTimeout(voiceStuckWatchdog); voiceStuckWatchdog = null; }
 if (activeVoiceAudio) {
@@ -553,6 +556,7 @@ enqueueMaleVoice(formatEnglishCall(callCode), "en-US");
 enqueueMaleVoice(formatAmharicCall(callCode), "am-ET");
 }
 }
+
 function toggleVoice() {
 voiceEnabled = !voiceEnabled;
 const btn = document.getElementById("voiceToggleBtn");
@@ -568,6 +572,7 @@ speakCall(calls[calls.length - 1]);
 }
 }
 }
+
 function applyLang(lang) {
 currentLang = lang || "am";
 const t = I18N[currentLang] || I18N.am;
@@ -578,20 +583,28 @@ setText("lblPlayers", t.players); setText("lblPrize", t.prize); setText("lblBet"
 setText("lblCartela", t.cartela); setText("lblBoardTitle", t.boardTitle); setText("lblCurrentCall", t.currentCall); setText("liveBingoTitle", t.liveBingo);
 if (latestState) render(latestState);
 }
+
 function onGameLangChange() {
 const lang = document.getElementById("gameLangSelect").value;
 fetch("/api/set_language", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ lang }) }).then(() => applyLang(lang));
 }
+
 function showAlert(msg) { document.getElementById("alertMsg").textContent = msg; document.getElementById("alertModal").classList.add("open"); }
 function closeModal(id) { document.getElementById(id).classList.remove("open"); }
+
 function onBetChange() {
 const bet = parseFloat(document.getElementById("betSelect").value);
-fetch("/api/bingo/set_bet", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ user_id: currentUserId, bet }) }).then(() => pollState());
+isChangingBet = true;
+fetch("/api/bingo/set_bet", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ user_id: currentUserId, bet }) })
+.then(() => pollState())
+.finally(() => { isChangingBet = false; });
 }
+
 function pickCartela(cid) {
 fetch("/api/bingo/pick_cartela", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ user_id: currentUserId, cartela_id: cid }) })
 .then(r => r.json()).then(res => { if (!res.ok) showAlert(res.message); pollState(); });
 }
+
 function getBingoHotCoords(board, calledSet) {
 const hot = new Set();
 const isM = (r, c) => board[r][c] === null || calledSet.has(board[r][c]);
@@ -609,6 +622,7 @@ if (board[ur][uc] !== null) hot.add(`${ur},${uc}`);
 });
 return hot;
 }
+
 function build5x5BoardElement(board, calledSet, winCoordsSet) {
 const g = document.createElement("div");
 g.className = "board-5x5";
@@ -629,6 +643,7 @@ g.appendChild(cell);
 }
 return g;
 }
+
 function renderCartelaGrid() {
 if (!latestState || !latestState.bingo) return;
 const b = latestState.bingo;
@@ -638,13 +653,14 @@ grid.innerHTML = "";
 const queryStr = (document.getElementById("jumpCartelaInput")?.value || "").trim();
 for (let cid = 1; cid <= maxC; cid++) {
 if (queryStr && !String(cid).includes(queryStr)) continue;
-const holder = b.taken_cartelas[String(cid)];
+const holder = (b.taken_cartelas || {})[String(cid)];
 const btn = document.createElement("button"); btn.className = "c-btn"; btn.textContent = cid;
 if (holder) { btn.classList.add(holder.user_id === currentUserId ? "mine" : "taken"); }
 btn.onclick = () => pickCartela(cid);
 grid.appendChild(btn);
 }
 }
+
 function showMultiWinnerSpotlight(winners, calledSet, betAmount, latestCall) {
 const overlay = document.getElementById("winnerSpotlight");
 const card = document.getElementById("winnerSpotlightCard");
@@ -681,16 +697,19 @@ if (actP) actP.classList.add("hidden");
 pollState();
 }, 6500);
 }
+
 function render(state) {
+if (!state || !state.bingo) return;
 latestState = state;
 const u = state.users ? state.users[currentUserId] : null;
 const wb = document.getElementById("walletBadge");
 if (wb && u) wb.textContent = `${Number(u.wallet_balance || 0).toFixed(2)} ETB`;
 const b = state.bingo;
 const maxC = b.max_cartelas || 200;
-document.getElementById("playersVal").textContent = String(b.cartela_count);
-document.getElementById("prizeVal").textContent = `${b.net_prize_pool.toFixed(2)} ETB`;
-document.getElementById("betSelect").value = String(Math.round(b.bet_amount));
+document.getElementById("playersVal").textContent = String(b.cartela_count || 0);
+document.getElementById("prizeVal").textContent = `${Number(b.net_prize_pool || 0).toFixed(2)} ETB`;
+const betSel = document.getElementById("betSelect");
+if (betSel && !isChangingBet) betSel.value = String(Math.round(b.bet_amount || 10));
 const hasWinners = ((b.phase === "finished" || b.phase === "bingo_celebration") && b.winners && b.winners.length > 0);
 document.getElementById("timerVal").textContent = b.phase === "selecting" ? `${b.seconds_left}s` : "BINGO!";
 const selPanel = document.getElementById("selectPanel");
@@ -744,12 +763,13 @@ const boardsList = document.getElementById("myBoardsList");
 boardsList.innerHTML = "";
 let hasMyCartelaInRound = false;
 for (let cid = 1; cid <= maxC; cid++) {
-const holder = b.taken_cartelas[String(cid)];
-if (holder && holder.user_id === currentUserId) {
+const holder = (b.taken_cartelas || {})[String(cid)];
+const boardData = (b.cartela_boards || {})[String(cid)];
+if (holder && holder.user_id === currentUserId && boardData) {
 hasMyCartelaInRound = true;
 const card = document.createElement("div"); card.className = "board-card"; card.style.marginBottom = "8px";
 card.innerHTML = `<div class="board-label"><span>Cartela #${cid}</span><span style="font-size:10px;color:#0f766e;">Auto + Manual</span></div>`;
-const boardEl = build5x5BoardElement(b.cartela_boards[String(cid)], calledSet, null);
+const boardEl = build5x5BoardElement(boardData, calledSet, null);
 boardEl.querySelectorAll(".b-cell").forEach(cell => {
   if (!cell.classList.contains("free")) {
     cell.style.cursor = "pointer";
@@ -784,11 +804,13 @@ claimBtn.onclick = () => {
 boardsList.appendChild(claimBtn);
 }
 }
+
 function pollState() {
 fetch(`/api/state?user_id=${encodeURIComponent(currentUserId)}`).then(r => r.json()).then(data => {
 if (data.lang && data.lang !== currentLang) applyLang(data.lang); else render(data);
 }).catch(() => {});
 }
+
 pollState();
 setInterval(pollState, 600);
 </script>
@@ -1077,7 +1099,18 @@ def _dispatch_withdraw_to_admin_and_user(chat_id, tg_uid: str, user: dict, flow:
             },
         )
         return
-    user["wallet_balance"] = round(user["wallet_balance"] - amt, 2)
+    with WALLET_LOCK:
+        if user["wallet_balance"] < amt:
+            tg_api_call(
+                "sendMessage",
+                {
+                    "chat_id": chat_id,
+                    "text": "❌ በቂ ባላንስ የለህም",
+                    "reply_markup": build_tg_reply_keyboard(lang, user_app_url),
+                },
+            )
+            return
+        user["wallet_balance"] = round(user["wallet_balance"] - amt, 2)
     req_id = f"wd_{len(WITHDRAW_REQUESTS) + 1}_{int(time.time())}"
     record_history(tg_uid, f"WITHDRAW — {method}", -amt, f"Pending ({req_id})")
     WITHDRAW_REQUESTS.append(
@@ -1394,7 +1427,8 @@ def handle_telegram_update(update: dict):
                 return
             target_req["status"] = "rejected"
             u = get_user(target_req["user_id"])
-            u["wallet_balance"] = round(u["wallet_balance"] + target_req["amount"], 2)
+            with WALLET_LOCK:
+                u["wallet_balance"] = round(u["wallet_balance"] + target_req["amount"], 2)
             record_history(
                 target_req["user_id"],
                 f"WITHDRAW — {target_req['method']} (Rejected)",
@@ -1468,7 +1502,8 @@ def handle_telegram_update(update: dict):
         )
         if not user.get("welcome_bonus_claimed") and not already_had_welcome_hist:
             user["welcome_bonus_claimed"] = True
-            user["wallet_balance"] = round(user["wallet_balance"] + WELCOME_BONUS_ETB, 2)
+            with WALLET_LOCK:
+                user["wallet_balance"] = round(user["wallet_balance"] + WELCOME_BONUS_ETB, 2)
             record_history(tg_uid, "Welcome Bonus (+10 ETB)", WELCOME_BONUS_ETB, "One-time welcome bonus on registration")
             bonus_msg = f"\n🎁 +{WELCOME_BONUS_ETB:.0f} ETB Welcome Bonus!"
         else:
@@ -1482,7 +1517,8 @@ def handle_telegram_update(update: dict):
             )
             user["referral_bonus_given"] = True
             if not already_invited:
-                inviter["wallet_balance"] = round(inviter["wallet_balance"] + REFERRAL_BONUS_ETB, 2)
+                with WALLET_LOCK:
+                    inviter["wallet_balance"] = round(inviter["wallet_balance"] + REFERRAL_BONUS_ETB, 2)
                 inviter.setdefault("invited_users", []).append(
                     {"user_id": tg_uid, "name": c_name, "time": time.strftime("%Y-%m-%d %H:%M")}
                 )
@@ -1751,7 +1787,6 @@ def handle_telegram_update(update: dict):
         if tg_photo_fid:
             raw_img_bytes = _download_telegram_file_bytes(tg_photo_fid, timeout_sec=5.0)
 
-        # Single unified verification pipeline: checks QR/image, full SMS/link, recipient (እንያቸው አሜርጋ), charge, and polls CBE/Telebirr verification
         try:
             if receipt_text and not _is_valid_full_receipt_text(receipt_text) and not raw_img_bytes:
                 status, info, meta = (
@@ -1811,6 +1846,7 @@ def handle_telegram_update(update: dict):
 
         if status == "VERIFIED":
             proof_key = info
+            meta = meta or {}
             with WALLET_LOCK:
                 user["wallet_balance"] = round(user["wallet_balance"] + amt, 2)
                 VERIFIED_RECEIPTS[proof_key] = {
@@ -1849,7 +1885,6 @@ def handle_telegram_update(update: dict):
             )
             return
 
-        # Explicit clear reason (and warning if applicable) when rejected
         tg_api_call(
             "sendMessage",
             {
@@ -1997,6 +2032,16 @@ def handle_telegram_update(update: dict):
                 rec_id = f"u_{clean_u}"
                 receiver = get_user(rec_id, f"@{clean_u}", clean_u)
         with WALLET_LOCK:
+            if user["wallet_balance"] < amt:
+                tg_api_call(
+                    "sendMessage",
+                    {
+                        "chat_id": chat_id,
+                        "text": f"❌ Insufficient balance! Available: {user['wallet_balance']:.2f} ETB (በቂ ባላንስ የለህም)",
+                        "reply_markup": build_tg_reply_keyboard(lang, user_app_url),
+                    },
+                )
+                return
             user["wallet_balance"] = round(user["wallet_balance"] - amt, 2)
             receiver["wallet_balance"] = round(receiver["wallet_balance"] + amt, 2)
         record_history(tg_uid, f"TRANSFER → {target_raw}", -amt)
@@ -2102,12 +2147,11 @@ def index():
 
 @app.route("/api/set_language", methods=["POST"])
 def api_set_language():
-    data = request.get_json(force=True)
+    data = request.get_json(force=True) or {}
     lang = data.get("lang", "am")
     if lang in ("am", "sid", "ti", "en", "om"):
         CURRENT_LANG["code"] = lang
     return jsonify({"ok": True, "lang": CURRENT_LANG["code"]})
-
 
 
 # የመደቦች መምረጫ ሰከንድ (በ app.py ውስጥ በቀጥታ የሚሰራ)
@@ -2118,6 +2162,7 @@ APP_STAKE_DURATIONS = {
     50.0: 60,
     100.0: 65,
 }
+
 
 def get_stake_select_seconds(bet_amount) -> int:
     try:
@@ -2136,7 +2181,7 @@ def _enforce_instant_auto_bingo_in_app(room: dict):
     if not called or not taken:
         return
     called_set = set(called)
-    from game_engine import check_bingo_win, adjust_wallet_safe
+    from game_engine import adjust_wallet_safe, check_bingo_win
     winning_entries = []
     for cid, holder in taken.items():
         board = CARTELAS.get(int(cid))
@@ -2177,6 +2222,7 @@ def _enforce_instant_auto_bingo_in_app(room: dict):
         room["phase_started_at"] = time.time()
         room["remaining_pool"] = []
 
+
 def _apply_stake_durations_to_rooms(now_ts: float):
     from game_engine import _start_drawing_immediately
     for stake_val, dur in APP_STAKE_DURATIONS.items():
@@ -2193,6 +2239,7 @@ def _apply_stake_durations_to_rooms(now_ts: float):
                 _start_drawing_immediately(rm, now_ts)
         if rm.get("phase") == "drawing":
             _enforce_instant_auto_bingo_in_app(rm)
+
 
 @app.route("/api/state")
 def api_state():
@@ -2217,7 +2264,11 @@ def api_state():
     gross_pool, net_pool, cartela_count = calculate_room_prize(room)
     room["total_pot"] = gross_pool
     room["net_prize_pool"] = net_pool
-    taken_boards = {str(cid): CARTELAS[int(cid)] for cid in room["taken_cartelas"].keys()}
+    taken_boards = {
+        str(cid): CARTELAS[int(cid)]
+        for cid in room["taken_cartelas"].keys()
+        if int(cid) in CARTELAS
+    }
     return jsonify(
         {
             "lang": CURRENT_LANG["code"],
@@ -2247,13 +2298,20 @@ def api_state():
 
 @app.route("/api/bingo/set_bet", methods=["POST"])
 def api_bingo_set_bet():
-    data = request.get_json(force=True)
-    bet = float(data.get("bet", 10.0))
-    if bet not in BINGO_ROOMS:
-        BINGO_ROOMS[bet] = make_bingo_room(bet, 0)
-    BINGO_ACTIVE_BET["bet"] = bet
-    sync_all_rooms_to_clock()
-    return jsonify({"ok": True})
+    data = request.get_json(force=True) or {}
+    try:
+        bet = float(data.get("bet", 10.0))
+    except Exception:
+        bet = 10.0
+    if bet not in APP_STAKE_DURATIONS:
+        bet = 10.0
+    with ROOM_LOCK:
+        if bet not in BINGO_ROOMS:
+            BINGO_ROOMS[bet] = make_bingo_room(bet, 0)
+        BINGO_ACTIVE_BET["bet"] = bet
+        sync_all_rooms_to_clock()
+        _apply_stake_durations_to_rooms(time.time())
+    return jsonify({"ok": True, "bet": bet})
 
 
 @app.route("/api/bingo/pick_cartela", methods=["POST"])
@@ -2264,31 +2322,37 @@ def api_bingo_pick_cartela():
 
 def _handle_pick_cartela_locked():
     sync_all_rooms_to_clock()
+    _apply_stake_durations_to_rooms(time.time())
     room = get_current_bingo_room()
-    data = request.get_json(force=True)
-    user_id = data.get("user_id", "user_demo")
-    cid = int(data.get("cartela_id", 0))
+    data = request.get_json(force=True) or {}
+    user_id = sanitize_user_id(data.get("user_id", "user_demo"))
+    try:
+        cid = int(data.get("cartela_id", 0))
+    except Exception:
+        cid = 0
     user = get_user(user_id)
     if room["phase"] != "selecting":
-        return jsonify({"ok": False, "message": "60s"})
+        return jsonify({"ok": False, "message": "የመምረጫ ሰዓት አልቋል / ጨዋታው ተጀምሯል"})
     if cid < 1 or cid > MAX_CARTELAS:
         return jsonify({"ok": False, "message": f"1–{MAX_CARTELAS}"})
-    bet = room["bet_amount"]
+    bet = float(room["bet_amount"])
     existing_holder = room["taken_cartelas"].get(cid)
     if existing_holder:
         if existing_holder["user_id"] == user_id:
             refund_amt = float(existing_holder.get("paid_bet", bet))
             del room["taken_cartelas"][cid]
-            user["wallet_balance"] = round(user["wallet_balance"] + refund_amt, 2)
+            with WALLET_LOCK:
+                user["wallet_balance"] = round(user["wallet_balance"] + refund_amt, 2)
             record_history(user_id, f"Refund #{cid}", refund_amt, "100% refund")
             return jsonify({"ok": True, "message": f"+{refund_amt:.2f} ETB"})
         return jsonify({"ok": False, "message": "Taken"})
     user_cartelas = [k for k, v in room["taken_cartelas"].items() if v["user_id"] == user_id]
     if len(user_cartelas) >= 2:
         return jsonify({"ok": False, "message": "Max 2"})
-    if user["wallet_balance"] < bet:
-        return jsonify({"ok": False, "message": "በቂ ባላንስ የለህም"})
-    user["wallet_balance"] = round(user["wallet_balance"] - bet, 2)
+    with WALLET_LOCK:
+        if user["wallet_balance"] < bet:
+            return jsonify({"ok": False, "message": "በቂ ባላንስ የለህም"})
+        user["wallet_balance"] = round(user["wallet_balance"] - bet, 2)
     room["taken_cartelas"][cid] = {
         "user_id": user["user_id"],
         "user_name": user["name"] or user_id,
@@ -2298,7 +2362,6 @@ def _handle_pick_cartela_locked():
     return jsonify({"ok": True})
 
 
-
 @app.route("/api/bingo/claim_bingo", methods=["POST"])
 def api_bingo_claim_bingo():
     with ROOM_LOCK:
@@ -2306,7 +2369,7 @@ def api_bingo_claim_bingo():
         room = get_current_bingo_room()
         _enforce_instant_auto_bingo_in_app(room)
         data = request.get_json(force=True) or {}
-        user_id = str(data.get("user_id") or "user_demo")
+        user_id = sanitize_user_id(data.get("user_id") or "user_demo")
         blocked_users = room.setdefault("blocked_bingo_users", [])
         if user_id in blocked_users:
             return jsonify({"ok": False, "message": "❌ በዚህ ዙር የሐሰት BINGO ስለጠየቁ ታግደዋል።"})
@@ -2394,11 +2457,12 @@ def api_deposit():
     if status != "VERIFIED":
         return jsonify({"ok": False, "message": info})
 
+    meta = meta or {}
     combined_api_check = " ".join([
         receipt_ref or "",
-        str((meta or {}).get("qr_data") or ""),
-        str((meta or {}).get("raw_text") or ""),
-        str((meta or {}).get("recipient_name") or ""),
+        str(meta.get("qr_data") or ""),
+        str(meta.get("raw_text") or ""),
+        str(meta.get("recipient_name") or ""),
     ]).strip()
     if combined_api_check and not _recipient_matches_enyachew_amerga(combined_api_check):
         return jsonify({
@@ -2419,6 +2483,8 @@ def api_deposit():
             "date": time.strftime("%Y-%m-%d"),
             "verified_at": time.time(),
         }
+        if meta.get("sha_hex"):
+            USED_IMAGE_HASHES[meta["sha_hex"]] = {"proof_key": info, "verified_at": time.time()}
         record_verified_deposit_db(
             proof_key=info,
             user_id=user_id,
@@ -2427,6 +2493,7 @@ def api_deposit():
             receipt_date=time.strftime("%Y-%m-%d"),
             raw_ref=receipt_ref,
             sha_hex=meta.get("sha_hex", ""),
+            phash_hex=meta.get("phash_hex", ""),
         )
         record_history(user_id, f"+ {bank}", amount, info)
     return jsonify(
@@ -2445,8 +2512,6 @@ def _broadcast_game_started_nudge():
     if (now_ts - LAST_ANNOUNCE_ROUND["last_ts"]) < AUTO_NUDGE_INTERVAL_SEC:
         return
     LAST_ANNOUNCE_ROUND["last_ts"] = now_ts
-    nudge_text = "🎮 The game has started!\n\nCome let's play together! 🎱✨"
-    pass
 
 
 def _ensure_webhook_once():
