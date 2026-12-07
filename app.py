@@ -95,6 +95,79 @@ def _get_admin_targets() -> list:
     return targets
 
 
+ALLOWED_RECIPIENT_NAMES = [
+    "enyachew amerga",
+    "enyachew",
+    "እንያቸው አሜርጋ",
+    "እንያቸው",
+]
+
+
+def _is_valid_full_receipt_text(raw_text: str) -> bool:
+    """ሙሉ የቴሌብር ወይም የንግድ ባንክ (CBE) SMS ከሊንኩ (https://...) ጋር መያዙን ያረጋግጣል።"""
+    if not raw_text or not isinstance(raw_text, str):
+        return False
+    txt = raw_text.strip()
+    has_url = bool(re.search(r"https?://[^\s]+", txt, re.IGNORECASE))
+    has_kw = bool(
+        re.search(
+            r"(telebirr|ቴሌብር|cbe|commercial\s*bank|ንግድ\s*ባንክ|transaction|የክፍያ\s*ቁጥር|etb|ብር)",
+            txt,
+            re.IGNORECASE,
+        )
+    )
+    return has_url and has_kw and len(txt) >= 35
+
+
+def _extract_net_amount_and_charge(text_blob: str, fallback_amount: float):
+    """ጠቅላላ የተከፈለ ብር እና ሰርቪስ ቻርጅን ለይቶ የተጣራ (net) ባላንስ ይመልሳል።"""
+    def _num(pat):
+        m = re.search(pat, text_blob or "", re.IGNORECASE)
+        if not m:
+            return None
+        try:
+            return float(m.group(1).replace(",", "").strip())
+        except Exception:
+            return None
+
+    total_paid = _num(
+        r"(?:total\s*(?:paid|amount)|settled\s*amount|total\s*debited|ጠቅላላ\s*(?:የተከፈለ|መጠን))\s*[:\-]?\s*([0-9]+(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)"
+    )
+    service_charge = _num(
+        r"(?:service\s*(?:fee|charge)|transaction\s*fee|vat|ሰርቪስ\s*ቻርጅ|ቻርጅ)\s*[:\-]?\s*([0-9]+(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)"
+    )
+    net_amount = _num(
+        r"(?:transaction\s*amount|credited\s*amount|transferred\s*amount|amount|የተላከ\s*መጠን|መጠን)\s*[:\-]?\s*([0-9]+(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)"
+    )
+
+    if total_paid is not None and service_charge is not None and net_amount is None:
+        net_amount = round(total_paid - service_charge, 2)
+    elif net_amount is not None and service_charge is not None and total_paid is None:
+        total_paid = round(net_amount + service_charge, 2)
+    elif total_paid is not None and net_amount is not None and service_charge is None:
+        service_charge = round(max(0.0, total_paid - net_amount), 2)
+    elif service_charge is None and total_paid is not None:
+        service_charge = 0.0
+        net_amount = total_paid
+    elif service_charge is None and net_amount is not None:
+        service_charge = 0.0
+        total_paid = net_amount
+
+    if net_amount is None or net_amount <= 0:
+        net_amount = float(fallback_amount)
+    if service_charge is None:
+        service_charge = 0.0
+    if total_paid is None:
+        total_paid = round(net_amount + service_charge, 2)
+    return round(net_amount, 2), round(service_charge, 2), round(total_paid, 2)
+
+
+def _recipient_matches_enyachew_amerga(text_blob: str) -> bool:
+    """ተቀባዩ እንያቸው አሜርጋ / Enyachew Amerga መሆኑን ያረጋግጣል።"""
+    low_blob = (text_blob or "").lower()
+    return any(name.lower() in low_blob for name in ALLOWED_RECIPIENT_NAMES)
+
+
 def _notify_admin_fraud_attempt(
     user_id: str,
     bank: str,
@@ -1678,17 +1751,41 @@ def handle_telegram_update(update: dict):
         if tg_photo_fid:
             raw_img_bytes = _download_telegram_file_bytes(tg_photo_fid, timeout_sec=5.0)
 
-        # Single unified verification pipeline: checks QR/image, SMS/FT/link, and polls CBE/Telebirr verification
+        # Single unified verification pipeline: checks QR/image, full SMS/link, recipient (እንያቸው አሜርጋ), charge, and polls CBE/Telebirr verification
         try:
-            status, info, meta = DEPOSIT_CONTROLLER.verify_and_commit_deposit(
-                user_id=tg_uid,
-                bank=bank,
-                receipt_text=receipt_text,
-                raw_img_bytes=raw_img_bytes,
-                screenshot_name=screenshot_name,
-                amount=amt,
-                tg_photo_fid=tg_photo_fid,
-            )
+            if receipt_text and not _is_valid_full_receipt_text(receipt_text) and not raw_img_bytes:
+                status, info, meta = (
+                    "REJECTED",
+                    "እባክዎ ሙሉውን የቴሌብር ወይም የንግድ ባንክ SMS ከሊንኩ (https://...) ጋር ኮፒ አድርገው ይላኩ። የተቆራረጠ ጽሁፍ ወይም ሊንክ ብቻ አይቀበልም።",
+                    {},
+                )
+            else:
+                status, info, meta = DEPOSIT_CONTROLLER.verify_and_commit_deposit(
+                    user_id=tg_uid,
+                    bank=bank,
+                    receipt_text=receipt_text,
+                    raw_img_bytes=raw_img_bytes,
+                    screenshot_name=screenshot_name,
+                    amount=amt,
+                    tg_photo_fid=tg_photo_fid,
+                )
+                combined_check = " ".join([
+                    receipt_text or "",
+                    str((meta or {}).get("qr_data") or ""),
+                    str((meta or {}).get("raw_text") or ""),
+                    str((meta or {}).get("recipient_name") or ""),
+                ]).strip()
+                if status == "VERIFIED" and combined_check:
+                    if not _recipient_matches_enyachew_amerga(combined_check):
+                        status = "REJECTED"
+                        info = "ይህ ትራንዛክሽን ወደ እንያቸው አሜርጋ (Enyachew Amerga) የተላከ አይደለም።"
+                    else:
+                        net_amt, srv_chg, tot_paid = _extract_net_amount_and_charge(combined_check, amt)
+                        if net_amt > 0:
+                            amt = net_amt
+                        if isinstance(meta, dict):
+                            meta["service_charge"] = srv_chg
+                            meta["total_paid"] = tot_paid
         except Exception as exc:
             status = "REJECTED"
             info = f"በማጣራት ሂደት ችግር አጋጥሟል ({exc})። እባክዎ ትክክለኛ ስክሪንሾት/QR፣ ሙሉ SMS ወይም FT / Transaction ID ያስገቡ።"
@@ -2280,6 +2377,12 @@ def api_deposit():
         return jsonify({"ok": False, "message": "Invalid amount"}), 400
     receipt_ref = str(data.get("receipt_ref", "")).strip()
 
+    if receipt_ref and not _is_valid_full_receipt_text(receipt_ref):
+        return jsonify({
+            "ok": False,
+            "message": "እባክዎ ሙሉውን የቴሌብር ወይም የንግድ ባንክ SMS ከሊንኩ (https://...) ጋር ያስገቡ።",
+        }), 400
+
     status, info, meta = DEPOSIT_CONTROLLER.verify_and_commit_deposit(
         user_id=user_id,
         bank=bank,
@@ -2290,6 +2393,22 @@ def api_deposit():
     )
     if status != "VERIFIED":
         return jsonify({"ok": False, "message": info})
+
+    combined_api_check = " ".join([
+        receipt_ref or "",
+        str((meta or {}).get("qr_data") or ""),
+        str((meta or {}).get("raw_text") or ""),
+        str((meta or {}).get("recipient_name") or ""),
+    ]).strip()
+    if combined_api_check and not _recipient_matches_enyachew_amerga(combined_api_check):
+        return jsonify({
+            "ok": False,
+            "message": "ይህ ትራንዛክሽን ወደ እንያቸው አሜርጋ (Enyachew Amerga) የተላከ አይደለም።",
+        }), 400
+    if combined_api_check:
+        net_amt, _, _ = _extract_net_amount_and_charge(combined_api_check, amount)
+        if net_amt > 0:
+            amount = net_amt
 
     with WALLET_LOCK:
         user["wallet_balance"] = round(user["wallet_balance"] + amount, 2)
