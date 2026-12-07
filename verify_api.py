@@ -8,6 +8,13 @@ from typing import Any, Dict, Optional, Tuple
 
 from flask import Flask, jsonify, request
 
+ALLOWED_RECIPIENT_NAMES = (
+    "enyachew amerga",
+    "enyachew",
+    "እንያቸው አመርጋ",
+    "እንያቸው",
+)
+
 
 @dataclass
 class VerificationResult:
@@ -38,16 +45,17 @@ class VerificationResult:
 
 
 class FastVerificationService:
-    """Standalone fast verification endpoint handler for CBE and Telebirr receipts."""
+    """Fast verification service for CBE and Telebirr receipts."""
 
-    CBE_PATTERN = re.compile(r"^FT[A-Z0-9]{8,14}$", re.IGNORECASE)
-    TELEBIRR_PATTERN = re.compile(r"^[A-Z0-9]{8,16}$", re.IGNORECASE)
+    CBE_PATTERN = re.compile(r"^FT[A-Z0-9]{6,22}$", re.IGNORECASE)
+    TELEBIRR_PATTERN = re.compile(r"^[A-Z0-9]{6,20}$", re.IGNORECASE)
     AMOUNT_PATTERN = re.compile(
-        r"(?:ETB|BIRR)\s*([0-9]{1,7}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)",
+        r"(?:ETB|BIRR|ብር)\s*([0-9]{1,7}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)|"
+        r"([0-9]{1,7}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)\s*(?:ETB|BIRR|ብር)",
         re.IGNORECASE,
     )
 
-    def __init__(self, timeout_sec: float = 4.5, user_agent: Optional[str] = None) -> None:
+    def __init__(self, timeout_sec: float = 6.0, user_agent: Optional[str] = None) -> None:
         self.timeout_sec = timeout_sec
         self.user_agent = user_agent or (
             "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 "
@@ -80,8 +88,24 @@ class FastVerificationService:
             return True, "Valid Telebirr format"
         return False, "Unsupported bank type"
 
-    def _fetch_cbe_portal(self, tx_id: str) -> Tuple[bool, Optional[float], str]:
-        url = f"https://apps.cbe.com.et:100/?id={urllib.parse.quote(tx_id)}"
+    @staticmethod
+    def _extract_amount(text: str) -> Optional[float]:
+        m = FastVerificationService.AMOUNT_PATTERN.search(text or "")
+        if not m:
+            return None
+        raw = (m.group(1) or m.group(2) or "").replace(",", "").strip()
+        try:
+            val = float(raw)
+            return val if val > 0 else None
+        except ValueError:
+            return None
+
+    @staticmethod
+    def _has_allowed_recipient(text: str, receiver: Optional[str] = None) -> bool:
+        blob = f"{text or ''} {receiver or ''}".lower()
+        return any(name in blob for name in ALLOWED_RECIPIENT_NAMES)
+
+    def _fetch_html(self, url: str) -> str:
         req = urllib.request.Request(
             url,
             headers={
@@ -91,28 +115,33 @@ class FastVerificationService:
             },
         )
         with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
-            html = resp.read().decode("utf-8", errors="ignore")
+            return resp.read().decode("utf-8", errors="ignore")
 
+    def _fetch_cbe_portal(self, tx_id: str) -> Tuple[bool, Optional[float], str]:
+        url = f"https://apps.cbe.com.et:100/?id={urllib.parse.quote(tx_id)}"
+        html = self._fetch_html(url)
         low = html.lower()
-        tx_found = tx_id.lower() in low
-        receipt_markers = any(
-            marker in low
-            for marker in ("etb", "birr", "credited", "debit", "receipt", "transaction", "transferred")
-        )
-
-        amount: Optional[float] = None
-        amt_match = self.AMOUNT_PATTERN.search(html)
-        if amt_match:
-            try:
-                amount = float(amt_match.group(1).replace(",", ""))
-            except ValueError:
-                amount = None
-
-        if tx_found and receipt_markers:
+        amount = self._extract_amount(html)
+        if not self._has_allowed_recipient(html):
+            return False, amount, "Recipient does not match Enyachew Amerga"
+        if tx_id.lower() in low and any(
+            k in low for k in ("etb", "birr", "credited", "debit", "receipt", "transaction", "transferred")
+        ):
             return True, amount, "Verified on CBE portal"
-        if "not found" in low or "invalid" in low:
-            return False, amount, "Transaction not found on CBE portal"
-        return False, amount, "Unable to confirm transaction details on CBE portal"
+        return False, amount, "Unable to confirm CBE receipt"
+
+    def _fetch_telebirr_portal(self, tx_id: str) -> Tuple[bool, Optional[float], str]:
+        url = f"https://transactioninfo.ethiotelecom.et/receipt/{urllib.parse.quote(tx_id)}"
+        html = self._fetch_html(url)
+        low = html.lower()
+        amount = self._extract_amount(html)
+        if not self._has_allowed_recipient(html):
+            return False, amount, "Recipient does not match Enyachew Amerga"
+        if tx_id.lower() in low and any(
+            k in low for k in ("telebirr", "receipt", "completed", "credited", "transferred", "etb", "birr")
+        ):
+            return True, amount, "Verified on Telebirr portal"
+        return False, amount, "Unable to confirm Telebirr receipt"
 
     def verify(
         self,
@@ -143,55 +172,59 @@ class FastVerificationService:
                 timeout=False,
             )
 
-        if bank == "CBE":
-            try:
+        try:
+            if bank == "CBE":
                 is_valid, parsed_amount, reason = self._fetch_cbe_portal(tx_id)
-                final_amount = parsed_amount if parsed_amount is not None else expected_amount
-                return VerificationResult(
-                    ok=True,
-                    valid=is_valid,
-                    bank=bank,
-                    tx_id=tx_id,
-                    amount=final_amount,
-                    receiver=receiver,
-                    status="VERIFIED" if is_valid else "UNVERIFIED",
-                    reason=reason,
-                    elapsed_ms=elapsed(),
-                    timeout=False,
-                )
-            except Exception as exc:
-                return VerificationResult(
-                    ok=False,
-                    valid=False,
-                    bank=bank,
-                    tx_id=tx_id,
-                    amount=expected_amount,
-                    receiver=receiver,
-                    status="PENDING",
-                    reason=f"CBE verification timed out or unreachable: {exc}",
-                    elapsed_ms=elapsed(),
-                    timeout=True,
-                )
+            else:
+                is_valid, parsed_amount, reason = self._fetch_telebirr_portal(tx_id)
 
-        # Telebirr fast check fallback (format-validated, ready for portal/API hook)
-        return VerificationResult(
-            ok=True,
-            valid=False,
-            bank=bank,
-            tx_id=tx_id,
-            amount=expected_amount,
-            receiver=receiver,
-            status="PENDING",
-            reason="Telebirr format valid; awaiting direct portal/API confirmation",
-            elapsed_ms=elapsed(),
-            timeout=False,
-        )
+            final_amount = parsed_amount if parsed_amount is not None else expected_amount
+            if is_valid and expected_amount is not None and parsed_amount is not None:
+                if abs(parsed_amount - expected_amount) > 0.01:
+                    return VerificationResult(
+                        ok=True,
+                        valid=False,
+                        bank=bank,
+                        tx_id=tx_id,
+                        amount=final_amount,
+                        receiver=receiver,
+                        status="AMOUNT_MISMATCH",
+                        reason="Amount does not match expected deposit amount",
+                        elapsed_ms=elapsed(),
+                        timeout=False,
+                    )
+
+            return VerificationResult(
+                ok=True,
+                valid=is_valid,
+                bank=bank,
+                tx_id=tx_id,
+                amount=final_amount,
+                receiver=receiver,
+                status="VERIFIED" if is_valid else "UNVERIFIED",
+                reason=reason,
+                elapsed_ms=elapsed(),
+                timeout=False,
+            )
+        except Exception as exc:
+            return VerificationResult(
+                ok=False,
+                valid=False,
+                bank=bank,
+                tx_id=tx_id,
+                amount=expected_amount,
+                receiver=receiver,
+                status="PENDING",
+                reason=f"Verification error: {exc}",
+                elapsed_ms=elapsed(),
+                timeout=True,
+            )
 
 
 def create_app(service: Optional[FastVerificationService] = None) -> Flask:
     flask_app = Flask(__name__)
     verifier = service or FastVerificationService(
-        timeout_sec=float(os.environ.get("VERIFY_TIMEOUT_SEC", "4.5"))
+        timeout_sec=float(os.environ.get("VERIFY_TIMEOUT_SEC", "6.0"))
     )
 
     @flask_app.get("/")
