@@ -2505,13 +2505,94 @@ def api_deposit():
     )
 
 
-def _broadcast_game_started_nudge():
+# የራሱ የሆነ ሮቦት: በየ 3 ደቂቃው (180s) ገብቶ ሰርቪሱን/ቦቱን ስሊፕ እንዳያደርግ ንቁ ያደርጋል
+AUTO_KEEPALIVE_ROBOT_ENABLED = True
+AUTO_ROBOT_PING_PATHS = ("/", "/api/state", "/bot_status")
+_ROBOT_STATS = {
+    "pings_sent": 0,
+    "last_ping_ts": 0.0,
+    "last_ping_status": "init",
+    "last_ping_url": "",
+}
+
+
+def _ping_single_url(target_url: str, timeout_sec: float = 15.0) -> bool:
+    if not target_url:
+        return False
+    try:
+        req = urllib.request.Request(
+            target_url,
+            headers={
+                "User-Agent": "EthioBingoAutoRobot/1.0 (+keep-alive)",
+                "Cache-Control": "no-cache",
+            },
+            method="GET",
+        )
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+            resp.read()
+            return 200 <= getattr(resp, "status", 200) < 500
+    except Exception:
+        return False
+
+
+def _robot_bot_heartbeat_action():
+    """የቴሌግራም ቦት ድረገጽ/webhook ሁኔታ እና የክፍሎች ጊዜ ንቁ መሆኑን ያረጋግጣል።"""
+    try:
+        sync_all_rooms_to_clock()
+    except Exception:
+        pass
     if not BOT_TOKEN:
+        return
+    base_url = _get_main_app_base_url().replace("http://", "https://")
+    if base_url:
+        try:
+            info = tg_api_call("getWebhookInfo", {}, timeout_sec=5.0)
+            wh_url = (((info or {}).get("result") or {}).get("url") or "").strip() if isinstance(info, dict) else ""
+            expected_wh = f"{base_url}/webhook/telegram"
+            if wh_url != expected_wh:
+                tg_api_call("setWebhook", {"url": expected_wh, "drop_pending_updates": False}, timeout_sec=6.0)
+        except Exception:
+            pass
+
+
+def _broadcast_game_started_nudge():
+    if not AUTO_KEEPALIVE_ROBOT_ENABLED:
         return
     now_ts = time.time()
     if (now_ts - LAST_ANNOUNCE_ROUND["last_ts"]) < AUTO_NUDGE_INTERVAL_SEC:
         return
     LAST_ANNOUNCE_ROUND["last_ts"] = now_ts
+    _robot_bot_heartbeat_action()
+    base_url = _get_main_app_base_url().replace("http://", "https://")
+    if not base_url:
+        port = int(os.environ.get("PORT", 5000))
+        base_url = f"http://127.0.0.1:{port}"
+    any_ok = False
+    for path in AUTO_ROBOT_PING_PATHS:
+        full_u = f"{base_url.rstrip('/')}{path}"
+        ok = _ping_single_url(full_u, timeout_sec=18.0)
+        if ok:
+            any_ok = True
+            _ROBOT_STATS["pings_sent"] = int(_ROBOT_STATS.get("pings_sent", 0)) + 1
+            _ROBOT_STATS["last_ping_ts"] = time.time()
+            _ROBOT_STATS["last_ping_status"] = "awake_ok"
+            _ROBOT_STATS["last_ping_url"] = full_u
+            break
+    if not any_ok:
+        _ROBOT_STATS["last_ping_ts"] = time.time()
+        _ROBOT_STATS["last_ping_status"] = "retry_scheduled"
+
+
+@app.route("/api/keepalive/status", methods=["GET"])
+def api_keepalive_status():
+    return jsonify(
+        {
+            "ok": True,
+            "enabled": AUTO_KEEPALIVE_ROBOT_ENABLED,
+            "interval_seconds": KEEP_ALIVE_INTERVAL_SEC,
+            "stats": _ROBOT_STATS,
+        }
+    )
 
 
 def _ensure_webhook_once():
@@ -2524,20 +2605,15 @@ threading.Thread(target=_ensure_webhook_once, daemon=True).start()
 
 
 def _keep_alive_and_webhook_loop():
+    # ሲነሳ ወዲያውኑ አንድ ጊዜ ሮቦቱ ገብቶ እንዲያነቃ/እንዲያረጋግጥ
+    try:
+        _broadcast_game_started_nudge()
+    except Exception:
+        pass
     while True:
         time.sleep(KEEP_ALIVE_INTERVAL_SEC)
         try:
-            sync_all_rooms_to_clock()
             _broadcast_game_started_nudge()
-            base_url = _get_main_app_base_url().replace("http://", "https://")
-            if base_url:
-                req = urllib.request.Request(
-                    f"{base_url}/api/state",
-                    headers={"User-Agent": "KeepAliveBot/1.0"},
-                    method="GET",
-                )
-                with urllib.request.urlopen(req, timeout=20) as resp:
-                    resp.read()
         except Exception:
             pass
 
