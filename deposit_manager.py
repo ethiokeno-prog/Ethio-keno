@@ -368,6 +368,7 @@ def extract_transaction_id(text: str, bank: str = "CBE") -> str:
 
 
 def decode_qr_from_image_bytes(img_bytes: bytes) -> str:
+    return ""
     if not img_bytes:
         return ""
     try:
@@ -415,6 +416,7 @@ def decode_qr_from_image_bytes(img_bytes: bytes) -> str:
 
 
 def extract_ocr_text_from_image_bytes(img_bytes: bytes) -> str:
+    return ""
     if not img_bytes:
         return ""
     try:
@@ -587,7 +589,7 @@ def _verify_receiver_in_text(text: str, bank: str, strict_require_presence: bool
             return True, ""
         return (
             False,
-            "በደረሰኙ ላይ የተቀባይ አካውንት ማረጋገጥ አልተቻለም። እባክዎ ትክክለኛውን የደረሰኝ ሊንክ ወይም QR ስክሪንሾት ይላኩ።",
+            "በደረሰኙ ላይ የተቀባይ አካውንት ማረጋገጥ አልተቻለም። እባክዎ ሙሉውን የSMS ጽሁፍ ከሊንኩ (https://...) ጋር ብቻ ይላኩ።",
         )
 
     return True, ""
@@ -860,7 +862,7 @@ def verify_receipt_with_retry(
     if not targets:
         return (
             False,
-            "ትክክለኛ የትራንዛክሽን መረጃ አልተገኘም። እባክዎ የደረሰኝ ስክሪንሾት (QR ያለበት)፣ ሙሉ SMS ኮፒ፣ FT / Transaction ID ወይም የደረሰኝ ሊንክ ይላኩ።",
+            "ትክክለኛ የትራንዛክሽን መረጃ አልተገኘም። እባክዎ ሙሉውን የSMS ጽሁፍ ከሊንኩ (https://...) ጋር ብቻ ይላኩ።",
             True,
         )
 
@@ -990,6 +992,104 @@ def verify_receipt_with_retry(
     return False, last_reason, last_should_warn
 
 
+
+ALLOWED_RECIPIENT_NAMES = (
+    "enyachew amerga",
+    "enyachew",
+    "እንያቸው አመርጋ",
+    "እንያቸው",
+)
+
+DEPOSIT_BONUS_MIN_ETB = 200.0
+DEPOSIT_BONUS_RATE = 0.10
+
+
+def is_valid_full_receipt_text(raw_text: str) -> bool:
+    """ሙሉ የቴሌብር ወይም የንግድ ባንክ (CBE) SMS ከሊንኩ (https://...) ጋር መያዙን ያረጋግጣል።"""
+    if not raw_text or not isinstance(raw_text, str):
+        return False
+    txt = raw_text.strip()
+    has_url = bool(re.search(r"https?://[^\s]+", txt, flags=re.IGNORECASE))
+    has_kw = bool(
+        re.search(
+            r"(telebirr|ቴሌብር|cbe|commercial\s*bank|ንግድ\s*ባንክ|transaction|የክፍያ\s*ቁጥር|etb|ብር)",
+            txt,
+            flags=re.IGNORECASE,
+        )
+    )
+    return bool(has_url and has_kw and len(txt) >= 35)
+
+
+def _recipient_matches_allowed(text_blob: str) -> bool:
+    low = (text_blob or "").lower()
+    return any(name in low for name in ALLOWED_RECIPIENT_NAMES)
+
+
+def _extract_net_amount_from_text(text_blob: str, fallback_amount: float) -> float:
+    """ሰርቪስ ቻርጅ ካለ ለይቶ የተጣራውን (net) የተላከ መጠን ይመልሳል።"""
+    def _num(pat):
+        m = re.search(pat, text_blob or "", flags=re.IGNORECASE)
+        if not m:
+            return None
+        try:
+            return float(m.group(1).replace(",", "").strip())
+        except Exception:
+            return None
+
+    total_paid = _num(
+        r"(?:total\s*(?:paid|amount)|settled\s*amount|total\s*debited|ጠቅላላ\s*(?:የተከፈለ|መጠን))\s*[:\-]?\s*([0-9]+(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)"
+    )
+    service_charge = _num(
+        r"(?:service\s*(?:fee|charge)|transaction\s*fee|vat|ሰርቪስ\s*ቻርጅ|ቻርጅ)\s*[:\-]?\s*([0-9]+(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)"
+    )
+    net_amount = _num(
+        r"(?:transaction\s*amount|credited\s*amount|transferred\s*amount|amount|የተላከ\s*መጠን|መጠን)\s*[:\-]?\s*([0-9]+(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)"
+    )
+
+    if total_paid is not None and service_charge is not None and net_amount is None:
+        net_amount = round(total_paid - service_charge, 2)
+    elif net_amount is not None and service_charge is not None and total_paid is None:
+        total_paid = round(net_amount + service_charge, 2)
+    elif total_paid is not None and net_amount is not None and service_charge is None:
+        service_charge = round(max(0.0, total_paid - net_amount), 2)
+
+    if net_amount is not None and net_amount > 0:
+        return round(net_amount, 2)
+    return round(float(fallback_amount), 2)
+
+
+def calculate_deposit_bonus(net_amount: float) -> Tuple[float, float]:
+    """200 ብር ወይም ከዚያ በላይ ዲፖዚት ሲደረግ 10% ቦነስ ያሰላል። (bonus_etb, total_credit_etb)"""
+    base = round(float(net_amount), 2)
+    if base >= DEPOSIT_BONUS_MIN_ETB:
+        bonus = round(base * DEPOSIT_BONUS_RATE, 2)
+    else:
+        bonus = 0.0
+    return bonus, round(base + bonus, 2)
+
+
+def build_full_text_deposit_guide(bank: str, amount: float) -> str:
+    """የቴሌብር ወይም የንግድ ባንክ (CBE) ሙሉ SMS ከሊንኩ ጋር ኮፒ አድርጎ እንዲልክ መመሪያ ይሰጣል።"""
+    acct = (PAYMENT_ACCOUNTS or {}).get(bank) or {}
+    acct_no = acct.get("account_number") or ""
+    acct_name = acct.get("account_name") or "እንያቸው አመርጋ (Enyachew Amerga)"
+    src_label = "CBE" if (bank or "").upper() == "CBE" else "Telebirr"
+    bonus_line = (
+        f"🎁 200 ብር እና ከዚያ በላይ ስለሚያስገቡ +10% ({round(amount * 0.10, 2):g} ብር) ቦነስ ይጨመርልዎታል!"
+        if amount >= DEPOSIT_BONUS_MIN_ETB
+        else "💡 ማሳሰቢያ፡ 200 ብር እና ከዚያ በላይ ዲፖዚት ሲያደርጉ 10% ቦነስ ያገኛሉ (ለምሳሌ 200 ብር = +20 ብር፣ 500 ብር = +50 ብር)!"
+    )
+    return (
+        f"✅ {amount:g} ብር — {src_label}\n"
+        f"👤 ተቀባይ፡ {acct_name}\n"
+        f"🔢 አካውንት፡ {acct_no}\n"
+        f"{bonus_line}\n\n"
+        f"መመሪያ፡\n"
+        f"1. ብሩን ከላኩ በኋላ የክፍያ መረጃ የያዘውን ሙሉ የSMS ጽሁፍ ከ {src_label} ይቀበላሉ።\n"
+        f"2. የደረሰዎትን የSMS ጽሁፍ ሙሉውን (ከሊንኩ https://... ጋር) ኮፒ (copy) በማድረግ እዚህ ፔስት (paste) አድርገው ይላኩ (Full SMS Text ብቻ)።"
+    )
+
+
 class DepositController:
     def __init__(self, credit_callback: Optional[Callable[..., Any]] = None, **kwargs):
         self.credit_callback = credit_callback
@@ -1023,11 +1123,16 @@ class DepositController:
     ) -> Tuple[bool, str, bool]:
         if amount <= 0 and "expected_amount" in kwargs:
             amount = float(kwargs["expected_amount"])
-        if image_bytes is None and "img_bytes" in kwargs:
-            image_bytes = kwargs["img_bytes"]
         if not text:
             text = str(kwargs.get("receipt_text") or kwargs.get("caption") or "")
         cb = credit_callback or kwargs.get("commit_fn") or kwargs.get("on_verified") or self.credit_callback
+
+        if image_bytes or kwargs.get("img_bytes") or kwargs.get("raw_img_bytes") or kwargs.get("tg_photo_fid") or kwargs.get("screenshot_name"):
+            return (
+                False,
+                "ፉል SMS ቴክስት ብቻ ነው የሚቀበለው! እባክዎ ሙሉውን የቴሌብር ወይም የንግድ ባንክ SMS ጽሁፍ ከሊንኩ (https://...) ጋር ብቻ ኮፒ አድርገው ይላኩ።",
+                True,
+            )
 
         try:
             expected_amount = float(amount)
@@ -1037,11 +1142,15 @@ class DepositController:
         if expected_amount <= 0:
             return False, "የክፍያ መጠን ከዜሮ መብለጥ አለበት።", True
 
-        img_hash = hashlib.sha256(image_bytes).hexdigest() if image_bytes else ""
+        if not is_valid_full_receipt_text(text):
+            return (
+                False,
+                "እባክዎ ሙሉውን የቴሌብር ወይም የንግድ ባንክ SMS ጽሁፍ ከሊንኩ (https://...) ጋር ብቻ ኮፒ አድርገው ይላኩ (Full SMS Text ብቻ)።",
+                True,
+            )
 
-        qr_text = decode_qr_from_image_bytes(image_bytes) if image_bytes else ""
-        ocr_text = extract_ocr_text_from_image_bytes(image_bytes) if image_bytes else ""
-        combined_text = "\n".join(part for part in (text, qr_text, ocr_text) if part).strip()
+        img_hash = ""
+        combined_text = text.strip()
 
         raw_urls = re.findall(r"https?://[^\s<>\"']+", combined_text, flags=re.IGNORECASE)
         receipt_url = extract_receipt_url(combined_text)
@@ -1073,7 +1182,7 @@ class DepositController:
         if not tx_id and not receipt_url:
             return (
                 False,
-                "ትክክለኛ የደረሰኝ ሊንክ፣ QR ወይም Transaction ID አልተገኘም። እባክዎ ግልጽ ስክሪንሾት ወይም ሙሉ SMS ይላኩ።",
+                "ትክክለኛ የደረሰኝ ሊንክ ወይም Transaction ID አልተገኘም። እባክዎ ሙሉውን የSMS ጽሁፍ ከሊንኩ (https://...) ጋር ብቻ ይላኩ።",
                 True,
             )
 
@@ -1106,7 +1215,7 @@ class DepositController:
                 )
                 return (
                     False,
-                    f"ይህ ደረሰኝ (ወይም ስክሪንሾት) ከዚህ በፊት ጥቅም ላይ ውሏል! ተደጋጋሚ ሙከራ አካውንትዎን ያሳግዳል። @{ADMIN_USERNAME}",
+                    f"ይህ የSMS ደረሰኝ ከዚህ በፊት ጥቅም ላይ ውሏል! ተደጋጋሚ ሙከራ አካውንትዎን ያሳግዳል። @{ADMIN_USERNAME}",
                     True,
                 )
 
@@ -1158,8 +1267,22 @@ class DepositController:
                 if not committed:
                     return False, "ይህ ደረሰኝ አስቀድሞ ጥቅም ላይ ውሏል።", True
 
-            self._invoke_credit(cb, user_id, expected_amount, tx_id or proof_key, bank)
-            return True, f"{expected_amount:g} ብር ክፍያዎ በተሳካ ሁኔታ ተረጋግጦ ገቢ ሆኗል!", False
+            if not _recipient_matches_allowed(combined_text):
+                return (
+                    False,
+                    "ይህ ትራንዛክሽን ወደ እንያቸው አመርጋ (Enyachew Amerga) የተላከ አይደለም።",
+                    True,
+                )
+            net_credited = _extract_net_amount_from_text(combined_text, expected_amount)
+            bonus_etb, total_credited = calculate_deposit_bonus(net_credited)
+            self._invoke_credit(cb, user_id, total_credited, tx_id or proof_key, bank)
+            if bonus_etb > 0:
+                return (
+                    True,
+                    f"{net_credited:g} ብር ክፍያዎ ተረጋግጧል! +{bonus_etb:g} ብር (10% ቦነስ) ተጨምሮ በድምሩ {total_credited:g} ብር ወደ ባላንስዎ ገብቷል።",
+                    False,
+                )
+            return True, f"{total_credited:g} ብር ክፍያዎ በተሳካ ሁኔታ ተረጋግጦ ገቢ ሆኗል!", False
 
         finally:
             with DEPOSIT_LOCK:
