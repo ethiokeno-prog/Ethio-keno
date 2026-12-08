@@ -71,7 +71,7 @@ TTS_CACHE: Dict[str, bytes] = {}
 PROCESSED_UPDATE_IDS: set = set()
 LAST_ANNOUNCE_ROUND = {"last_ts": 0.0}
 AUTO_NUDGE_INTERVAL_SEC = 180
-KEEP_ALIVE_INTERVAL_SEC = 180
+KEEP_ALIVE_INTERVAL_SEC = 180  # Every 3 minutes to keep free hosting awake
 
 
 def _is_admin_user(tg_uid: str = "", username: str = "") -> bool:
@@ -104,6 +104,7 @@ ALLOWED_RECIPIENT_NAMES = [
 
 
 def _is_valid_full_receipt_text(raw_text: str) -> bool:
+    """ሙሉ የቴሌብር ወይም የንግድ ባንክ (CBE) SMS ከሊንኩ (https://...) ጋር መያዙን ያረጋግጣል።"""
     if not raw_text or not isinstance(raw_text, str):
         return False
     txt = raw_text.strip()
@@ -116,6 +117,55 @@ def _is_valid_full_receipt_text(raw_text: str) -> bool:
         )
     )
     return has_url and has_kw and len(txt) >= 35
+
+
+def _extract_net_amount_and_charge(text_blob: str, fallback_amount: float):
+    """ጠቅላላ የተከፈለ ብር እና ሰርቪስ ቻርጅን ለይቶ የተጣራ (net) ባላንስ ይመልሳል።"""
+    def _num(pat):
+        m = re.search(pat, text_blob or "", re.IGNORECASE)
+        if not m:
+            return None
+        try:
+            return float(m.group(1).replace(",", "").strip())
+        except Exception:
+            return None
+
+    total_paid = _num(
+        r"(?:total\s*(?:paid|amount)|settled\s*amount|total\s*debited|ጠቅላላ\s*(?:የተከፈለ|መጠን))\s*[:\-]?\s*([0-9]+(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)"
+    )
+    service_charge = _num(
+        r"(?:service\s*(?:fee|charge)|transaction\s*fee|vat|ሰርቪስ\s*ቻርጅ|ቻርጅ)\s*[:\-]?\s*([0-9]+(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)"
+    )
+    net_amount = _num(
+        r"(?:transaction\s*amount|credited\s*amount|transferred\s*amount|amount|የተላከ\s*መጠን|መጠን)\s*[:\-]?\s*([0-9]+(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)"
+    )
+
+    if total_paid is not None and service_charge is not None and net_amount is None:
+        net_amount = round(total_paid - service_charge, 2)
+    elif net_amount is not None and service_charge is not None and total_paid is None:
+        total_paid = round(net_amount + service_charge, 2)
+    elif total_paid is not None and net_amount is not None and service_charge is None:
+        service_charge = round(max(0.0, total_paid - net_amount), 2)
+    elif service_charge is None and total_paid is not None:
+        service_charge = 0.0
+        net_amount = total_paid
+    elif service_charge is None and net_amount is not None:
+        service_charge = 0.0
+        total_paid = net_amount
+
+    if net_amount is None or net_amount <= 0:
+        net_amount = float(fallback_amount)
+    if service_charge is None:
+        service_charge = 0.0
+    if total_paid is None:
+        total_paid = round(net_amount + service_charge, 2)
+    return round(net_amount, 2), round(service_charge, 2), round(total_paid, 2)
+
+
+def _recipient_matches_enyachew_amerga(text_blob: str) -> bool:
+    """ተቀባዩ እንያቸው አሜርጋ / Enyachew Amerga መሆኑን ያረጋግጣል።"""
+    low_blob = (text_blob or "").lower()
+    return any(name.lower() in low_blob for name in ALLOWED_RECIPIENT_NAMES)
 
 
 def _notify_admin_fraud_attempt(
@@ -905,7 +955,8 @@ def tg_api_call(method: str, payload: dict, timeout_sec: float = 3.5):
             req = urllib.request.Request(url, data=body_bytes, headers=headers, method="POST")
             with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
                 raw = resp.read().decode("utf-8", errors="replace")
-                return json.loads(raw)
+                parsed = json.loads(raw)
+                return parsed
         except Exception as exc:
             if attempt == 1:
                 return {"ok": False, "error": str(exc)}
@@ -1696,12 +1747,18 @@ def handle_telegram_update(update: dict):
         amt = float(flow["data"].get("amount") or MIN_DEPOSIT_ETB)
         photos = msg.get("photo") or []
         doc = msg.get("document") or {}
+        screenshot_name = ""
         tg_photo_fid = ""
         if photos:
             best_photo = photos[-1]
             tg_photo_fid = str(best_photo.get("file_id") or "")
+            uid_part = str(best_photo.get("file_unique_id") or tg_photo_fid)
+            screenshot_name = f"photo_{uid_part}.jpg"
         elif doc:
+            fname = str(doc.get("file_name") or "receipt.jpg")
             tg_photo_fid = str(doc.get("file_id") or "")
+            uid_part = str(doc.get("file_unique_id") or tg_photo_fid or fname)
+            screenshot_name = f"doc_{uid_part}_{fname}"
 
         receipt_text = (text or msg.get("caption") or "").strip()
         dep_num = next_deposit_number()
@@ -1710,8 +1767,9 @@ def handle_telegram_update(update: dict):
         flow["data"] = {}
         save_flow_db(tg_uid, flow)
 
+        raw_img_bytes = b""
         if tg_photo_fid:
-            _download_telegram_file_bytes(tg_photo_fid, timeout_sec=5.0)
+            raw_img_bytes = _download_telegram_file_bytes(tg_photo_fid, timeout_sec=5.0)
 
         credited_total = 0.0
         credited_tx_id = extract_transaction_id(receipt_text, bank) or f"DEP{dep_num}"
@@ -1807,9 +1865,9 @@ def handle_telegram_update(update: dict):
                 banned=bool(is_banned_now),
             )
             if is_banned_now:
-                strike_notice = "\n🚫 4ኛ ጊዜ የማጭበርበር/የተሳሳተ ደረሰኝ ሙከራ ስላደረጉ በቦቱ ታግደዋል (BANNED)!"
+                strike_notice = f"\n📌 የስህተት/የማጭበርበር ሪከርድ ({cur_cnt}/4): ሪከርድ ተይዞብዎታል፤ አካውንትዎ ታግዷል።"
             else:
-                strike_notice = f"\n⚠️ ማስጠንቀቂያ ({cur_cnt}/3): በ4ኛው ሙከራ በራስ-ሰር ከቦቱ ይታገዳሉ!"
+                strike_notice = f"\n📌 የስህተት/የማጭበርበር ሪከርድ ({cur_cnt}/4): በሲስተሙ ሪከርድ ተይዞብዎታል።"
 
         tg_api_call(
             "sendMessage",
@@ -2080,6 +2138,7 @@ def api_set_language():
     return jsonify({"ok": True, "lang": CURRENT_LANG["code"]})
 
 
+# የመደቦች መምረጫ ሰከንድ (በ app.py ውስጥ በቀጥታ የሚሰራ)
 APP_STAKE_DURATIONS = {
     10.0: 45,
     20.0: 45,
@@ -2098,6 +2157,7 @@ def get_stake_select_seconds(bet_amount) -> int:
 
 
 def _enforce_instant_auto_bingo_in_app(room: dict):
+    """Instantly detects any BINGO winner on the current called ball, stops drawing, credits prize, and triggers BINGO! spotlight."""
     if not room or room.get("phase") != "drawing":
         return
     called = room.get("called_numbers") or []
