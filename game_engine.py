@@ -181,7 +181,7 @@ def make_bingo_room(bet_amount: float, round_index: int = 0) -> dict:
     return {
         "bet_amount": bet_amount,
         "round_index": round_index,
-        "mode": "manual",
+        "mode": "auto",
         "phase": "selecting",
         "taken_cartelas": {},
         "called_numbers": [],
@@ -278,15 +278,21 @@ def _finalize_winners(room: dict, winning_entries: List[dict], now_ts: Optional[
             )
         room["winners"] = winning_entries
         room["winners_paid"] = True
-    elif not winning_entries and not room.get("winners_paid") and room.get("taken_cartelas"):
+        room["phase"] = "bingo_celebration"
+        room["finished_at"] = now
+        room["phase_started_at"] = now
+        room["remaining_pool"] = []
+        return
+
+    if not winning_entries and not room.get("winners_paid") and room.get("taken_cartelas"):
         for cid, holder in room["taken_cartelas"].items():
             paid_bet = float(holder.get("paid_bet", room["bet_amount"]))
             adjust_wallet_safe(holder["user_id"], paid_bet, f"Refund (#{cid})", "No winner in 75 balls")
         room["winners_paid"] = True
-    room["phase"] = "finished"
-    room["finished_at"] = now
-    room["phase_started_at"] = now
-    room["remaining_pool"] = []
+
+    next_idx = int(room.get("round_index", 0)) + 1
+    reset_room_for_round(room, next_idx)
+    room["seconds_left"] = int(get_select_duration_for_stake(room["bet_amount"]))
 
 
 def evaluate_auto_bingo(room: dict, now_ts: Optional[float] = None):
@@ -335,7 +341,6 @@ def sync_all_rooms_to_clock() -> int:
 
             elif phase == "drawing":
                 room["seconds_left"] = 0
-                # Check if already won on current called numbers
                 existing_wins = _find_winning_entries(room, room.get("called_numbers") or [])
                 if existing_wins:
                     _finalize_winners(room, existing_wins, now_ts=now)
@@ -356,7 +361,6 @@ def sync_all_rooms_to_clock() -> int:
                             _finalize_winners(room, wins_first, now_ts=now)
 
                     next_at = float(room.get("next_draw_at") or (now + DRAW_STEP_SEC))
-                    # Draw at most 1 ball per tick when due so speed stays steady and never rushes
                     if room.get("phase") == "drawing" and now >= next_at and len(called) < 75:
                         next_num = pool[len(called)]
                         called.append(next_num)
