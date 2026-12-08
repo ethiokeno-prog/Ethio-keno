@@ -4,10 +4,10 @@ from typing import Dict
 # ==============================================================================
 # GLOBAL CONFIGURATION & SECURITY CONSTANTS
 # ==============================================================================
-SELECT_DURATION_SEC = 60
+SELECT_DURATION_SEC = 45
 DRAW_INTERVAL_SEC = 2.0
-FINISHED_HOLD_SEC = 7.0
-WINNER_DISPLAY_SEC = 7.0
+FINISHED_HOLD_SEC = 5.5
+WINNER_DISPLAY_SEC = 5.5
 MAX_CARTELAS = 200
 BINGO_STAKES = [10.0, 20.0, 30.0, 50.0, 100.0]
 COMMISSION_RATE = 0.20
@@ -34,7 +34,7 @@ WEBAPP_URL = (
 DB_PATH = os.environ.get("SECURITY_DB_PATH", "ethio_bingo_security.db")
 TRANSACTIONS_DB_PATH = os.environ.get("TRANSACTIONS_DB_PATH", "transactions.db")
 
-MAX_FRAUD_STRIKES = 3
+MAX_FRAUD_STRIKES = 4
 DEPOSIT_RATE_LIMIT_COUNT = 5
 DEPOSIT_RATE_LIMIT_WINDOW_SEC = 300
 API_RATE_LIMIT_COUNT = 120
@@ -49,14 +49,14 @@ PAYMENT_ACCOUNTS: Dict[str, dict] = {
     "Telebirr": {
         "bank": "Telebirr",
         "account_number": "0944123180",
-        "account_name": "Enyachew",
+        "account_name": "Enyachew Amerga",
     },
 }
 
 STAKE_SELECT_DURATIONS: Dict[float, int] = {
-    10.0: 60,
-    20.0: 60,
-    30.0: 60,
-    50.0: 60,
-    100.0: 60,
+    10.0: 45,
+    20.0: 45,
+    30.0: 45,
+    50.0: 45,
+    100.0: 45,
 }
