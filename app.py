@@ -71,7 +71,7 @@ TTS_CACHE: Dict[str, bytes] = {}
 PROCESSED_UPDATE_IDS: set = set()
 LAST_ANNOUNCE_ROUND = {"last_ts": 0.0}
 AUTO_NUDGE_INTERVAL_SEC = 180
-KEEP_ALIVE_INTERVAL_SEC = 180  # Every 3 minutes to keep free hosting awake
+KEEP_ALIVE_INTERVAL_SEC = 180
 
 
 def _is_admin_user(tg_uid: str = "", username: str = "") -> bool:
@@ -104,7 +104,6 @@ ALLOWED_RECIPIENT_NAMES = [
 
 
 def _is_valid_full_receipt_text(raw_text: str) -> bool:
-    """ሙሉ የቴሌብር ወይም የንግድ ባንክ (CBE) SMS ከሊንኩ (https://...) ጋር መያዙን ያረጋግጣል።"""
     if not raw_text or not isinstance(raw_text, str):
         return False
     txt = raw_text.strip()
@@ -117,55 +116,6 @@ def _is_valid_full_receipt_text(raw_text: str) -> bool:
         )
     )
     return has_url and has_kw and len(txt) >= 35
-
-
-def _extract_net_amount_and_charge(text_blob: str, fallback_amount: float):
-    """ጠቅላላ የተከፈለ ብር እና ሰርቪስ ቻርጅን ለይቶ የተጣራ (net) ባላንስ ይመልሳል።"""
-    def _num(pat):
-        m = re.search(pat, text_blob or "", re.IGNORECASE)
-        if not m:
-            return None
-        try:
-            return float(m.group(1).replace(",", "").strip())
-        except Exception:
-            return None
-
-    total_paid = _num(
-        r"(?:total\s*(?:paid|amount)|settled\s*amount|total\s*debited|ጠቅላላ\s*(?:የተከፈለ|መጠን))\s*[:\-]?\s*([0-9]+(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)"
-    )
-    service_charge = _num(
-        r"(?:service\s*(?:fee|charge)|transaction\s*fee|vat|ሰርቪስ\s*ቻርጅ|ቻርጅ)\s*[:\-]?\s*([0-9]+(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)"
-    )
-    net_amount = _num(
-        r"(?:transaction\s*amount|credited\s*amount|transferred\s*amount|amount|የተላከ\s*መጠን|መጠን)\s*[:\-]?\s*([0-9]+(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)"
-    )
-
-    if total_paid is not None and service_charge is not None and net_amount is None:
-        net_amount = round(total_paid - service_charge, 2)
-    elif net_amount is not None and service_charge is not None and total_paid is None:
-        total_paid = round(net_amount + service_charge, 2)
-    elif total_paid is not None and net_amount is not None and service_charge is None:
-        service_charge = round(max(0.0, total_paid - net_amount), 2)
-    elif service_charge is None and total_paid is not None:
-        service_charge = 0.0
-        net_amount = total_paid
-    elif service_charge is None and net_amount is not None:
-        service_charge = 0.0
-        total_paid = net_amount
-
-    if net_amount is None or net_amount <= 0:
-        net_amount = float(fallback_amount)
-    if service_charge is None:
-        service_charge = 0.0
-    if total_paid is None:
-        total_paid = round(net_amount + service_charge, 2)
-    return round(net_amount, 2), round(service_charge, 2), round(total_paid, 2)
-
-
-def _recipient_matches_enyachew_amerga(text_blob: str) -> bool:
-    """ተቀባዩ እንያቸው አሜርጋ / Enyachew Amerga መሆኑን ያረጋግጣል።"""
-    low_blob = (text_blob or "").lower()
-    return any(name.lower() in low_blob for name in ALLOWED_RECIPIENT_NAMES)
 
 
 def _notify_admin_fraud_attempt(
@@ -309,11 +259,11 @@ body { margin: 0; background: var(--bg); color: var(--ink); min-height: 100vh; }
 50% { transform: scale(1.13); box-shadow: 0 0 20px rgba(255, 0, 43, 1), 0 0 32px rgba(147, 51, 234, 1); }
 }
 .b-cell.win-line { background: linear-gradient(135deg, #ff002b, #9333ea) !important; border: 2px solid #450a0a !important; color: #ffffff !important; font-weight: 900 !important; opacity: 1 !important; animation: bingoPulseVivid 0.9s infinite; z-index: 2; }
-.winner-item-box .b-cell { border-radius: 50%; border: 1.5px solid #cbd5e1; background: #f8fafc; color: #94a3b8; opacity: 0.28; }
-.winner-item-box .b-cell.marked { background: #bbf7d0; border-color: #86efac; color: #166534; opacity: 0.34; font-weight: 700; }
-.winner-item-box { background: #fdf2f8; border: 3px solid #16a34a; border-radius: 12px; padding: 7px; text-align: center; box-shadow: 0 0 18px rgba(22, 163, 74, 0.35); }
-.winner-item-box .b-cell.win-line { background: linear-gradient(135deg, #22c55e, #15803d) !important; border: 2px solid #052e16 !important; color: #ffffff !important; font-weight: 900 !important; opacity: 1 !important; animation: bingoPulseVivid 0.9s infinite; box-shadow: 0 0 14px rgba(22, 163, 74, 0.95) !important; }
-.winner-item-box .b-cell.free { background: linear-gradient(135deg, #fde047, #f59e0b) !important; border: 2px solid #b45309 !important; color: #451a03 !important; font-weight: 900 !important; opacity: 1 !important; box-shadow: 0 0 14px rgba(245, 158, 11, 0.95) !important; }
+.winner-item-box .b-cell { border-radius: 50%; border: 1px solid #e2e8f0; background: #f8fafc; color: #cbd5e1; opacity: 0.22; }
+.winner-item-box .b-cell.marked { background: linear-gradient(135deg, #22c55e, #16a34a) !important; border: 2px solid #14532d !important; color: #ffffff !important; opacity: 1 !important; font-weight: 900 !important; box-shadow: 0 0 10px rgba(22, 163, 74, 0.85) !important; }
+.winner-item-box { background: #f0fdf4; border: 3px solid #16a34a; border-radius: 12px; padding: 7px; text-align: center; box-shadow: 0 0 20px rgba(22, 163, 74, 0.45); }
+.winner-item-box .b-cell.win-line { background: linear-gradient(135deg, #16a34a, #052e16) !important; border: 2px solid #facc15 !important; color: #ffffff !important; font-weight: 900 !important; opacity: 1 !important; animation: bingoPulseVivid 0.9s infinite; box-shadow: 0 0 16px rgba(22, 163, 74, 1) !important; }
+.winner-item-box .b-cell.free { background: linear-gradient(135deg, #22c55e, #15803d) !important; border: 2px solid #facc15 !important; color: #ffffff !important; font-weight: 900 !important; opacity: 1 !important; box-shadow: 0 0 14px rgba(22, 163, 74, 0.95) !important; }
 .winner-cartela-foot { margin-top: 6px; font-size: 12px; font-weight: 900; color: #ffffff; background: linear-gradient(135deg, #ff002b, #9333ea); padding: 4px 10px; border-radius: 999px; display: inline-block; box-shadow: 0 0 12px rgba(255, 0, 43, 0.7); }
 .call-banner { display: flex; align-items: center; justify-content: space-between; background: var(--white); border: 1px solid var(--border); border-radius: 9px; padding: 7px 10px; margin-bottom: 8px; }
 .current-call { font-size: 20px; font-weight: 900; color: var(--blue); }
@@ -363,7 +313,7 @@ body { margin: 0; background: var(--bg); color: var(--ink); min-height: 100vh; }
 <option value="10">10 ETB</option><option value="20">20 ETB</option><option value="30">30 ETB</option><option value="50">50 ETB</option><option value="100">100 ETB</option>
 </select>
 </div>
-<div class="stat-card"><div class="stat-lbl" id="lblTimer">Timer</div><div class="stat-val" id="timerVal">60s</div></div>
+<div class="stat-card"><div class="stat-lbl" id="lblTimer">Timer</div><div class="stat-val" id="timerVal">45s</div></div>
 </div>
 <div id="selectPanel" class="card-box" style="margin-top:12px;">
 <div class="card-hdr">
@@ -695,7 +645,7 @@ const actP = document.getElementById("activeBoardPanel");
 if (selP) selP.classList.remove("hidden");
 if (actP) actP.classList.add("hidden");
 pollState();
-}, 6500);
+}, 5500);
 }
 
 function render(state) {
@@ -768,40 +718,11 @@ const boardData = (b.cartela_boards || {})[String(cid)];
 if (holder && holder.user_id === currentUserId && boardData) {
 hasMyCartelaInRound = true;
 const card = document.createElement("div"); card.className = "board-card"; card.style.marginBottom = "8px";
-card.innerHTML = `<div class="board-label"><span>Cartela #${cid}</span><span style="font-size:10px;color:#0f766e;">Auto + Manual</span></div>`;
+card.innerHTML = `<div class="board-label"><span>Cartela #${cid}</span><span style="font-size:10px;color:#0f766e;">🤖 Auto-Bingo</span></div>`;
 const boardEl = build5x5BoardElement(boardData, calledSet, null);
-boardEl.querySelectorAll(".b-cell").forEach(cell => {
-  if (!cell.classList.contains("free")) {
-    cell.style.cursor = "pointer";
-    cell.onclick = () => {
-      const n = parseInt(cell.textContent, 10);
-      if (!isNaN(n) && calledSet.has(n)) {
-        cell.classList.toggle("bingo-hot");
-      }
-    };
-  }
-});
 card.appendChild(boardEl);
 boardsList.appendChild(card);
 }
-}
-if (hasMyCartelaInRound && b.phase === "drawing") {
-const claimBtn = document.createElement("button");
-claimBtn.type = "button";
-claimBtn.className = "b-btn primary";
-claimBtn.style.cssText = "width:100%;padding:9px;font-size:13px;background:linear-gradient(135deg,#ff002b,#9333ea);margin-top:4px;";
-claimBtn.textContent = "🔔 BINGO!";
-claimBtn.onclick = () => {
-  fetch("/api/bingo/claim_bingo", {
-    method: "POST",
-    headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({ user_id: currentUserId })
-  }).then(r => r.json()).then(res => {
-    if (!res.ok) showAlert(res.message);
-    pollState();
-  });
-};
-boardsList.appendChild(claimBtn);
 }
 }
 
@@ -984,8 +905,7 @@ def tg_api_call(method: str, payload: dict, timeout_sec: float = 3.5):
             req = urllib.request.Request(url, data=body_bytes, headers=headers, method="POST")
             with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
                 raw = resp.read().decode("utf-8", errors="replace")
-                parsed = json.loads(raw)
-                return parsed
+                return json.loads(raw)
         except Exception as exc:
             if attempt == 1:
                 return {"ok": False, "error": str(exc)}
@@ -1037,17 +957,20 @@ def _send_deposit_bank_details(chat_id, flow: dict, bank: str):
     flow["data"] = {"bank": bank}
     flow["step"] = "deposit_enter_amount"
     save_flow_db(str(chat_id), flow)
-    icon = "🏦" if bank == "CBE" else "📱"
+    src_name = "CBE" if bank == "CBE" else "Telebirr"
     tg_api_call(
         "sendMessage",
         {
             "chat_id": chat_id,
             "text": (
-                f"{icon} {acct['bank']}\n"
-                f"Transfer to:\n"
-                f"👆 {acct['account_number']} (tap to copy)\n"
-                f"👤 Account Name: {acct['account_name']}\n\n"
-                f"After sending, select or enter the exact amount you transferred (min {int(MIN_DEPOSIT_ETB)} ETB):"
+                f"🟢 200 ብር ወይም ከዚያ በላይ Deposit ያድርጉ እና 10% ቦነስ (ጉርሻ) ያግኙ! 🟢\n\n"
+                f"👤 ስም:\n{acct['account_name']}\n"
+                f"🔢 አካውንት ({src_name}):\n{acct['account_number']}\n\n"
+                f"መመሪያ\n"
+                f"1. ከላይ ባለው የ {src_name} አካውንት ገንዘቡን ያስገቡ\n"
+                f"2. ብሩን ስትልኩ የክፍያ መረጃ የያዘ አጭር የጽሁፍ መልዕክት (SMS) ከ {src_name} ይደርሳችኋል\n"
+                f"3. የደረሳችሁን አጭር የጽሁፍ መልዕክት (SMS) ሙሉውን ከሊንኩ (https://...) ጋር ኮፒ (copy) በማድረግ ከታች ባለው የቴሌግራም መልዕክት ማስገቢያ ላይ ፔስት (paste) በማድረግ ይላኩት\n\n"
+                f"መጀመሪያ ያስገቡትን ትክክለኛ የብር መጠን ይምረጡ ወይም ይጻፉ (ዝቅተኛ {int(MIN_DEPOSIT_ETB)} ብር):"
             ),
             "reply_markup": build_amount_presets_inline("dep_amt"),
         },
@@ -1056,6 +979,13 @@ def _send_deposit_bank_details(chat_id, flow: dict, bank: str):
 
 def send_deposit_amount_confirmed(chat_id, flow: dict, amt: float):
     bank = flow["data"].get("bank", "Telebirr")
+    acct = PAYMENT_ACCOUNTS.get(bank) or {}
+    src_name = "CBE" if bank == "CBE" else "Telebirr"
+    bonus_note = (
+        f"🎁 200 ብር እና ከዚያ በላይ ስለመረጡ +10% ({round(amt * 0.10, 2):.2f} ETB) ቦነስ ያገኛሉ!"
+        if amt >= 200.0
+        else "💡 200 ብር እና ከዚያ በላይ ሲያስገቡ 10% ቦነስ ያገኛሉ!"
+    )
     flow["data"]["amount"] = amt
     flow["step"] = "deposit_await_proof"
     save_flow_db(str(chat_id), flow)
@@ -1064,9 +994,12 @@ def send_deposit_amount_confirmed(chat_id, flow: dict, amt: float):
         {
             "chat_id": chat_id,
             "text": (
-                f"✅ {amt:.2f} ETB — {bank}\n"
-                f"👉 Send the official receipt link (full SMS) or a clear Receipt Screenshot / QR Code below:\n"
-                f"(Note: Plain text without a receipt link or screenshot is not accepted.)"
+                f"✅ {amt:.2f} ETB — {src_name}\n"
+                f"👤 ስም: {acct.get('account_name', 'Enyachew Amerga')}\n"
+                f"🔢 አካውንት: {acct.get('account_number', '')}\n"
+                f"{bonus_note}\n\n"
+                f"👉 ከ {src_name} የደረሰዎትን አጭር የጽሁፍ መልዕክት (Full SMS) ሙሉውን ከሊንኩ (https://...) ጋር ኮፒ (copy) አድርገው እዚህ ፔስት (paste) በማድረግ ይላኩት፦\n"
+                f"(ማሳሰቢያ: ያለ ኦፊሴላዊ የደረሰኝ ሊንክ የሚላክ ተራ ጽሁፍ አይቀበልም፤ ተደጋጋሚ የማጭበርበር ሙከራ በ4ኛው ጊዜ ከቦቱ ያሳግዳል።)"
             ),
             "reply_markup": build_cancel_inline(),
         },
@@ -1225,8 +1158,8 @@ def _send_supporter_team_and_rule(chat_id):
         f"📩 የድጋፍ ቡድን (Supporter Team) ለማነጋገር {supporter_handle} ይጠቀሙ።\n\n"
         f"📜 የጨዋታ ህጎች (Rules):\n"
         f"1️⃣ መመዝገብ: በ /start ገብተው ስልክ ቁጥር ያረጋግጡ (አንድ ጊዜ +{int(WELCOME_BONUS_ETB)} ETB ቦነስ)።\n"
-        f"2️⃣ ዲፖዚት: ዝቅተኛ {int(MIN_DEPOSIT_ETB)} ETB በቴሌብር ወይም በንግድ ባንክ (CBE) ያስገቡ (አንድ ደረሰኝ/ስክሪንሾት አንድ ጊዜ ብቻ ይሰራል)።\n"
-        f"3️⃣ ካርቴላ: በመረጡት መደብ (10, 20, 30, 50, ወይም 100 ETB) ከ1–200 እስከ 2 ካርቴላ መምረጥ ይችላሉ።\n"
+        f"2️⃣ ዲፖዚት: ዝቅተኛ {int(MIN_DEPOSIT_ETB)} ETB በቴሌብር ወይም በንግድ ባንክ (CBE) ሙሉ SMS ከሊንኩ ጋር ይላኩ። ከ200 ETB በላይ ሲያስገቡ +10% ቦነስ ያገኛሉ! (የማጭበርበር ሙከራ እስከ 3 ጊዜ ተመዝግቦ በ4ኛው ጊዜ በራስ-ሰር ከቦቱ ያሳግዳል)።\n"
+        f"3️⃣ ካርቴላ እና አውቶ-ቢንጎ: በየ 45 ሰከንዱ አዲስ ዙር ይጀምራል። ቢንጎ ሙሉ በሙሉ አውቶማቲክ ነው—አሸናፊ ሲገኝ ወዲያውኑ ቆሞ አሸናፊውን እና ሽልማቱን ያሳያል።\n"
         f"4️⃣ ማሸነፊያ ቅርጾች (6 አይነት): አግድም መስመር፣ ቋሚ መስመር፣ ሰያፍ (ሁለቱም)፣ አራቱ ማዕዘኖች፣ መሃል መስቀል (+)።\n"
         f"5️⃣ ሽልማት: ከ10 በላይ ካርቴላ 80% ለአሸናፊ / 20% አገልግሎት ክፍያ፤ ከ10 እና በታች ከሆነ አነስተኛ የካርቴላ ክፍያ ተቀንሶ ቀሪው ለአሸናፊ ይሰጣል።\n"
         f"6️⃣ ዊዝድሮ: ከ{int(MIN_WITHDRAW_ETB)} ETB ጀምሮ።"
@@ -1255,7 +1188,7 @@ def handle_telegram_update(update: dict):
         _actor_uid = str(((_m.get("from") or {}).get("id")) or "")
     if _actor_uid:
         _st_cnt, _is_ban = get_fraud_status_db(_actor_uid)
-        if _is_ban or _st_cnt >= 3:
+        if _is_ban or _st_cnt >= 4:
             return
 
     cb = update.get("callback_query")
@@ -1763,18 +1696,12 @@ def handle_telegram_update(update: dict):
         amt = float(flow["data"].get("amount") or MIN_DEPOSIT_ETB)
         photos = msg.get("photo") or []
         doc = msg.get("document") or {}
-        screenshot_name = ""
         tg_photo_fid = ""
         if photos:
             best_photo = photos[-1]
             tg_photo_fid = str(best_photo.get("file_id") or "")
-            uid_part = str(best_photo.get("file_unique_id") or tg_photo_fid)
-            screenshot_name = f"photo_{uid_part}.jpg"
         elif doc:
-            fname = str(doc.get("file_name") or "receipt.jpg")
             tg_photo_fid = str(doc.get("file_id") or "")
-            uid_part = str(doc.get("file_unique_id") or tg_photo_fid or fname)
-            screenshot_name = f"doc_{uid_part}_{fname}"
 
         receipt_text = (text or msg.get("caption") or "").strip()
         dep_num = next_deposit_number()
@@ -1783,101 +1710,52 @@ def handle_telegram_update(update: dict):
         flow["data"] = {}
         save_flow_db(tg_uid, flow)
 
-        raw_img_bytes = b""
         if tg_photo_fid:
-            raw_img_bytes = _download_telegram_file_bytes(tg_photo_fid, timeout_sec=5.0)
+            _download_telegram_file_bytes(tg_photo_fid, timeout_sec=5.0)
 
-        try:
-            if receipt_text and not _is_valid_full_receipt_text(receipt_text) and not raw_img_bytes:
-                status, info, meta = (
-                    "REJECTED",
-                    "እባክዎ ሙሉውን የቴሌብር ወይም የንግድ ባንክ SMS ከሊንኩ (https://...) ጋር ኮፒ አድርገው ይላኩ። የተቆራረጠ ጽሁፍ ወይም ሊንክ ብቻ አይቀበልም።",
-                    {},
-                )
-            else:
-                status, info, meta = DEPOSIT_CONTROLLER.verify_and_commit_deposit(
-                    user_id=tg_uid,
-                    bank=bank,
-                    receipt_text=receipt_text,
-                    raw_img_bytes=raw_img_bytes,
-                    screenshot_name=screenshot_name,
-                    amount=amt,
-                    tg_photo_fid=tg_photo_fid,
-                )
-                combined_check = " ".join([
-                    receipt_text or "",
-                    str((meta or {}).get("qr_data") or ""),
-                    str((meta or {}).get("raw_text") or ""),
-                    str((meta or {}).get("recipient_name") or ""),
-                ]).strip()
-                if status == "VERIFIED" and combined_check:
-                    if not _recipient_matches_enyachew_amerga(combined_check):
-                        status = "REJECTED"
-                        info = "ይህ ትራንዛክሽን ወደ እንያቸው አሜርጋ (Enyachew Amerga) የተላከ አይደለም።"
-                    else:
-                        net_amt, srv_chg, tot_paid = _extract_net_amount_and_charge(combined_check, amt)
-                        if net_amt > 0:
-                            amt = net_amt
-                        if isinstance(meta, dict):
-                            meta["service_charge"] = srv_chg
-                            meta["total_paid"] = tot_paid
-        except Exception as exc:
-            status = "REJECTED"
-            info = f"በማጣራት ሂደት ችግር አጋጥሟል ({exc})። እባክዎ ትክክለኛ ስክሪንሾት/QR፣ ሙሉ SMS ወይም FT / Transaction ID ያስገቡ።"
-            meta = {}
+        credited_total = 0.0
+        credited_tx_id = extract_transaction_id(receipt_text, bank) or f"DEP{dep_num}"
 
-        if status == "PENDING":
-            record_history(tg_uid, f"DEPOSIT #{dep_num} — {bank} (Pending)", 0.0, info)
-            tg_api_call(
-                "sendMessage",
-                {
-                    "chat_id": chat_id,
-                    "text": (
-                        f"⏳ Pending Verification\n"
-                        f"• ዘዴ: {bank}\n"
-                        f"• መጠን: {amt:.2f} ETB\n"
-                        f"• ሁኔታ: {info}\n"
-                        f"ባንክ ፖርታል ሲመልስ ወይም ሲረጋገጥ ወደ ባላንስህ ይገባል።"
-                    ),
-                    "reply_markup": build_tg_reply_keyboard(lang, user_app_url),
-                },
-            )
-            return
-
-        if status == "VERIFIED":
-            proof_key = info
-            meta = meta or {}
+        def _credit_on_verified(uid_arg, total_amt_arg, tx_arg="", bank_arg=""):
+            nonlocal credited_total, credited_tx_id
+            credited_total = round(float(total_amt_arg), 2)
+            if tx_arg:
+                credited_tx_id = str(tx_arg)
             with WALLET_LOCK:
-                user["wallet_balance"] = round(user["wallet_balance"] + amt, 2)
-                VERIFIED_RECEIPTS[proof_key] = {
-                    "user_id": tg_uid,
-                    "bank": bank,
-                    "amount": amt,
-                    "qr_data": meta.get("qr_data", ""),
-                    "date": time.strftime("%Y-%m-%d"),
-                    "verified_at": time.time(),
-                }
-                if meta.get("sha_hex"):
-                    USED_IMAGE_HASHES[meta["sha_hex"]] = {"proof_key": proof_key, "verified_at": time.time()}
+                user["wallet_balance"] = round(user["wallet_balance"] + credited_total, 2)
                 record_verified_deposit_db(
-                    proof_key=proof_key,
+                    proof_key=credited_tx_id,
                     user_id=tg_uid,
                     bank=bank,
-                    amount=amt,
+                    amount=credited_total,
                     receipt_date=time.strftime("%Y-%m-%d"),
                     raw_ref=receipt_text,
-                    sha_hex=meta.get("sha_hex", ""),
-                    phash_hex=meta.get("phash_hex", ""),
                 )
-                record_history(tg_uid, f"DEPOSIT #{dep_num} — {bank}", amt, proof_key)
+                record_history(tg_uid, f"DEPOSIT #{dep_num} — {bank}", credited_total, credited_tx_id)
+
+        try:
+            ok_dep, info_msg, should_warn = DEPOSIT_CONTROLLER.verify_and_commit_deposit(
+                user_id=tg_uid,
+                amount=amt,
+                bank=bank,
+                text=receipt_text,
+                username=tg_username,
+                credit_callback=_credit_on_verified,
+            )
+        except Exception as exc:
+            ok_dep = False
+            info_msg = f"በማጣራት ሂደት ችግር አጋጥሟል ({exc})። እባክዎ ሙሉውን የSMS ጽሁፍ ከሊንኩ (https://...) ጋር ያስገቡ።"
+            should_warn = False
+
+        if ok_dep:
             tg_api_call(
                 "sendMessage",
                 {
                     "chat_id": chat_id,
                     "text": (
-                        f"✅ ትክክል ነው! ይህንን (+{amt:.2f} ETB) ወደ ባላንስህ ገብቷል።\n"
+                        f"✅ {info_msg}\n"
                         f"🏦 ዘዴ: {bank}\n"
-                        f"🧾 Ref: {proof_key}\n"
+                        f"🧾 Ref: {credited_tx_id}\n"
                         f"💰 አዲስ ባላንስ: {user['wallet_balance']:.2f} ETB"
                     ),
                     "reply_markup": build_tg_reply_keyboard(lang, user_app_url),
@@ -1885,13 +1763,61 @@ def handle_telegram_update(update: dict):
             )
             return
 
+        strike_notice = ""
+        if should_warn:
+            prev_strikes, _ = get_fraud_status_db(tg_uid)
+            from security import DB_LOCK, get_db_connection
+            with DB_LOCK:
+                conn = get_db_connection()
+                try:
+                    row = conn.execute(
+                        "SELECT strike_count, banned FROM fraud_strikes WHERE user_id = ?",
+                        (str(tg_uid),),
+                    ).fetchone()
+                    cur_cnt = int(row[0] or 0) if row else 0
+                    if cur_cnt <= prev_strikes:
+                        cur_cnt = prev_strikes + 1
+                    is_banned_now = 1 if cur_cnt >= 4 else 0
+                    conn.execute(
+                        """
+                        INSERT INTO fraud_strikes (user_id, strike_count, banned, last_reason, updated_at)
+                        VALUES (?, ?, ?, ?, ?)
+                        ON CONFLICT(user_id) DO UPDATE SET
+                            strike_count = excluded.strike_count,
+                            banned = excluded.banned,
+                            last_reason = excluded.last_reason,
+                            updated_at = excluded.updated_at
+                        """,
+                        (str(tg_uid), cur_cnt, is_banned_now, info_msg[:300], time.time()),
+                    )
+                    conn.commit()
+                finally:
+                    conn.close()
+
+            _notify_admin_fraud_attempt(
+                user_id=tg_uid,
+                bank=bank,
+                amount=amt,
+                reason=info_msg,
+                raw_text=receipt_text,
+                tx_id=extract_transaction_id(receipt_text, bank),
+                receipt_url=extract_receipt_url(receipt_text),
+                tg_photo_fid=tg_photo_fid,
+                strike_count=cur_cnt,
+                banned=bool(is_banned_now),
+            )
+            if is_banned_now:
+                strike_notice = "\n🚫 4ኛ ጊዜ የማጭበርበር/የተሳሳተ ደረሰኝ ሙከራ ስላደረጉ በቦቱ ታግደዋል (BANNED)!"
+            else:
+                strike_notice = f"\n⚠️ ማስጠንቀቂያ ({cur_cnt}/3): በ4ኛው ሙከራ በራስ-ሰር ከቦቱ ይታገዳሉ!"
+
         tg_api_call(
             "sendMessage",
             {
                 "chat_id": chat_id,
                 "text": (
                     f"❌ ትክክል አይደለም! ይህ ክፍያ አልጸደቀም።\n"
-                    f"📌 ምክንያት: {info}"
+                    f"📌 ምክንያት: {info_msg}{strike_notice}"
                 ),
                 "reply_markup": build_tg_reply_keyboard(lang, user_app_url),
             },
@@ -2154,13 +2080,12 @@ def api_set_language():
     return jsonify({"ok": True, "lang": CURRENT_LANG["code"]})
 
 
-# የመደቦች መምረጫ ሰከንድ (በ app.py ውስጥ በቀጥታ የሚሰራ)
 APP_STAKE_DURATIONS = {
     10.0: 45,
-    20.0: 50,
-    30.0: 55,
-    50.0: 60,
-    100.0: 65,
+    20.0: 45,
+    30.0: 45,
+    50.0: 45,
+    100.0: 45,
 }
 
 
@@ -2173,7 +2098,6 @@ def get_stake_select_seconds(bet_amount) -> int:
 
 
 def _enforce_instant_auto_bingo_in_app(room: dict):
-    """Instantly detects any BINGO winner on the current called ball, stops drawing, credits prize, and triggers BINGO! spotlight."""
     if not room or room.get("phase") != "drawing":
         return
     called = room.get("called_numbers") or []
@@ -2217,7 +2141,7 @@ def _enforce_instant_auto_bingo_in_app(room: dict):
                 )
             room["winners"] = winning_entries
             room["winners_paid"] = True
-        room["phase"] = "finished"
+        room["phase"] = "bingo_celebration"
         room["finished_at"] = time.time()
         room["phase_started_at"] = time.time()
         room["remaining_pool"] = []
@@ -2416,7 +2340,7 @@ def api_bingo_claim_bingo():
                     )
                 room["winners"] = winning_entries
                 room["winners_paid"] = True
-            room["phase"] = "finished"
+            room["phase"] = "bingo_celebration"
             room["finished_at"] = time.time()
             room["phase_started_at"] = time.time()
             room["remaining_pool"] = []
@@ -2446,153 +2370,65 @@ def api_deposit():
             "message": "እባክዎ ሙሉውን የቴሌብር ወይም የንግድ ባንክ SMS ከሊንኩ (https://...) ጋር ያስገቡ።",
         }), 400
 
-    status, info, meta = DEPOSIT_CONTROLLER.verify_and_commit_deposit(
+    api_credited = 0.0
+    api_tx = extract_transaction_id(receipt_ref, bank) or f"API{int(time.time())}"
+
+    def _api_credit_cb(uid_arg, total_amt_arg, tx_arg="", bank_arg=""):
+        nonlocal api_credited, api_tx
+        api_credited = round(float(total_amt_arg), 2)
+        if tx_arg:
+            api_tx = str(tx_arg)
+        with WALLET_LOCK:
+            user["wallet_balance"] = round(user["wallet_balance"] + api_credited, 2)
+            record_verified_deposit_db(
+                proof_key=api_tx,
+                user_id=user_id,
+                bank=bank,
+                amount=api_credited,
+                receipt_date=time.strftime("%Y-%m-%d"),
+                raw_ref=receipt_ref,
+            )
+            record_history(user_id, f"+ {bank}", api_credited, api_tx)
+
+    ok_api, info_api, should_warn_api = DEPOSIT_CONTROLLER.verify_and_commit_deposit(
         user_id=user_id,
-        bank=bank,
-        receipt_text=receipt_ref,
-        raw_img_bytes=b"",
-        screenshot_name="",
         amount=amount,
+        bank=bank,
+        text=receipt_ref,
+        credit_callback=_api_credit_cb,
     )
-    if status != "VERIFIED":
-        return jsonify({"ok": False, "message": info})
+    if not ok_api:
+        if should_warn_api:
+            st_cnt, st_ban = get_fraud_status_db(user_id)
+            _notify_admin_fraud_attempt(
+                user_id=user_id,
+                bank=bank,
+                amount=amount,
+                reason=info_api,
+                raw_text=receipt_ref,
+                tx_id=extract_transaction_id(receipt_ref, bank),
+                receipt_url=extract_receipt_url(receipt_ref),
+                strike_count=st_cnt,
+                banned=st_ban,
+            )
+        return jsonify({"ok": False, "message": info_api})
 
-    meta = meta or {}
-    combined_api_check = " ".join([
-        receipt_ref or "",
-        str(meta.get("qr_data") or ""),
-        str(meta.get("raw_text") or ""),
-        str(meta.get("recipient_name") or ""),
-    ]).strip()
-    if combined_api_check and not _recipient_matches_enyachew_amerga(combined_api_check):
-        return jsonify({
-            "ok": False,
-            "message": "ይህ ትራንዛክሽን ወደ እንያቸው አሜርጋ (Enyachew Amerga) የተላከ አይደለም።",
-        }), 400
-    if combined_api_check:
-        net_amt, _, _ = _extract_net_amount_and_charge(combined_api_check, amount)
-        if net_amt > 0:
-            amount = net_amt
-
-    with WALLET_LOCK:
-        user["wallet_balance"] = round(user["wallet_balance"] + amount, 2)
-        VERIFIED_RECEIPTS[info] = {
-            "user_id": user_id,
-            "bank": bank,
-            "amount": amount,
-            "date": time.strftime("%Y-%m-%d"),
-            "verified_at": time.time(),
-        }
-        if meta.get("sha_hex"):
-            USED_IMAGE_HASHES[meta["sha_hex"]] = {"proof_key": info, "verified_at": time.time()}
-        record_verified_deposit_db(
-            proof_key=info,
-            user_id=user_id,
-            bank=bank,
-            amount=amount,
-            receipt_date=time.strftime("%Y-%m-%d"),
-            raw_ref=receipt_ref,
-            sha_hex=meta.get("sha_hex", ""),
-            phash_hex=meta.get("phash_hex", ""),
-        )
-        record_history(user_id, f"+ {bank}", amount, info)
     return jsonify(
         {
             "ok": True,
             "wallet_balance": user["wallet_balance"],
-            "message": f"✅ ትክክል ነው! +{amount:.2f} ETB ወደ ባላንስህ ገብቷል።",
+            "message": f"✅ {info_api}",
         }
     )
 
 
-# የራሱ የሆነ ሮቦት: በየ 3 ደቂቃው (180s) ገብቶ ሰርቪሱን/ቦቱን ስሊፕ እንዳያደርግ ንቁ ያደርጋል
-AUTO_KEEPALIVE_ROBOT_ENABLED = True
-AUTO_ROBOT_PING_PATHS = ("/", "/api/state", "/bot_status")
-_ROBOT_STATS = {
-    "pings_sent": 0,
-    "last_ping_ts": 0.0,
-    "last_ping_status": "init",
-    "last_ping_url": "",
-}
-
-
-def _ping_single_url(target_url: str, timeout_sec: float = 15.0) -> bool:
-    if not target_url:
-        return False
-    try:
-        req = urllib.request.Request(
-            target_url,
-            headers={
-                "User-Agent": "EthioBingoAutoRobot/1.0 (+keep-alive)",
-                "Cache-Control": "no-cache",
-            },
-            method="GET",
-        )
-        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
-            resp.read()
-            return 200 <= getattr(resp, "status", 200) < 500
-    except Exception:
-        return False
-
-
-def _robot_bot_heartbeat_action():
-    """የቴሌግራም ቦት ድረገጽ/webhook ሁኔታ እና የክፍሎች ጊዜ ንቁ መሆኑን ያረጋግጣል።"""
-    try:
-        sync_all_rooms_to_clock()
-    except Exception:
-        pass
-    if not BOT_TOKEN:
-        return
-    base_url = _get_main_app_base_url().replace("http://", "https://")
-    if base_url:
-        try:
-            info = tg_api_call("getWebhookInfo", {}, timeout_sec=5.0)
-            wh_url = (((info or {}).get("result") or {}).get("url") or "").strip() if isinstance(info, dict) else ""
-            expected_wh = f"{base_url}/webhook/telegram"
-            if wh_url != expected_wh:
-                tg_api_call("setWebhook", {"url": expected_wh, "drop_pending_updates": False}, timeout_sec=6.0)
-        except Exception:
-            pass
-
-
 def _broadcast_game_started_nudge():
-    if not AUTO_KEEPALIVE_ROBOT_ENABLED:
+    if not BOT_TOKEN:
         return
     now_ts = time.time()
     if (now_ts - LAST_ANNOUNCE_ROUND["last_ts"]) < AUTO_NUDGE_INTERVAL_SEC:
         return
     LAST_ANNOUNCE_ROUND["last_ts"] = now_ts
-    _robot_bot_heartbeat_action()
-    base_url = _get_main_app_base_url().replace("http://", "https://")
-    if not base_url:
-        port = int(os.environ.get("PORT", 5000))
-        base_url = f"http://127.0.0.1:{port}"
-    any_ok = False
-    for path in AUTO_ROBOT_PING_PATHS:
-        full_u = f"{base_url.rstrip('/')}{path}"
-        ok = _ping_single_url(full_u, timeout_sec=18.0)
-        if ok:
-            any_ok = True
-            _ROBOT_STATS["pings_sent"] = int(_ROBOT_STATS.get("pings_sent", 0)) + 1
-            _ROBOT_STATS["last_ping_ts"] = time.time()
-            _ROBOT_STATS["last_ping_status"] = "awake_ok"
-            _ROBOT_STATS["last_ping_url"] = full_u
-            break
-    if not any_ok:
-        _ROBOT_STATS["last_ping_ts"] = time.time()
-        _ROBOT_STATS["last_ping_status"] = "retry_scheduled"
-
-
-@app.route("/api/keepalive/status", methods=["GET"])
-def api_keepalive_status():
-    return jsonify(
-        {
-            "ok": True,
-            "enabled": AUTO_KEEPALIVE_ROBOT_ENABLED,
-            "interval_seconds": KEEP_ALIVE_INTERVAL_SEC,
-            "stats": _ROBOT_STATS,
-        }
-    )
 
 
 def _ensure_webhook_once():
@@ -2605,15 +2441,20 @@ threading.Thread(target=_ensure_webhook_once, daemon=True).start()
 
 
 def _keep_alive_and_webhook_loop():
-    # ሲነሳ ወዲያውኑ አንድ ጊዜ ሮቦቱ ገብቶ እንዲያነቃ/እንዲያረጋግጥ
-    try:
-        _broadcast_game_started_nudge()
-    except Exception:
-        pass
     while True:
         time.sleep(KEEP_ALIVE_INTERVAL_SEC)
         try:
+            sync_all_rooms_to_clock()
             _broadcast_game_started_nudge()
+            base_url = _get_main_app_base_url().replace("http://", "https://")
+            if base_url:
+                req = urllib.request.Request(
+                    f"{base_url}/api/state",
+                    headers={"User-Agent": "KeepAliveBot/1.0"},
+                    method="GET",
+                )
+                with urllib.request.urlopen(req, timeout=20) as resp:
+                    resp.read()
         except Exception:
             pass
 
