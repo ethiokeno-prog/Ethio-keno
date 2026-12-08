@@ -2090,7 +2090,9 @@ def _safe_handle_update(payload: dict):
     try:
         handle_telegram_update(payload)
     except Exception as exc:
+        import traceback
         print("Webhook error:", exc)
+        traceback.print_exc()
 
 
 @app.route("/webhook/telegram", methods=["POST"])
@@ -2110,10 +2112,14 @@ def webhook_telegram():
 @app.route("/set_webhook", methods=["GET", "POST"])
 def set_webhook():
     if not BOT_TOKEN:
-        return jsonify({"ok": False, "error": "BOT_TOKEN environment variable is not set on Render."}), 400
-    base_url = (WEBAPP_URL or request.url_root.rstrip("/")).replace("http://", "https://")
+        return jsonify({"ok": False, "error": "BOT_TOKEN environment variable is not set."}), 400
+    base_url = (_get_main_app_base_url() or request.url_root.rstrip("/")).replace("http://", "https://")
     webhook_url = f"{base_url}/webhook/telegram"
-    res = tg_api_call("setWebhook", {"url": webhook_url, "drop_pending_updates": False})
+    payload = {"url": webhook_url, "drop_pending_updates": False}
+    secret_tok = (os.environ.get("TELEGRAM_WEBHOOK_SECRET") or "").strip()
+    if secret_tok:
+        payload["secret_token"] = secret_tok
+    res = tg_api_call("setWebhook", payload, timeout_sec=5.0)
     return jsonify({"ok": bool(res and res.get("ok")), "webhook_url": webhook_url, "telegram_response": res})
 
 
@@ -2492,9 +2498,22 @@ def _broadcast_game_started_nudge():
 
 
 def _ensure_webhook_once():
+    if not BOT_TOKEN:
+        return
     base_url = _get_main_app_base_url().replace("http://", "https://")
-    if BOT_TOKEN and base_url:
-        tg_api_call("setWebhook", {"url": f"{base_url}/webhook/telegram", "drop_pending_updates": False})
+    if not base_url:
+        return
+    wh_url = f"{base_url}/webhook/telegram"
+    info = tg_api_call("getWebhookInfo", {}, timeout_sec=4.0)
+    cur_url = ""
+    if isinstance(info, dict) and info.get("ok"):
+        cur_url = str(((info.get("result") or {}).get("url")) or "").strip()
+    if cur_url != wh_url:
+        payload = {"url": wh_url, "drop_pending_updates": False}
+        secret_tok = (os.environ.get("TELEGRAM_WEBHOOK_SECRET") or "").strip()
+        if secret_tok:
+            payload["secret_token"] = secret_tok
+        tg_api_call("setWebhook", payload, timeout_sec=5.0)
 
 
 threading.Thread(target=_ensure_webhook_once, daemon=True).start()
