@@ -283,7 +283,7 @@ def get_fraud_status_db(user_id: str) -> Tuple[int, bool]:
 def record_fraud_strike_db(user_id: str, reason: str) -> Tuple[int, bool]:
     uid = str(user_id)
     now = time.time()
-    max_strikes = max(1, int(MAX_FRAUD_STRIKES or 3))
+    max_strikes = 4  # 3 strikes recorded; 4th strike triggers automatic ban
     with DB_LOCK:
         conn = get_db_connection()
         try:
