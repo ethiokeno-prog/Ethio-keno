@@ -439,7 +439,7 @@ def _verify_via_verify_et(
     headers = {
         "Content-Type": "application/json",
         "x-api-key": api_key,
-        "Idempotency-Key": f"ethiobingo-{bank}-{uuid.uuid4().hex[:14]}",
+        "Idempotency-Key": f"winbingo-{bank}-{uuid.uuid4().hex[:14]}",
     }
     payload: Dict[str, Any] = {
         "bank": bank,
@@ -537,6 +537,13 @@ def _verify_via_verify_et(
 
     if isinstance(body, dict) and body.get("success") is False:
         msg = str(body.get("message") or f"{bank.upper()} transaction not confirmed by Verify.ET.")
+        if "not found" in msg.lower():
+            return {
+                "outcome": "rejected",
+                "reference": resolved_ref,
+                "request_id": request_id,
+                "reason": msg,
+            }
         return {
             "outcome": "rejected",
             "reference": resolved_ref,
