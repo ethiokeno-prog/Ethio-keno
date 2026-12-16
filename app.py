@@ -136,17 +136,11 @@ def _get_links_et_api_key() -> str:
     return ""
 
 
-def _fetch_and_parse_receipt_page(receipt_url: str) -> dict:
-    """Verify Telebirr & CBE receipt via links.et API in ~1-2s."""
+def _fetch_and_parse_receipt_page(receipt_url: str, expected_amount: float, bank: str = "") -> dict:
+    """Verify a receipt through links.et's documented POST /api/verify endpoint."""
     result = {
-        "ok": False,
-        "verified": False,
-        "error": "",
-        "raw_text": "",
-        "ref": "",
-        "amount": None,
-        "date_str": "",
-        "recipient_ok": True,
+        "ok": False, "verified": False, "error": "", "raw_text": "",
+        "ref": "", "amount": None, "date_str": "", "recipient_ok": False,
         "already_used": False,
     }
     if not receipt_url:
@@ -155,142 +149,130 @@ def _fetch_and_parse_receipt_page(receipt_url: str) -> dict:
 
     parsed = urllib.parse.urlparse(receipt_url)
     host = (parsed.hostname or "").lower()
-    if parsed.scheme not in ("http", "https") or not host:
-        result["error"] = "Invalid receipt link."
-        return result
-
     allowed_hosts = {
         "transactioninfo.ethiotelecom.et",
         "mbreciept.cbe.com.et",
         "mbreceipt.cbe.com.et",
         "apps.cbe.com.et",
     }
-    if host not in allowed_hosts:
-        result["error"] = f"Unauthorized receipt domain ({host})."
+    if parsed.scheme != "https" or host not in allowed_hosts:
+        result["error"] = "Invalid receipt link: use an official HTTPS CBE or Telebirr receipt URL."
         return result
-
-    qs = urllib.parse.parse_qs(parsed.query or "")
-    path_parts = [p for p in (parsed.path or "").split("/") if p]
-    ref_from_url = ""
-    for k in ("id", "tx", "trx", "ref", "reference", "receipt", "receiptNo", "transactionId"):
-        if qs.get(k):
-            ref_from_url = str(qs[k][0]).strip()
-            break
-    if not ref_from_url and path_parts:
-        last_part = path_parts[-1].strip()
-        if last_part.lower() not in ("receipt", "detail", "details", "view", "index", "index.html"):
-            ref_from_url = last_part
-
-    ref = (ref_from_url or "").strip().upper()
-    verified_amount = None
-    raw_info = f"URL: {receipt_url}"
-    api_verified_ok = False
-    api_rejected_msg = ""
 
     api_key = _get_links_et_api_key()
-    if api_key:
-        endpoints = [
-            f"https://api.links.et/v1/verify?url={urllib.parse.quote(receipt_url)}",
-            f"https://links.et/api/verify?url={urllib.parse.quote(receipt_url)}",
-        ]
-        if ref:
-            endpoints.append(f"https://api.links.et/v1/receipt?ref={urllib.parse.quote(ref)}")
-        for endpoint in endpoints:
-            try:
-                req = urllib.request.Request(
-                    endpoint,
-                    headers={
-                        "Authorization": f"Bearer {api_key}",
-                        "x-api-key": api_key,
-                        "Accept": "application/json",
-                        "User-Agent": "EthioBingoBot/1.0",
-                    },
-                )
-                with urllib.request.urlopen(req, timeout=2.0) as resp:
-                    body = resp.read().decode("utf-8", errors="replace")
-                    data = json.loads(body)
-                    if isinstance(data, dict):
-                        payload_obj = data.get("data") if isinstance(data.get("data"), dict) else data
-                        cand_ref = str(
-                            payload_obj.get("reference")
-                            or payload_obj.get("ref")
-                            or payload_obj.get("tx_id")
-                            or payload_obj.get("transactionId")
-                            or ref
-                            or ""
-                        ).strip().upper()
-                        if cand_ref:
-                            ref = cand_ref
-                        cand_amt = _parse_amount_number(
-                            payload_obj.get("amount")
-                            or payload_obj.get("settled_amount")
-                            or payload_obj.get("total_amount")
-                        )
-                        if cand_amt is not None:
-                            verified_amount = cand_amt
-                        raw_info = f"links.et: {body[:1500]}"
-                        status_val = str(
-                            data.get("status")
-                            or payload_obj.get("status")
-                            or payload_obj.get("state")
-                            or ""
-                        ).strip().lower()
-                        if data.get("ok") is False or status_val in ("failed", "rejected", "invalid", "error", "used", "duplicate"):
-                            api_rejected_msg = str(
-                                data.get("message")
-                                or payload_obj.get("message")
-                                or payload_obj.get("reason")
-                                or f"Transaction reference '{ref}' could not be verified."
-                            ).strip()
-                            if "already been used" in api_rejected_msg.lower() or "used" in status_val or "duplicate" in status_val:
-                                result["already_used"] = True
-                        else:
-                            api_verified_ok = True
-                        break
-            except Exception:
-                continue
-
-    if api_rejected_msg:
-        result["error"] = api_rejected_msg
-        result["ref"] = ref
+    if not api_key:
+        result["error"] = "Receipt verification is not configured: LINKS_ET_API_KEY is missing."
         return result
 
-    if not ref and not api_verified_ok:
+    # Use the account that the bot tells customers to pay into.
+    provider = "CBE" if "cbe.com.et" in host else "Telebirr"
+    acct = PAYMENT_ACCOUNTS.get(provider) or {}
+    expected_account = re.sub(r"\D", "", str(
+        acct.get("account_number") or acct.get("account") or acct.get("phone_number") or ""
+    ))
+    expected_name = str(acct.get("account_name") or acct.get("name") or "").strip()
+
+    if not expected_account and not expected_name:
+        result["error"] = f"Expected {provider} receiver account/name is missing in PAYMENT_ACCOUNTS."
+        return result
+
+    payload = {
+        "url": receipt_url,
+        "expect": {
+            "amount": round(float(expected_amount), 2),
+        },
+    }
+    if expected_account:
+        payload["expect"]["receiverAccount"] = expected_account
+    if expected_name:
+        payload["expect"]["receiverName"] = expected_name
+
+    try:
+        req = urllib.request.Request(
+            "https://links.et/api/verify",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "x-api-key": api_key,
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "User-Agent": "EthioBingoBot/1.0",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=18.0) as resp:
+            body = resp.read().decode("utf-8", errors="replace")
+            data = json.loads(body)
+    except urllib.error.HTTPError as exc:
         try:
-            req = urllib.request.Request(
-                receipt_url,
-                headers={
-                    "User-Agent": "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36",
-                    "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
-                },
-            )
-            with urllib.request.urlopen(req, timeout=2.0) as resp:
-                html_text = resp.read().decode("utf-8", errors="replace")
-                plain_text = re.sub(r"<[^>]+>", " ", html_text)
-                plain_text = re.sub(r"\s+", " ", plain_text).strip()
-                ref_m = re.search(r"\b(EFT[A-Z0-9]{4,24}|FT[A-Z0-9]{6,24}|DL[A-Z0-9]{6,24}|TX[A-Z0-9]{6,24})\b", plain_text, re.IGNORECASE)
-                if ref_m:
-                    ref = ref_m.group(1).strip().upper()
-                if verified_amount is None:
-                    amt_m = re.search(r"(?:ETB|BIRR|ብር)\s*([0-9]+(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)", plain_text, re.IGNORECASE)
-                    if amt_m:
-                        verified_amount = _parse_amount_number(amt_m.group(1))
-                if plain_text:
-                    raw_info = f"{raw_info} | {plain_text[:1200]}"
+            err_body = exc.read().decode("utf-8", errors="replace")
+            err_data = json.loads(err_body) if err_body else {}
+            reason = err_data.get("error") or err_data.get("message") or f"Verification service returned HTTP {exc.code}."
         except Exception:
-            pass
-
-    if not ref:
-        result["error"] = "Transaction reference could not be found."
+            reason = f"Verification service returned HTTP {exc.code}."
+        result["error"] = str(reason)
+        return result
+    except Exception as exc:
+        result["error"] = f"Could not contact receipt verification service: {type(exc).__name__}."
         return result
 
+    if not isinstance(data, dict) or data.get("ok") is not True:
+        result["error"] = str((data or {}).get("error") or "The bank did not confirm this receipt.")
+        return result
+
+    receipt = data.get("receipt") if isinstance(data.get("receipt"), dict) else {}
+    history = data.get("history") if isinstance(data.get("history"), dict) else {}
+    receiver_check = data.get("receiverCheck") if isinstance(data.get("receiverCheck"), dict) else {}
+    amount_check = data.get("amountCheck") if isinstance(data.get("amountCheck"), dict) else {}
+
+    if history.get("checkedBefore") is True:
+        result.update({"already_used": True, "error": "This receipt was already verified before on this links.et account."})
+        return result
+    if history.get("checkedBefore") is not False:
+        result["error"] = "The verification service did not return a clear receipt-history result."
+        return result
+    if receiver_check.get("match") is not True:
+        result["error"] = "Wrong or unconfirmed receiver: the receipt was not paid to the configured Bingo account."
+        return result
+    if amount_check.get("match") is not True:
+        result["error"] = "Payment amount does not exactly match the amount selected in the deposit flow."
+        return result
+
+    source = str(receipt.get("source") or "").lower()
+    status = str(
+        receipt.get("transactionStatus") or receipt.get("status")
+        or receipt.get("upstreamStatus") or ""
+    ).strip().lower()
+    if status and status not in ("completed", "complete", "success", "successful", "succeeded"):
+        result["error"] = f"The bank receipt status is not successful ({status})."
+        return result
+    ref = str(
+        receipt.get("reference") or receipt.get("receiptNo")
+        or receipt.get("transactionId") or receipt.get("transactionReference")
+        or receipt.get("invoiceNo") or ""
+    ).strip().upper()
+    if not ref:
+        result["error"] = "The bank-confirmed receipt has no transaction reference number."
+        return result
+
+    amount_value = (
+        receipt.get("transferredAmount") or receipt.get("settledAmount")
+        or receipt.get("creditAmount") or receipt.get("amount")
+    )
+    if amount_value is None and source == "telebirr-html":
+        amount_value = receipt.get("totalPaidAmount")
+    verified_amount = _parse_amount_number(amount_value)
+    if verified_amount is None:
+        result["error"] = "The bank-confirmed receipt has no readable transferred amount."
+        return result
+
+    date_value = receipt.get("paymentDate") or receipt.get("transactionDate") or receipt.get("date") or ""
     result.update({
         "ok": True,
         "verified": True,
-        "raw_text": raw_info,
+        "raw_text": json.dumps(data, ensure_ascii=False)[:4000],
         "ref": ref,
         "amount": verified_amount,
-        "date_str": time.strftime("%Y-%m-%d"),
+        "date_str": str(date_value or time.strftime("%Y-%m-%d")),
         "recipient_ok": True,
     })
     return result
@@ -330,7 +312,7 @@ class _InlineDepositController:
         if selected_bank == "Telebirr" and detected_provider == "CBE":
             return False, "Telebirr was selected, but a CBE receipt was sent.", False
 
-        page = _fetch_and_parse_receipt_page(receipt_url)
+        page = _fetch_and_parse_receipt_page(receipt_url, amount, selected_bank or detected_provider)
         page_text = page.get("raw_text") or ""
         page_ref = (page.get("ref") or "").strip().upper()
         msg_ref = extract_transaction_id(clean_txt, selected_bank or detected_provider)
@@ -346,15 +328,9 @@ class _InlineDepositController:
 
         verified_amt = page.get("amount")
         if verified_amt is None or float(verified_amt) <= 0:
-            sms_amt_m = re.search(
-                r"([0-9]+(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)\s*(?:ብር|ETB|BIRR)",
-                clean_txt,
-                re.IGNORECASE,
-            )
-            if sms_amt_m:
-                verified_amt = _parse_amount_number(sms_amt_m.group(1))
-        if verified_amt is None or float(verified_amt) <= 0:
-            verified_amt = amount
+            return False, "The bank-confirmed receipt amount is missing; no balance was added.", False
+        if round(float(verified_amt), 2) != round(float(amount), 2):
+            return False, f"Incorrect amount: receipt shows {float(verified_amt):.2f} ETB, but you selected {float(amount):.2f} ETB.", False
 
         net_amt = round(float(verified_amt), 2)
         if net_amt < float(MIN_DEPOSIT_ETB):
