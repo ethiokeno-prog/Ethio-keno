@@ -1,6 +1,4 @@
-fastapi
-uvicorn
+flask
 gunicorn
 httpx
 beautifulsoup4
-pydantic
