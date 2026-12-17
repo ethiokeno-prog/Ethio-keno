@@ -219,11 +219,17 @@ def _canonical_tx(tx_id: str) -> str:
 
 
 def parse_receipt_proof(raw_text: str):
+    """
+    FIXED:
+    - Supports both FT and EFT transaction IDs for CBE.
+    - Extracts real transaction IDs from SMS/text BEFORE falling back to URL hash.
+    - Includes Amharic keywords (ብር, ቴሌብር, ንግድ ባንክ, ቁጥር).
+    """
     cleaned = (raw_text or "").strip()
     url = extract_receipt_url(cleaned)
-    ft_match = re.search(r"\b(FT[A-Z0-9]{8,20})\b", cleaned, re.IGNORECASE)
+    ft_match = re.search(r"\b((?:E?FT)[A-Z0-9]{6,22})\b", cleaned, re.IGNORECASE)
     tb_match = re.search(
-        r"(?:transaction\s*(?:id|number|no|ref)?\s*[:#-]?\s*|ref\s*[:#-]?\s*|\b)([A-Z0-9]{8,20})\b",
+        r"(?:transaction\s*(?:id|number|no|ref)?\s*[:#-]?\s*|ref\s*[:#-]?\s*|ቁጥር\s*[:#-]?\s*)([A-Z0-9]{8,20})\b",
         cleaned,
         re.IGNORECASE,
     )
@@ -231,6 +237,10 @@ def parse_receipt_proof(raw_text: str):
     tx_id = ""
     if ft_match:
         tx_id = ft_match.group(1).upper()
+    elif tb_match:
+        cand = tb_match.group(1).upper()
+        if any(ch.isdigit() for ch in cand) and any(ch.isalpha() for ch in cand):
+            tx_id = cand
     elif url:
         id_in_url = re.search(r"(?:receipt/|transaction-detail/|id=)([A-Za-z0-9_-]{6,40})", url, re.IGNORECASE)
         if id_in_url:
@@ -239,14 +249,14 @@ def parse_receipt_proof(raw_text: str):
             tail = re.sub(r"[^A-Za-z0-9]", "", url)[-18:].upper()
             if len(tail) >= 6:
                 tx_id = f"URL_{tail}"
-    elif tb_match:
-        cand = tb_match.group(1).upper()
-        if any(ch.isdigit() for ch in cand) and any(ch.isalpha() for ch in cand):
-            tx_id = cand
 
     has_sms_keywords = any(
         kw in cleaned.lower()
-        for kw in ("etb", "birr", "transferred", "credited", "debited", "transaction", "telebirr", "cbe", "http://", "https://")
+        for kw in (
+            "etb", "birr", "ብር", "transferred", "credited", "debited",
+            "transaction", "telebirr", "ቴሌብር", "cbe", "ንግድ ባንክ",
+            "http://", "https://"
+        )
     )
     is_valid_proof = bool(url or (tx_id and has_sms_keywords) or ft_match)
     return is_valid_proof, tx_id
