@@ -21,9 +21,9 @@ MAX_WITHDRAW_ETB = 50000.0
 
 ADMIN_USERNAME = os.environ.get("ADMIN_USERNAME", "@ethio_keno_play_26").strip()
 BOT_USERNAME = os.environ.get("BOT_USERNAME", "ethio_keno_play_26_bot").strip()
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "9035872179:AAFgRGORn5ghA5iI6OfmvgjtN2YCYUZ45-g").strip()
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 WEBHOOK_SECRET_TOKEN = os.environ.get("WEBHOOK_SECRET_TOKEN", "").strip()
-API_SECRET_KEY = os.environ.get("API_SECRET_KEY", "ethio-bingo-sec-key-2026").strip()
+API_SECRET_KEY = os.environ.get("API_SECRET_KEY", "").strip()
 
 WEBAPP_URL = (
     os.environ.get("WEBAPP_URL", "").strip()
@@ -60,3 +60,6 @@ STAKE_SELECT_DURATIONS: Dict[float, int] = {
     50.0: 45,
     100.0: 45,
 }
+
+# Links.et receipt verification (set in Render Environment; never hard-code the key)
+LINKS_ET_API_KEY = os.environ.get("LINKS_ET_API_KEY", "").strip()
